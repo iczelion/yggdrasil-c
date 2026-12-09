@@ -1,0 +1,12 @@
+# build artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.exe
+*.log
+
+# editor noise
+*.swp
+*~
