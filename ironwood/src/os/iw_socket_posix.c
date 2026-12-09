@@ -1,0 +1,188 @@
+/* ironwood-c: TCP over POSIX sockets (Linux/macOS/OpenWRT). */
+#ifndef _WIN32
+#include "ironwood/iw_conn.h"
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+int iw_tcp_init(void)
+{
+    return 0;
+}
+
+struct iw_tcp_listener {
+    int s;
+};
+
+typedef struct sock_conn {
+    iw_conn conn;              /* must be first */
+    int s;
+    int closed;
+} sock_conn;
+
+static int sock_read(iw_conn *c, void *buf, size_t len)
+{
+    sock_conn *sc = (sock_conn *)c->impl;
+    ssize_t n;
+    if (sc->closed)
+        return -1;
+    do {
+        n = read(sc->s, buf, len);
+    } while (n < 0 && errno == EINTR);
+    if (n > 0)
+        return (int)n;
+    if (n == 0)
+        return 0;              /* graceful EOF */
+    return -1;                 /* error (incl. SO_RCVTIMEO timeout) */
+}
+
+static int sock_write(iw_conn *c, const void *buf, size_t len)
+{
+    sock_conn *sc = (sock_conn *)c->impl;
+    size_t sent = 0;
+    if (sc->closed)
+        return -1;
+    while (sent < len) {
+        ssize_t n = write(sc->s, (const char *)buf + sent, len - sent);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;
+        sent += (size_t)n;
+    }
+    return (int)len;
+}
+
+static void sock_close(iw_conn *c)
+{
+    sock_conn *sc = (sock_conn *)c->impl;
+    if (sc->closed)
+        return;
+    sc->closed = 1;
+    shutdown(sc->s, SHUT_RDWR);
+    close(sc->s);              /* unblocks a reader stuck in read */
+}
+
+static void sock_destroy(iw_conn *c)
+{
+    sock_close(c);
+    free(c->impl);
+}
+
+static void sock_set_recv_timeout(iw_conn *c, uint64_t ms)
+{
+    sock_conn *sc = (sock_conn *)c->impl;
+    struct timeval tv;
+    tv.tv_sec = (time_t)(ms / 1000);
+    tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
+    setsockopt(sc->s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+}
+
+static const iw_conn_ops sock_ops = {
+    sock_read, sock_write, sock_close, sock_destroy, sock_set_recv_timeout
+};
+
+static iw_conn *sock_wrap(int s)
+{
+    sock_conn *sc = (sock_conn *)calloc(1, sizeof *sc);
+    if (!sc) {
+        close(s);
+        return NULL;
+    }
+    sc->conn.ops = &sock_ops;
+    sc->conn.impl = sc;
+    sc->s = s;
+    return &sc->conn;
+}
+
+int iw_tcp_listen(uint32_t ip, uint16_t port, iw_tcp_listener **out)
+{
+    int s;
+    struct sockaddr_in a;
+    iw_tcp_listener *l;
+    int one = 1;
+
+    if (iw_tcp_init() != 0)
+        return -1;
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0)
+        return -1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(ip);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(s);
+        return -1;
+    }
+    if (listen(s, 16) != 0) {
+        close(s);
+        return -1;
+    }
+    l = (iw_tcp_listener *)malloc(sizeof *l);
+    if (!l) {
+        close(s);
+        return -1;
+    }
+    l->s = s;
+    *out = l;
+    return 0;
+}
+
+int iw_tcp_accept(iw_tcp_listener *l, iw_conn **out)
+{
+    int s = accept(l->s, NULL, NULL);
+    if (s < 0)
+        return -1;
+    *out = sock_wrap(s);
+    return *out ? 0 : -1;
+}
+
+uint16_t iw_tcp_listener_port(const iw_tcp_listener *l)
+{
+    struct sockaddr_in a;
+    socklen_t alen = sizeof a;
+    if (getsockname(l->s, (struct sockaddr *)&a, &alen) != 0)
+        return 0;
+    return ntohs(a.sin_port);
+}
+
+void iw_tcp_listener_close(iw_tcp_listener *l)
+{
+    if (!l)
+        return;
+    close(l->s);
+    free(l);
+}
+
+int iw_tcp_connect(uint32_t ip, uint16_t port, iw_conn **out)
+{
+    int s;
+    struct sockaddr_in a;
+
+    if (iw_tcp_init() != 0)
+        return -1;
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0)
+        return -1;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(ip);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(s);
+        return -1;
+    }
+    *out = sock_wrap(s);
+    return *out ? 0 : -1;
+}
+#endif /* !_WIN32 */

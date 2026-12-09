@@ -1,0 +1,40 @@
+/* ironwood-c: PacketConn (network/packetconn.go): the net.PacketConn-like
+ * user API on top of core+router+peers. iw_packetconn starts with iw_core
+ * (container idiom), so core.pconn back-pointers are just casts. */
+#ifndef IRONWOOD_IW_PACKETCONN_H
+#define IRONWOOD_IW_PACKETCONN_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "ironwood/iw_types.h"
+#include "ironwood/iw_core.h"
+#include "ironwood/iw_conn.h"
+
+typedef struct iw_packetconn iw_packetconn;
+
+/* NewPacketConn: defaults + crypto + router + peers + maintenance
+ * thread (tick + keepalives). secret = ed25519 private key (64 bytes). */
+iw_packetconn *iw_packetconn_create(const uint8_t *secret);
+void iw_packetconn_free(iw_packetconn *pc);
+
+/* Blocks while the conn is in use (Go HandleConn). On return the conn is
+ * closed and destroyed. */
+int iw_packetconn_handle_conn(iw_packetconn *pc, const iw_pubkey *key,
+                              iw_conn *conn, uint8_t prio);
+
+/* timeout_ms = 0 blocks until a packet arrives. Returns n >= 0 or
+ * IW_ERR_CLOSED / IW_ERR_TIMEOUT. */
+int iw_packetconn_read_from(iw_packetconn *pc, uint8_t *buf, size_t len,
+                            iw_pubkey *from_out);
+int iw_packetconn_read_from_ex(iw_packetconn *pc, uint8_t *buf, size_t len,
+                               iw_pubkey *from_out, uint64_t timeout_ms);
+int iw_packetconn_write_to(iw_packetconn *pc, const uint8_t *buf, size_t len,
+                           const iw_pubkey *dest);
+
+int iw_packetconn_close(iw_packetconn *pc);   /* first call: 0, then CLOSED */
+int iw_packetconn_is_closed(const iw_packetconn *pc);
+const iw_pubkey *iw_packetconn_local_addr(const iw_packetconn *pc);
+uint64_t iw_packetconn_mtu(const iw_packetconn *pc);
+iw_core *iw_packetconn_core(iw_packetconn *pc);
+
+#endif /* IRONWOOD_IW_PACKETCONN_H */

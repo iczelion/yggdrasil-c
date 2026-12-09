@@ -11,12 +11,14 @@ LIBS    :=
 ifeq ($(OS),Windows_NT)
   CFLAGS  += -D_WIN32_WINNT=0x0501 -m32
   LDFLAGS += -m32
-  LIBS    += -ladvapi32
+  LIBS    += -ladvapi32 -lws2_32
   RANDOM_SRC := src/os/iw_random_win.c
   OS_SRC     := src/os/iw_os_win.c
+  SOCKET_SRC := src/os/iw_socket_win.c
 else
   RANDOM_SRC := src/os/iw_random_posix.c
   OS_SRC     := src/os/iw_os_posix.c
+  SOCKET_SRC := src/os/iw_socket_posix.c
   LIBS      += -lpthread
 endif
 
@@ -37,10 +39,14 @@ OBJS = \
 	src/iw_router.o \
 	src/iw_pathfinder.o \
 	src/iw_blooms.o \
+	src/iw_conn.o \
+	src/iw_peers.o \
+	src/iw_packetconn.o \
 	$(RANDOM_SRC:.c=.o) \
-	$(OS_SRC:.c=.o)
+	$(OS_SRC:.c=.o) \
+	$(SOCKET_SRC:.c=.o)
 
-all: libironwood.a test_iw test_plat test_wire test_net test_router
+all: libironwood.a test_iw test_plat test_wire test_net test_router test_core
 
 libironwood.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
@@ -59,12 +65,17 @@ test_net: tests/test_net.c libironwood.a
 
 test_router: tests/test_router.c libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_router.c libironwood.a $(LIBS)
-test: test_iw test_plat test_wire test_net test_router
+
+test_core: tests/test_core.c libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_core.c libironwood.a $(LIBS)
+
+test: test_iw test_plat test_wire test_net test_router test_core
 	./test_iw
 	./test_plat
 	./test_wire
 	./test_net
 	./test_router
+	./test_core
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -73,11 +84,14 @@ $(OBJS): include/ironwood/iw_types.h include/ironwood/iw_wire.h \
          include/ironwood/iw_crypto.h include/ironwood/iw_bloom.h \
          include/ironwood/iw_platform.h include/ironwood/iw_wiremsg.h \
          include/ironwood/iw_config.h include/ironwood/iw_map.h \
-         include/ironwood/iw_pq.h include/ironwood/iw_core.h include/ironwood/iw_router.h
+         include/ironwood/iw_pq.h include/ironwood/iw_core.h \
+         include/ironwood/iw_router.h include/ironwood/iw_conn.h \
+         include/ironwood/iw_peers.h include/ironwood/iw_packetconn.h
 
 clean:
 	rm -f $(OBJS) libironwood.a \
 	      test_iw test_iw.exe test_plat test_plat.exe \
-	      test_wire test_wire.exe test_net test_net.exe test_router test_router.exe
+	      test_wire test_wire.exe test_net test_net.exe \
+	      test_router test_router.exe test_core test_core.exe
 
 .PHONY: all test clean

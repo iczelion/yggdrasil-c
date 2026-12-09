@@ -208,3 +208,14 @@ uint64_t iw_now_ms(void)
 }
 
 #endif /* !_WIN32 */
+
+
+/* Blocking sleep (nanosleep). */
+void iw_sleep_ms(uint64_t ms)
+{
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)((ms % 1000) * 1000000L);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+        ;
+}

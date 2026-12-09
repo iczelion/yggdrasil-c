@@ -250,3 +250,10 @@ uint64_t iw_now_ms(void)
 }
 
 #endif /* _WIN32 */
+
+
+/* Blocking sleep (Sleep). */
+void iw_sleep_ms(uint64_t ms)
+{
+    Sleep((DWORD)ms);
+}
