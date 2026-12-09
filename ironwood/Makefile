@@ -1,9 +1,9 @@
-# ironwood-c - portable Makefile.
-# Windows: w64devkit (mingw32-make), targets XP via _WIN32_WINNT.
-# POSIX (Linux/macOS/OpenWRT): GNU make + cc, native target.
+# ironwood-c - portable Makefile, C23.
+# Windows: w64devkit (mingw32-make), XP via _WIN32_WINNT.
+# POSIX (Linux/macOS/OpenWRT): GNU make + cc.
 CC      ?= cc
 AR      ?= ar
-CFLAGS  ?= -std=c99 -O2 -Wall -Wextra
+CFLAGS  ?= -std=c23 -O2 -Wall -Wextra
 CFLAGS  += -Iinclude -Ivendor
 LDFLAGS ?=
 LIBS    :=
@@ -13,8 +13,11 @@ ifeq ($(OS),Windows_NT)
   LDFLAGS += -m32
   LIBS    += -ladvapi32
   RANDOM_SRC := src/os/iw_random_win.c
+  OS_SRC     := src/os/iw_os_win.c
 else
   RANDOM_SRC := src/os/iw_random_posix.c
+  OS_SRC     := src/os/iw_os_posix.c
+  LIBS      += -lpthread
 endif
 
 # vendor/tweetnacl_ext.c #includes tweetnacl.c (internal access); do NOT
@@ -25,9 +28,11 @@ OBJS = \
 	src/iw_wire.o \
 	src/iw_crypto.o \
 	src/iw_bloom.o \
-	$(RANDOM_SRC:.c=.o)
+	src/iw_msg.o \
+	$(RANDOM_SRC:.c=.o) \
+	$(OS_SRC:.c=.o)
 
-all: libironwood.a test_iw
+all: libironwood.a test_iw test_plat
 
 libironwood.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
@@ -35,16 +40,21 @@ libironwood.a: $(OBJS)
 test_iw: tests/test_main.c libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_main.c libironwood.a $(LIBS)
 
-test: test_iw
+test_plat: tests/test_platform.c libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_platform.c libironwood.a $(LIBS)
+
+test: test_iw test_plat
 	./test_iw
+	./test_plat
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(OBJS): include/ironwood/iw_types.h include/ironwood/iw_wire.h \
-         include/ironwood/iw_crypto.h include/ironwood/iw_bloom.h
+         include/ironwood/iw_crypto.h include/ironwood/iw_bloom.h \
+         include/ironwood/iw_platform.h
 
 clean:
-	rm -f $(OBJS) libironwood.a test_iw test_iw.exe
+	rm -f $(OBJS) libironwood.a test_iw test_iw.exe test_plat test_plat.exe
 
 .PHONY: all test clean
