@@ -1,17 +1,21 @@
-# ironwood-c — Makefile for w64devkit (MinGW-w64 gcc) on Windows.
-# The x86 kit targets Windows XP by default; _WIN32_WINNT pins the API level.
-#
-# Usage (on the Windows host):
-#   mingw32-make            # builds library + tests
-#   mingw32-make test       # runs the test binary
-#   mingw32-make clean
-
-CC      ?= gcc
+# ironwood-c - portable Makefile.
+# Windows: w64devkit (mingw32-make), targets XP via _WIN32_WINNT.
+# POSIX (Linux/macOS/OpenWRT): GNU make + cc, native target.
+CC      ?= cc
 AR      ?= ar
 CFLAGS  ?= -std=c99 -O2 -Wall -Wextra
-CFLAGS  += -Iinclude -Ivendor -D_WIN32_WINNT=0x0501 -m32
-LDFLAGS ?= -m32
-LIBS     = -ladvapi32
+CFLAGS  += -Iinclude -Ivendor
+LDFLAGS ?=
+LIBS    :=
+
+ifeq ($(OS),Windows_NT)
+  CFLAGS  += -D_WIN32_WINNT=0x0501 -m32
+  LDFLAGS += -m32
+  LIBS    += -ladvapi32
+  RANDOM_SRC := src/os/iw_random_win.c
+else
+  RANDOM_SRC := src/os/iw_random_posix.c
+endif
 
 # vendor/tweetnacl_ext.c #includes tweetnacl.c (internal access); do NOT
 # compile vendor/tweetnacl.c separately.
@@ -21,7 +25,7 @@ OBJS = \
 	src/iw_wire.o \
 	src/iw_crypto.o \
 	src/iw_bloom.o \
-	src/iw_random.o
+	$(RANDOM_SRC:.c=.o)
 
 all: libironwood.a test_iw
 
@@ -37,7 +41,6 @@ test: test_iw
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-# Header deps (coarse but sufficient for this project).
 $(OBJS): include/ironwood/iw_types.h include/ironwood/iw_wire.h \
          include/ironwood/iw_crypto.h include/ironwood/iw_bloom.h
 

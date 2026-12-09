@@ -1,20 +1,20 @@
-/* ironwood-c: randombytes for TweetNaCl, backed by the Windows CSP.
- * CryptGenRandom exists since Windows XP (PROV_RSA_FULL, no keyset needed),
- * so this stays compatible with the XP x86 target. */
+/* ironwood-c: CSPRNG backend for Windows (XP and later).
+ * CryptGenRandom is exported by advapi32 since Windows XP - the lowest
+ * common denominator we target. No other OS headers leak into this file. */
+#if defined(_WIN32)
+
 #include <windows.h>
 #include <wincrypt.h>
-
 #include <stddef.h>
 
+/* Signature must match TweetNaCl's extern declaration. */
 void randombytes(unsigned char *x, unsigned long long n)
 {
     HCRYPTPROV h = 0;
 
     if (!CryptAcquireContextA(&h, NULL, NULL, PROV_RSA_FULL,
                               CRYPT_VERIFYCONTEXT)) {
-        /* Cannot fail open: zero the buffer so callers never see
-         * uninitialized key material, then give up. */
-        ZeroMemory(x, (SIZE_T)n);
+        ZeroMemory(x, (SIZE_T)n);   /* fail closed, never leak stack */
         return;
     }
     while (n > 0) {
@@ -28,3 +28,5 @@ void randombytes(unsigned char *x, unsigned long long n)
     }
     CryptReleaseContext(h, 0);
 }
+
+#endif /* _WIN32 */
