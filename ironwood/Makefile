@@ -34,10 +34,13 @@ OBJS = \
 	src/iw_map.o \
 	src/iw_pq.o \
 	src/iw_core.o \
+	src/iw_router.o \
+	src/iw_pathfinder.o \
+	src/iw_blooms.o \
 	$(RANDOM_SRC:.c=.o) \
 	$(OS_SRC:.c=.o)
 
-all: libironwood.a test_iw test_plat test_wire test_net
+all: libironwood.a test_iw test_plat test_wire test_net test_router
 
 libironwood.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
@@ -54,11 +57,14 @@ test_wire: tests/test_wiremsg.c libironwood.a
 test_net: tests/test_net.c libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_net.c libironwood.a $(LIBS)
 
-test: test_iw test_plat test_wire test_net
+test_router: tests/test_router.c libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_router.c libironwood.a $(LIBS)
+test: test_iw test_plat test_wire test_net test_router
 	./test_iw
 	./test_plat
 	./test_wire
 	./test_net
+	./test_router
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -67,11 +73,11 @@ $(OBJS): include/ironwood/iw_types.h include/ironwood/iw_wire.h \
          include/ironwood/iw_crypto.h include/ironwood/iw_bloom.h \
          include/ironwood/iw_platform.h include/ironwood/iw_wiremsg.h \
          include/ironwood/iw_config.h include/ironwood/iw_map.h \
-         include/ironwood/iw_pq.h include/ironwood/iw_core.h
+         include/ironwood/iw_pq.h include/ironwood/iw_core.h include/ironwood/iw_router.h
 
 clean:
 	rm -f $(OBJS) libironwood.a \
 	      test_iw test_iw.exe test_plat test_plat.exe \
-	      test_wire test_wire.exe test_net test_net.exe
+	      test_wire test_wire.exe test_net test_net.exe test_router test_router.exe
 
 .PHONY: all test clean
