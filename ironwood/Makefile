@@ -26,13 +26,14 @@ OBJS = \
 	vendor/tweetnacl_ext.o \
 	src/iw_types.o \
 	src/iw_wire.o \
+	src/iw_wiremsg.o \
 	src/iw_crypto.o \
 	src/iw_bloom.o \
 	src/iw_msg.o \
 	$(RANDOM_SRC:.c=.o) \
 	$(OS_SRC:.c=.o)
 
-all: libironwood.a test_iw test_plat
+all: libironwood.a test_iw test_plat test_wire
 
 libironwood.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
@@ -43,18 +44,23 @@ test_iw: tests/test_main.c libironwood.a
 test_plat: tests/test_platform.c libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_platform.c libironwood.a $(LIBS)
 
-test: test_iw test_plat
+test_wire: tests/test_wiremsg.c libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_wiremsg.c libironwood.a $(LIBS)
+
+test: test_iw test_plat test_wire
 	./test_iw
 	./test_plat
+	./test_wire
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(OBJS): include/ironwood/iw_types.h include/ironwood/iw_wire.h \
          include/ironwood/iw_crypto.h include/ironwood/iw_bloom.h \
-         include/ironwood/iw_platform.h
+         include/ironwood/iw_platform.h include/ironwood/iw_wiremsg.h
 
 clean:
-	rm -f $(OBJS) libironwood.a test_iw test_iw.exe test_plat test_plat.exe
+	rm -f $(OBJS) libironwood.a test_iw test_iw.exe test_plat test_plat.exe \
+	      test_wire test_wire.exe
 
 .PHONY: all test clean
