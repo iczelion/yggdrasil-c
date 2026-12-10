@@ -38,8 +38,12 @@ tests/                    project-level tests
 - [x] Milestone 3a3: static key store and validated virtual-netif routing
       for configured yggdrasil-c peers (`2dbc887`).
 - [x] Milestone 3a4: TCP segment framing/checksums and standard option parsing
-      (current work).
-- [ ] Milestone 3b: custom TCP connection state machine, then SOCKS5/forwarding/DNS
+      (`bc1b1f4`).
+- [x] Milestone 3b1: cooperative TCP client/server state machine with
+      handshakes, retransmission, bounded stream buffers, and FIN/TIME_WAIT;
+      tested across two virtual netifs with simulated packet loss.
+- [ ] Milestone 3b2: production event loop, host-socket relay, SOCKS5,
+      TCP/UDP forwarders, and DNS resolver.
       gateway for yggdrasil-c peers.
 - [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
       network (link handshake/framing, encrypted transport, key lookup).
