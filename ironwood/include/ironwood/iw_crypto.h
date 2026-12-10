@@ -16,6 +16,9 @@ typedef struct iw_crypto {
  * part, validate. Returns0 or IW_ERR_BAD_KEY. */
 int iw_crypto_init(iw_crypto *c, const uint8_t *secret /*64*/);
 
+/* Deterministic Go-compatible Ed25519 private key from a 32-byte seed. */
+int iw_crypto_from_seed(iw_crypto *c, const uint8_t seed[32]);
+
 /* Fresh keypair from the OS CSPRNG. Returns0 or IW_ERR_BAD_KEY. */
 int iw_crypto_keygen(iw_crypto *c);
 

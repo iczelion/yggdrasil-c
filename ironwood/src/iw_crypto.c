@@ -8,6 +8,10 @@
 /* Provided by src/iw_random.c (matches TweetNaCl's extern declaration). */
 void randombytes(unsigned char *x, unsigned long long n);
 
+/* Deterministic seed expansion implemented beside TweetNaCl static primitives. */
+int iw_tn_ed25519_keypair_from_seed(uint8_t pk[32], uint8_t sk[64],
+                                      const uint8_t seed[32]);
+
 /* TweetNaCl API: the header carries the full macro chain
  * (crypto_sign -> crypto_sign_ed25519 -> crypto_sign_ed25519_tweet);
  * the implementation is linked from vendor/tweetnacl_ext.c. */
@@ -34,6 +38,18 @@ int iw_crypto_init(iw_crypto *c, const uint8_t *secret)
 {
     memcpy(c->privateKey.b, secret, IW_PRIVKEY_SIZE);
     memcpy(c->publicKey.b, secret + IW_PUBKEY_SIZE, IW_PUBKEY_SIZE);
+    if (!iw_pubkey_valid(c->publicKey.b))
+        return IW_ERR_BAD_KEY;
+    return 0;
+}
+
+int iw_crypto_from_seed(iw_crypto *c, const uint8_t seed[32])
+{
+    if (c == NULL || seed == NULL)
+        return IW_ERR_BAD_KEY;
+    if (iw_tn_ed25519_keypair_from_seed(c->publicKey.b,
+                                         c->privateKey.b, seed) != 0)
+        return IW_ERR_BAD_KEY;
     if (!iw_pubkey_valid(c->publicKey.b))
         return IW_ERR_BAD_KEY;
     return 0;

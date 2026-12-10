@@ -68,3 +68,25 @@ int iw_tn_pubkey_valid(const uint8_t key[32])
     }
     return 1;
 }
+
+
+/* Seeded Ed25519 key derivation for PKCS#8/Go-compatible configuration keys. */
+int iw_tn_ed25519_keypair_from_seed(uint8_t pk[32], uint8_t sk[64],
+                                      const uint8_t seed[32])
+{
+    u8 d[64];
+    gf p[4];
+    int i;
+    if (pk == NULL || sk == NULL || seed == NULL)
+        return -1;
+    memcpy(sk, seed, 32);
+    crypto_hash(d, seed, 32);
+    d[0] &= 248;
+    d[31] &= 127;
+    d[31] |= 64;
+    scalarbase(p, d);
+    pack(pk, p);
+    for (i = 0; i < 32; i++)
+        sk[32 + i] = pk[i];
+    return 0;
+}
