@@ -14,6 +14,7 @@ ifeq ($(OS),Windows_NT)
   YGG_NET_TEST  := test_ygg_net.exe
   YGG_TCP_TEST  := test_ygg_tcp.exe
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack.exe
+  YGG_HJSON_TEST := test_ygg_hjson.exe
 else
   LIBS    += -lpthread
   YGG_ADDR_TEST := test_ygg_addr
@@ -21,6 +22,7 @@ else
   YGG_NET_TEST  := test_ygg_net
   YGG_TCP_TEST  := test_ygg_tcp
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack
+  YGG_HJSON_TEST := test_ygg_hjson
 endif
 
 all: ironwood-build ygg-test-bin
@@ -31,7 +33,8 @@ ironwood-build:
 ironwood/libironwood.a:
 	$(MAKE) -C ironwood libironwood.a
 
-ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST)
+ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
+              $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST)
 
 $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_addr.c src/ygg/addr.c $(LIBS)
@@ -64,12 +67,16 @@ $(YGG_NET_TEST): tests/test_netif.c src/ygg/addr.c src/ygg/ip6.c \
 	    src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
 	    ironwood/libironwood.a $(LIBS)
 
+$(YGG_HJSON_TEST): tests/test_hjson.c src/ygg/hjson.c include/yggdrasil/hjson.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_hjson.c src/ygg/hjson.c $(LIBS)
+
 ygg-test: ygg-test-bin
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
 	./$(YGG_NET_TEST)
 	./$(YGG_TCP_TEST)
 	./$(YGG_TCP_STACK_TEST)
+	./$(YGG_HJSON_TEST)
 
 test: ironwood-test ygg-test
 
@@ -80,6 +87,6 @@ clean:
 	$(MAKE) -C ironwood clean
 	rm -f src/ygg/*.o test_ygg_addr test_ygg_addr.exe test_ygg_ip6 test_ygg_ip6.exe \
 	      test_ygg_net test_ygg_net.exe test_ygg_tcp test_ygg_tcp.exe \
-	      test_ygg_tcp_stack test_ygg_tcp_stack.exe
+	      test_ygg_tcp_stack test_ygg_tcp_stack.exe test_ygg_hjson test_ygg_hjson.exe
 
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean

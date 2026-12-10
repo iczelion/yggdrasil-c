@@ -19,17 +19,17 @@ dependencies; platform-specific code is isolated behind OS guards.
 - Configuration is a compatibility contract, not a new private format:
   accept the Yggdrasil 0.5.15 `NodeConfig` field names/types and both JSON and
   HJSON syntax. See `docs/configuration-compatibility.md` before adding CLI or
-  runtime options. Prefer a compact portable C HJSON parser; keep the parser
-  replaceable until it passes representative upstream config fixtures.
+  runtime options. The current in-tree C HJSON reader is intentionally behind
+  a small API and has no Go/C++ runtime dependency.
 
 ## Layout
 
 ```
 ironwood/                 portable routing library (Milestone 2 complete)
-include/yggdrasil/        address, IPv6, TCP, key-store, netif APIs
-src/ygg/                  address, IPv6/UDP, TCP, static routes, virtual netif
-src/os/                   platform-specific backends (as needed)
+include/yggdrasil/        address, IPv6, TCP, HJSON, key-store, netif APIs
+src/ygg/                  address, IPv6/UDP, TCP, HJSON, routes, virtual netif
 tests/                    project-level tests
+src/os/                   platform-specific backends (as needed)
 ```
 
 ## Status
@@ -47,6 +47,10 @@ tests/                    project-level tests
 - [x] Milestone 3b1: cooperative TCP client/server state machine with
       handshakes, retransmission, bounded stream buffers, and FIN/TIME_WAIT;
       tested across two virtual netifs with simulated packet loss (`9c8e4f1`).
+- [x] Milestone 3c1: compact C HJSON/JSON reader; validates the common
+      generated-config syntax forms and malformed-input handling (current).
+- [ ] Milestone 3c2: deserialize the complete Yggdrasil 0.5.15 `NodeConfig`,
+      apply platform defaults, and support private-key loading.
 - [ ] Milestone 3b2: production event loop, host-socket relay, SOCKS5,
       TCP/UDP forwarders, DNS resolver, and CLI.
 - [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
@@ -59,7 +63,7 @@ On the Windows DEV-PC, using w64devkit-x86:
 
 ```
 cd /d C:\yggdrasil-c
-set PATH=C:\w64devkitin;%PATH%
+set PATH=C:\w64devkit\bin;%PATH%
 mingw32-make
 mingw32-make test
 ```

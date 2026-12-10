@@ -5,7 +5,7 @@
 The daemon's configuration file must remain compatible with the configuration
 schema used by **yggdrasil-go 0.5.15**, rather than introducing renamed or
 incompatible fields. Accept strict JSON and HJSON input. The generated config
-from upstream `-genconf` is a required fixture: preserve the upstream
+from upstream `-genconf` is a required fixture: preserve upstream field
 capitalization, types, and default/override behavior. Unknown fields are
 ignored like Go's ordinary JSON unmarshalling; a known field with the wrong
 type is an error. `PrivateKeyPath`, when present, takes precedence over
@@ -35,17 +35,18 @@ yet act on them. No TUN/TAP is created in Milestone 3.
 
 The runtime-generated TLS certificate is not a serialized `NodeConfig` field.
 
-## Parser choice and acceptance tests
+## Parser status
 
-A C-only, dependency-light HJSON implementation is preferred over a C++ or Go
-runtime. The parser choice is not final until it passes JSON plus representative
-upstream HJSON fixtures (comments, unquoted keys and values, omitted/trailing
-commas, arrays/objects, multiline and escaped strings), malformed-input tests,
-and the Windows x86 build. A partial HJSON parser must not be described as
-fully compatible. Keep the parser behind a small API so a better portable C
-implementation can replace it without changing configuration consumers.
+A self-contained C HJSON/JSON reader is now in-tree at
+`include/yggdrasil/hjson.h` and `src/ygg/hjson.c`. It avoids a Go/C++ runtime
+and third-party dependencies, and is kept behind a small replaceable API. Its
+current test corpus covers generated-style unquoted Yggdrasil values, comments,
+optional commas, rootless objects, arrays/objects, escaped and multiline
+strings, and malformed input. It is a parser component, **not yet the complete
+configuration compatibility layer**.
 
-Defaults, especially platform-dependent `AdminListen`, `IfName`, `IfMTU`, and
-`MulticastInterfaces`, should be checked against upstream
-`src/config/defaults_*.go`. The Windows DEV-PC default set must match the
-upstream Windows implementation; POSIX defaults are a later portability task.
+Before marking configuration compatibility complete, add and parse a fixture
+captured from upstream `yggdrasil-go 0.5.15 -genconf`, exercise every listed
+field and the Windows x86 build, validate defaults against upstream
+`src/config/defaults_*.go`, and test key-path precedence and errors. A partial
+parser or schema must not be described as fully compatible.
