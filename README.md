@@ -16,13 +16,18 @@ dependencies; platform-specific code is isolated behind OS guards.
 - The gateway replaces yggstack's gVisor dependency with a small project-owned
   IPv6/TCP/UDP stack and virtual network interface. Windows XP is a later
   runtime target; development starts on the Win7 DEV-PC.
+- Configuration is a compatibility contract, not a new private format:
+  accept the Yggdrasil 0.5.15 `NodeConfig` field names/types and both JSON and
+  HJSON syntax. See `docs/configuration-compatibility.md` before adding CLI or
+  runtime options. Prefer a compact portable C HJSON parser; keep the parser
+  replaceable until it passes representative upstream config fixtures.
 
 ## Layout
 
 ```
 ironwood/                 portable routing library (Milestone 2 complete)
-include/yggdrasil/        address, IPv6, key-store, netif, and gateway APIs
-src/ygg/                  address, IPv6/UDP, static routes, virtual netif, TCP stack
+include/yggdrasil/        address, IPv6, TCP, key-store, netif APIs
+src/ygg/                  address, IPv6/UDP, TCP, static routes, virtual netif
 src/os/                   platform-specific backends (as needed)
 tests/                    project-level tests
 ```
@@ -41,10 +46,9 @@ tests/                    project-level tests
       (`bc1b1f4`).
 - [x] Milestone 3b1: cooperative TCP client/server state machine with
       handshakes, retransmission, bounded stream buffers, and FIN/TIME_WAIT;
-      tested across two virtual netifs with simulated packet loss.
+      tested across two virtual netifs with simulated packet loss (`9c8e4f1`).
 - [ ] Milestone 3b2: production event loop, host-socket relay, SOCKS5,
-      TCP/UDP forwarders, and DNS resolver.
-      gateway for yggdrasil-c peers.
+      TCP/UDP forwarders, DNS resolver, and CLI.
 - [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
       network (link handshake/framing, encrypted transport, key lookup).
 - [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
@@ -55,7 +59,7 @@ On the Windows DEV-PC, using w64devkit-x86:
 
 ```
 cd /d C:\yggdrasil-c
-set PATH=C:\w64devkit\bin;%PATH%
+set PATH=C:\w64devkitin;%PATH%
 mingw32-make
 mingw32-make test
 ```
