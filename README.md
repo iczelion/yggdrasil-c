@@ -1,66 +1,55 @@
 # yggdrasil-c
 
-Port of [Yggdrasil](https://github.com/yggdrasil-network/yggdrasil-go) 0.5.15
-to plain C, targeting a wide OS matrix:
+A C23 port of Yggdrasil 0.5.15, targeting Windows XP and newer, Linux,
+macOS, and OpenWRT. The project favors compact portable code and minimal
+dependencies; platform-specific code is isolated behind OS guards.
 
-**Windows (XP and newer), Linux (glibc/musl), macOS, OpenWRT.**
+## Project rules
 
-(README is written in English on purpose: the code base and git history are
-language-neutral; Russian summaries live in the agent reports.)
-
-## Principles
-
-1. **Minimal dependencies.** Heavy things are either compact portable
-   libraries (TweetNaCl - public domain, plain C99 - already used by
-   `ironwood/`) or our own implementations. No C++ runtime, no frameworks.
-2. **OS abstraction in one place.** Everything system-specific lives in
-   `src/os/` (random, later: threads, time, sockets) behind `_WIN32` /
-   POSIX guards. Core logic stays pure C99.
-3. **Build anywhere, cross-build for targets.** Windows: w64devkit
-   (x86 kit targets XP by default). POSIX: plain `make` + `cc`.
-   OpenWRT: cross-compile from a host - same Makefile, different CC.
-4. **No TUN/TAP for now.** First stage is a daemon without a network
-   interface (YggStack analog): apps talk to it over sockets/admin API.
-   This drops driver dependencies - critical for XP and for OpenWRT
-   routers. TUN/TAP arrives later as a separate layer.
-5. **Git lives on the remote machine.** Development happens only on the
-   remote box (the sandbox is a128 MB throwaway transport). Every stage
-   is a separate commit so any breakage can be rolled back:
-   `git revert` / `git reset --hard`.
+- Development and Git operations happen on the DEV-PC; the sandbox is only
+  a transport. Each milestone is gated by passing tests and a Git commit.
+- No TUN/TAP for the current SOCKS5 gateway stage.
+- The initial gateway connects yggdrasil-c nodes over plain IPv6 packets
+  carried by ironwood. The later interop milestone adds yggdrasil link
+  compatibility, encrypted sessions, and address/key lookup for the real
+  Yggdrasil network.
+- The gateway replaces yggstack's gVisor dependency with a small project-owned
+  IPv6/TCP/UDP stack and virtual network interface. Windows XP is a later
+  runtime target; development starts on the Win7 DEV-PC.
 
 ## Layout
 
 ```
-ironwood/    routing library (ed25519 addresses, PacketConn semantics)
-             - port of github.com/Arceliar/ironwood
-             MILESTONE 1: types, wire, crypto, bloom -166 tests green
-src/os/      platform backends (random: CryptGenRandom | /dev/urandom)
-(later)      platform/ (threads/time/sockets), daemon/ (YggStack analog),
-             tun/ (later), tools/
+ironwood/                 portable routing library (Milestone 2 complete)
+include/yggdrasil/        Yggdrasil address and gateway APIs
+src/ygg/                  address mapping and future virtual-stack modules
+src/os/                   platform-specific backends (as needed)
+tests/                    project-level tests
 ```
 
 ## Status
 
-- [x] Git 2.46.2 (last Win7 release) + Python 3.8.10 (last Win7) on
-      DEV-PC; repository initialized, artifacts in .gitignore
-- [x] ironwood milestone 1: `mingw32-make test` -> `checks=166 fails=0`
-- [x] XP compatibility of binaries (i386, only ADVAPI32/KERNEL32/msvcrt,
-      subsystem 4.0)
-- [ ] ironwood milestone 2: platform layer (threads/queues), wire
-      packets, router/pathfinder/peers, signed, encrypted
-- [ ] POSIX build + tests (Linux/macOS), OpenWRT cross-build
-- [ ] daemon without TUN (YggStack analog), run on the target XP machine
+- [x] Ironwood Milestone 2e: peers, packet connections, socket I/O, and
+      multi-node integration tests (`d4025ee`, 19,262 checks, 0 failures).
+- [ ] Milestone 3: SOCKS5 gateway for yggdrasil-c peers; custom virtual
+      IPv6/TCP/UDP stack; SOCKS5 CONNECT, TCP/UDP forwarding, and Yggdrasil
+      `.pk.ygg` name resolution.
+- [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
+      network (link handshake/framing, encrypted transport, key lookup).
+- [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
 
-## Build ironwood (Windows, w64devkit)
+## Build and test
 
-```
-cd /d C:\\yggdrasil-c\\ironwood
-set PATH=C:\\w64devkit\\bin;%PATH%
-mingw32-make && mingw32-make test
-```
-
-## Build ironwood (POSIX)
+On the Windows DEV-PC, using w64devkit-x86:
 
 ```
-make && make test
+cd /d C:\yggdrasil-c
+set PATH=C:\w64devkit\bin;%PATH%
+mingw32-make
+mingw32-make test
 ```
+
+The top-level `test` target runs the Ironwood suite and project-level tests.
+The `ironwood/` library can still be built and tested independently with
+`mingw32-make` / `mingw32-make test` in that directory, or `make` / `make test`
+on POSIX hosts.
