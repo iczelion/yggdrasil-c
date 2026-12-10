@@ -53,6 +53,7 @@ typedef struct ygg_socks5_request {
 
 #define YGG_SOCKS5_METHOD_NO_AUTH 0x00u
 #define YGG_SOCKS5_METHOD_NONE_ACCEPTABLE 0xffu
+#define YGG_SOCKS5_REPLY_IPV4_SIZE 10u
 #define YGG_SOCKS5_REPLY_IPV6_SIZE 22u
 
 /* A session handles one SOCKS5 greeting and one request. It is single-thread
@@ -87,5 +88,12 @@ size_t ygg_socks5_build_reply(uint8_t *output, size_t capacity,
                               uint8_t reply_code,
                               const uint8_t bound_address[16],
                               uint16_t bound_port);
+
+/* IPv4 form used to advertise a host-socket UDP relay. Address bytes are in
+ * network order and bound_port is in host byte order. */
+size_t ygg_socks5_build_reply_ipv4(uint8_t *output, size_t capacity,
+                                  uint8_t reply_code,
+                                  const uint8_t bound_address[4],
+                                  uint16_t bound_port);
 
 #endif /* YGGDRASIL_SOCKS5_H */

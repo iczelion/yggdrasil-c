@@ -2,6 +2,7 @@
 #include "yggdrasil/addr.h"
 #include "yggdrasil/event_loop.h"
 #include "yggdrasil/ip6.h"
+#include "yggdrasil/ip6.h"
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/netif.h"
 #include "yggdrasil/socks5.h"
@@ -59,6 +60,7 @@ struct endpoint {
     ygg_keystore *store;
     ygg_netif *netif;
     ygg_tcp_stack *stack;
+    ygg_socks5_server *gateway;
     uint64_t now_ms;
 };
 
@@ -131,6 +133,35 @@ static int netif_receive(void *context, const ygg_ip6_view *packet,
 {
     endpoint *destination = (endpoint *)context;
     (void)from_key;
+    if (packet->next_header == YGG_IP6_NH_UDP) {
+        ygg_udp_view udp;
+        if (ygg_udp_parse(packet->source, packet->destination,
+                          packet->payload, packet->payload_length,
+                          &udp) != YGG_IP6_OK)
+            return -1;
+        if (destination->gateway != NULL) {
+            ygg_socks5_server_udp_input(destination->gateway, packet);
+            return 0;
+        }
+        if (udp.destination_port == 19090u) {
+            uint8_t segment[1200];
+            uint8_t response[1240];
+            size_t segment_length = 0;
+            size_t response_length = 0;
+            if (ygg_udp_build(segment, sizeof segment, &segment_length,
+                              packet->destination, packet->source,
+                              udp.destination_port, udp.source_port,
+                              udp.payload, udp.payload_length) != YGG_IP6_OK ||
+                ygg_ip6_build(response, sizeof response, &response_length,
+                              packet->destination, packet->source, 0, 0,
+                              YGG_IP6_NH_UDP, YGG_IP6_DEFAULT_HOP_LIMIT,
+                              segment, segment_length) != YGG_IP6_OK)
+                return -1;
+            return ygg_netif_send(destination->netif, response,
+                                  response_length) == YGG_NETIF_OK ? 0 : -1;
+        }
+        return 0;
+    }
     return ygg_tcp_stack_input(destination->stack, packet,
                                destination->now_ms) == YGG_TCP_STACK_OK ? 0 : -1;
 }
@@ -285,6 +316,54 @@ static size_t client_receive(test_socket socket, uint8_t *buffer,
 #endif
 }
 
+static int client_sendto(test_socket socket, const uint8_t *data,
+                         size_t length, const struct sockaddr_in *address)
+{
+#ifdef _WIN32
+    int result = sendto(socket, (const char *)data, (int)length, 0,
+                        (const struct sockaddr *)address,
+                        (int)sizeof *address);
+    return result != SOCKET_ERROR && (size_t)result == length;
+#else
+    ssize_t result = sendto(socket, data, length, 0,
+                            (const struct sockaddr *)address,
+                            (socklen_t)sizeof *address);
+    return result >= 0 && (size_t)result == length;
+#endif
+}
+
+static size_t client_recvfrom(test_socket socket, uint8_t *buffer,
+                              size_t capacity)
+{
+#ifdef _WIN32
+    int result = recvfrom(socket, (char *)buffer, (int)capacity, 0, NULL, NULL);
+    if (result == SOCKET_ERROR) {
+        int error = WSAGetLastError();
+        return error == WSAEWOULDBLOCK || error == WSAEINTR ? 0 : (size_t)-1;
+    }
+    return (size_t)result;
+#else
+    ssize_t result = recvfrom(socket, buffer, capacity, 0, NULL, NULL);
+    if (result < 0)
+        return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR
+            ? 0 : (size_t)-1;
+    return (size_t)result;
+#endif
+}
+
+static int run_overlay_turn(ygg_event_loop *loop, simulator *sim,
+                            endpoint *remote, uint32_t wait_ms)
+{
+    ygg_event_loop_result result = ygg_event_loop_run_once(loop, wait_ms);
+    uint64_t now_ms = iw_now_ms();
+    if (result < 0)
+        return 0;
+    sim_pump(sim, now_ms);
+    (void)ygg_tcp_stack_tick(remote->stack, now_ms);
+    sim_pump(sim, now_ms);
+    return sim->delivery_errors == 0;
+}
+
 static int run_network_turn(ygg_event_loop *loop, simulator *sim,
                             endpoint *remote, echo_service *echo,
                             test_socket client, uint64_t wait_ms,
@@ -391,6 +470,52 @@ static void exercise_rejection(ygg_event_loop *loop, simulator *sim,
     test_close_socket(client);
 }
 
+static void exercise_domain_connect(ygg_event_loop *loop, simulator *sim,
+                                    endpoint *remote, echo_service *echo,
+                                    uint16_t socks_port)
+{
+    static const uint8_t greeting[] = {5, 1, YGG_SOCKS5_METHOD_NO_AUTH};
+    static const char hostname[] = "localhost";
+    test_socket client = connect_loopback(socks_port);
+    uint8_t request[4 + 1 + sizeof hostname - 1 + 2];
+    uint8_t response[22];
+    size_t response_length = 0;
+    unsigned i;
+    if (client == TEST_INVALID_SOCKET) {
+        CHECK(0, "domain request client connects");
+        return;
+    }
+    CHECK(client_send(client, greeting, sizeof greeting),
+          "domain client sends SOCKS greeting");
+    CHECK(wait_for_bytes(loop, sim, remote, echo, client,
+                         response, sizeof response, 2),
+          "domain client receives no-auth response");
+    request[0] = 5;
+    request[1] = YGG_SOCKS5_CMD_CONNECT;
+    request[2] = 0;
+    request[3] = YGG_SOCKS5_ATYP_DOMAIN;
+    request[4] = (uint8_t)(sizeof hostname - 1);
+    memcpy(request + 5, hostname, sizeof hostname - 1);
+    request[5 + sizeof hostname - 1] = 0;
+    request[6 + sizeof hostname - 1] = 80;
+    CHECK(client_send(client, request, sizeof request),
+          "client sends domain-name CONNECT request");
+    for (i = 0; i < 300u && response_length < sizeof response; i++) {
+        if (!run_network_turn(loop, sim, remote, echo, client, 5,
+                              response, sizeof response, &response_length))
+            break;
+    }
+    CHECK(response_length == sizeof response,
+          "domain CONNECT receives a SOCKS reply");
+    if (response_length == sizeof response) {
+        CHECK(response[0] == 5 &&
+              response[1] == YGG_SOCKS5_REP_HOST_UNREACHABLE &&
+              response[3] == YGG_SOCKS5_ATYP_IPV6,
+              "domain is resolved and routed through IPv6 path");
+    }
+    test_close_socket(client);
+}
+
 static void test_socks5_connect_relay(void)
 {
     simulator sim;
@@ -436,12 +561,13 @@ static void test_socks5_connect_relay(void)
     if (loop == NULL)
         goto cleanup;
     server_result = ygg_socks5_server_create(
-        loop, local.stack, 0x7f000001u, 0, &server, &os_error);
+        loop, local.stack, local.netif, 0x7f000001u, 0, &server, &os_error);
     CHECK(server_result == YGG_SOCKS5_SERVER_OK && server != NULL &&
           ygg_socks5_server_port(server) != 0,
           "loopback SOCKS5 server bound to ephemeral port");
     if (server == NULL)
         goto cleanup;
+    local.gateway = server;
     client = connect_loopback(ygg_socks5_server_port(server));
     CHECK(client != TEST_INVALID_SOCKET, "host SOCKS client connects");
     if (client == TEST_INVALID_SOCKET)
@@ -517,6 +643,8 @@ static void test_socks5_connect_relay(void)
                        YGG_SOCKS5_CMD_CONNECT, YGG_SOCKS5_ATYP_IPV4,
                        YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED,
                        "IPv4 request receives SOCKS reply");
+    exercise_domain_connect(loop, &sim, &remote, &echo,
+                            ygg_socks5_server_port(server));
     CHECK(ygg_socks5_server_active_sessions(server) >= 1,
           "established SOCKS relay remains active");
     CHECK(sim.delivery_errors == 0, "all overlay IPv6 packets validate");
@@ -540,9 +668,162 @@ cleanup:
     sim.tail = NULL;
 }
 
+static void test_socks5_udp_associate(void)
+{
+    simulator sim;
+    endpoint local, remote;
+    uint8_t key_local[32], key_remote[32];
+    ygg_event_loop *loop = NULL;
+    ygg_socks5_server *server = NULL;
+    int os_error = 0;
+    test_socket control = TEST_INVALID_SOCKET;
+    test_socket udp_client = TEST_INVALID_SOCKET;
+    static const uint8_t greeting[] = {5, 1, YGG_SOCKS5_METHOD_NO_AUTH};
+    static const uint8_t udp_request[] = {5, YGG_SOCKS5_CMD_UDP_ASSOCIATE,
+                                          0, YGG_SOCKS5_ATYP_IPV4,
+                                          127, 0, 0, 1, 0, 0};
+    static const uint8_t payload[] = {'u', 'd', 'p', '-', 'e', 'c', 'h', 'o'};
+    uint8_t method_reply[2];
+    uint8_t associate_reply[10];
+    uint8_t datagram[64];
+    uint8_t response[128];
+    struct sockaddr_in relay_address;
+    size_t method_length = 0;
+    size_t associate_length = 0;
+    size_t response_length = 0;
+    unsigned i;
+
+    memset(&sim, 0, sizeof sim);
+    memset(&local, 0, sizeof local);
+    memset(&remote, 0, sizeof remote);
+    make_key(key_local, 0x21);
+    make_key(key_remote, 0x82);
+    CHECK(iw_tcp_init() == 0, "UDP test initializes host sockets");
+    CHECK(endpoint_init(&local, &sim, 0, key_local, key_remote),
+          "UDP test local endpoint initialized");
+    CHECK(endpoint_init(&remote, &sim, 1, key_remote, key_local),
+          "UDP test remote endpoint initialized");
+    if (local.stack == NULL || remote.stack == NULL)
+        goto cleanup;
+    local.peer = &remote;
+    remote.peer = &local;
+    loop = ygg_event_loop_create();
+    CHECK(loop != NULL, "UDP test event loop created");
+    if (loop == NULL)
+        goto cleanup;
+    CHECK(ygg_socks5_server_create(loop, local.stack, local.netif,
+                                   0x7f000001u, 0, &server, &os_error) ==
+              YGG_SOCKS5_SERVER_OK && server != NULL,
+          "UDP test gateway bound");
+    if (server == NULL)
+        goto cleanup;
+    local.gateway = server;
+    control = connect_loopback(ygg_socks5_server_port(server));
+    CHECK(control != TEST_INVALID_SOCKET, "UDP control TCP connection opens");
+    if (control == TEST_INVALID_SOCKET)
+        goto cleanup;
+    CHECK(client_send(control, greeting, sizeof greeting),
+          "UDP client sends SOCKS greeting");
+    for (i = 0; i < 300u && method_length < sizeof method_reply; i++) {
+        size_t received;
+        if (!run_overlay_turn(loop, &sim, &remote, 5))
+            break;
+        received = client_receive(control, method_reply + method_length,
+                                  sizeof method_reply - method_length);
+        if (received == (size_t)-1)
+            break;
+        method_length += received;
+    }
+    CHECK(method_length == sizeof method_reply && method_reply[0] == 5 &&
+          method_reply[1] == YGG_SOCKS5_METHOD_NO_AUTH,
+          "UDP control selects no-auth");
+    CHECK(client_send(control, udp_request, sizeof udp_request),
+          "client sends UDP ASSOCIATE request");
+    for (i = 0; i < 300u && associate_length < sizeof associate_reply; i++) {
+        size_t received;
+        if (!run_overlay_turn(loop, &sim, &remote, 5))
+            break;
+        received = client_receive(control, associate_reply + associate_length,
+                                  sizeof associate_reply - associate_length);
+        if (received == (size_t)-1)
+            break;
+        associate_length += received;
+    }
+    CHECK(associate_length == sizeof associate_reply &&
+          associate_reply[0] == 5 && associate_reply[1] == 0 &&
+          associate_reply[3] == YGG_SOCKS5_ATYP_IPV4,
+          "UDP ASSOCIATE returns IPv4 relay endpoint");
+    if (associate_length != sizeof associate_reply)
+        goto cleanup;
+
+    udp_client = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(udp_client != TEST_INVALID_SOCKET && socket_set_nonblocking(udp_client),
+          "UDP client socket opens nonblocking");
+    if (udp_client == TEST_INVALID_SOCKET)
+        goto cleanup;
+    memset(&relay_address, 0, sizeof relay_address);
+    relay_address.sin_family = AF_INET;
+    memcpy(&relay_address.sin_addr.s_addr, associate_reply + 4, 4);
+    relay_address.sin_port = htons((uint16_t)(((uint16_t)associate_reply[8] << 8) |
+                                               associate_reply[9]));
+    datagram[0] = 0;
+    datagram[1] = 0;
+    datagram[2] = 0;
+    datagram[3] = YGG_SOCKS5_ATYP_IPV6;
+    memcpy(datagram + 4, ygg_tcp_stack_address(remote.stack), 16);
+    datagram[20] = (uint8_t)(19090u >> 8);
+    datagram[21] = (uint8_t)19090u;
+    memcpy(datagram + 22, payload, sizeof payload);
+    CHECK(client_sendto(udp_client, datagram, 22 + sizeof payload,
+                        &relay_address),
+          "client sends SOCKS UDP datagram");
+    for (i = 0; i < 300u && response_length == 0; i++) {
+        size_t received;
+        if (!run_overlay_turn(loop, &sim, &remote, 5))
+            break;
+        received = client_recvfrom(udp_client, response, sizeof response);
+        if (received == (size_t)-1)
+            break;
+        response_length = received;
+    }
+    CHECK(response_length == 22 + sizeof payload,
+          "overlay UDP response returns through relay");
+    if (response_length == 22 + sizeof payload) {
+        CHECK(response[0] == 0 && response[1] == 0 && response[2] == 0 &&
+              response[3] == YGG_SOCKS5_ATYP_IPV6,
+              "UDP relay emits a valid SOCKS UDP header");
+        CHECK(memcmp(response + 4, ygg_tcp_stack_address(remote.stack), 16) == 0 &&
+              response[20] == (uint8_t)(19090u >> 8) &&
+              response[21] == (uint8_t)19090u,
+              "UDP reply preserves source IPv6 address and port");
+        CHECK(memcmp(response + 22, payload, sizeof payload) == 0,
+              "UDP reply payload is relayed unchanged");
+    }
+    CHECK(sim.delivery_errors == 0, "UDP overlay packets validate");
+
+cleanup:
+    if (udp_client != TEST_INVALID_SOCKET)
+        test_close_socket(udp_client);
+    if (control != TEST_INVALID_SOCKET)
+        test_close_socket(control);
+    if (server != NULL)
+        ygg_socks5_server_destroy(server);
+    if (loop != NULL)
+        ygg_event_loop_destroy(loop);
+    endpoint_destroy(&local);
+    endpoint_destroy(&remote);
+    while (sim.head != NULL) {
+        queued_frame *next = sim.head->next;
+        free(sim.head);
+        sim.head = next;
+    }
+    sim.tail = NULL;
+}
+
 int main(void)
 {
     test_socks5_connect_relay();
+    test_socks5_udp_associate();
     printf("socks5_server_checks=%d socks5_server_fails=%d\n", checks, fails);
     return fails != 0;
 }

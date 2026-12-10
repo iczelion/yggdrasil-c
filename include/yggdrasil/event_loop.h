@@ -10,7 +10,7 @@ typedef uintptr_t ygg_event_socket;
 typedef uint64_t ygg_event_id;
 
 #define YGG_EVENT_SOCKET_INVALID ((ygg_event_socket)UINTPTR_MAX)
-#define YGG_EVENT_LOOP_MAX_SOCKETS 48u
+#define YGG_EVENT_LOOP_MAX_SOCKETS 96u
 #define YGG_EVENT_LOOP_MAX_TIMERS 128u
 #define YGG_EVENT_LOOP_MAX_DELAY_MS 0x7fffffffu
 

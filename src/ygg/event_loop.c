@@ -6,6 +6,9 @@
 #include <string.h>
 
 #ifdef _WIN32
+#ifndef FD_SETSIZE
+#define FD_SETSIZE 128
+#endif
 #include <winsock2.h>
 #else
 #include <errno.h>

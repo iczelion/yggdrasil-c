@@ -1,4 +1,4 @@
-/* Host-socket SOCKS5 TCP CONNECT gateway over the project-owned TCP stack. */
+/* Host-socket SOCKS5 TCP/UDP gateway over the project-owned IPv6 stack. */
 #ifndef YGGDRASIL_SOCKS5_SERVER_H
 #define YGGDRASIL_SOCKS5_SERVER_H
 
@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "yggdrasil/event_loop.h"
+#include "yggdrasil/netif.h"
 #include "yggdrasil/tcp_stack.h"
 
 typedef struct ygg_socks5_server ygg_socks5_server;
@@ -23,19 +24,27 @@ typedef enum ygg_socks5_server_result {
 
 /* Bind a nonblocking host IPv4 TCP listener. ipv4_host_order uses the usual
  * host-order value (for example 0x7f000001 for 127.0.0.1); port 0 asks the OS
- * for an ephemeral port. The server currently implements SOCKS5 TCP CONNECT
- * to IPv6 destinations only; IPv4/domain/UDP/BIND requests get RFC 1928 errors.
+ * for an ephemeral port. CONNECT supports IPv6 literals and domain names that
+ * resolve to IPv6. UDP ASSOCIATE relays IPv6 datagrams; fragmented and IPv4
+ * target datagrams are dropped. BIND is unsupported.
  *
- * The event loop, TCP stack, and their packet-input callback must be serialized
- * on the same thread. The server timer ticks the supplied TCP stack, so use one
- * server per stack. Call destroy before destroying the loop or stack. */
+ * The event loop, TCP stack, netif, and their packet-input callback must be
+ * serialized on the same thread. The server timer ticks the supplied TCP
+ * stack, so use one server per stack. Packet input dispatches UDP packets to
+ * ygg_socks5_server_udp_input(). Call destroy before destroying loop, stack,
+ * or netif. */
 ygg_socks5_server_result ygg_socks5_server_create(
-    ygg_event_loop *loop, ygg_tcp_stack *stack,
+    ygg_event_loop *loop, ygg_tcp_stack *stack, ygg_netif *netif,
     uint32_t bind_ipv4_host_order, uint16_t port,
     ygg_socks5_server **server_out, int *os_error_out);
 void ygg_socks5_server_destroy(ygg_socks5_server *server);
 uint16_t ygg_socks5_server_port(const ygg_socks5_server *server);
 size_t ygg_socks5_server_active_sessions(const ygg_socks5_server *server);
 int ygg_socks5_server_last_os_error(const ygg_socks5_server *server);
+
+/* Dispatch a validated incoming IPv6/UDP packet from the netif callback.
+ * Unmatched, malformed, or unsolicited datagrams are silently dropped. */
+void ygg_socks5_server_udp_input(ygg_socks5_server *server,
+                                 const ygg_ip6_view *packet);
 
 #endif /* YGGDRASIL_SOCKS5_SERVER_H */

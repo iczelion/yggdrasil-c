@@ -26,10 +26,11 @@ dependencies; platform-specific code is isolated behind OS guards.
 
 ```
 ironwood/                 portable routing library (Milestone 2 complete)
-include/yggdrasil/        address, IPv6, TCP, SOCKS5 gateway, event loop,
-                          config, netif
-src/ygg/                  address, IPv6/UDP, TCP, SOCKS5 gateway, event loop,
-                          config
+include/yggdrasil/        address, IPv6/UDP, TCP, SOCKS5 gateway, DNS,
+                          event loop, config, netif
+src/ygg/                  address, IPv6/UDP, TCP, SOCKS5 gateway, DNS,
+                          event loop, config
+src/main.c                CLI/runtime joining PacketConn, netif, TCP, and SOCKS5
 tests/                    project-level tests
 src/os/                   platform-specific backends (as needed)
 ```
@@ -61,7 +62,11 @@ src/os/                   platform-specific backends (as needed)
 - [x] Milestone 3b2c: nonblocking host-socket SOCKS5 CONNECT gateway to IPv6
       destinations, driven by the event loop and project TCP stack; an
       integration test relays a stream across two simulated Yggdrasil endpoints.
-- [ ] Milestone 3b2 follow-ups: UDP forwarding, DNS resolver, and CLI.
+- [x] Milestone 3b2d: SOCKS5 UDP ASSOCIATE over the IPv6/UDP netif, plus
+      IPv6 system DNS resolution for CONNECT and UDP domain targets. The UDP
+      integration test covers a request/echo/response across simulated peers.
+- [x] Milestone 3b2e: CLI/runtime that joins Ironwood PacketConn, static key
+      routing, the IPv6/TCP stack, event loop, and SOCKS5 server.
 - [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
       network (link handshake/framing, encrypted transport, key lookup).
 - [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
@@ -77,7 +82,32 @@ mingw32-make
 mingw32-make test
 ```
 
-The top-level `test` target runs the Ironwood suite and project-level tests.
-The `ironwood/` library can still be built and tested independently with
-`mingw32-make` / `mingw32-make test` in that directory, or `make` / `make test`
-on POSIX hosts.
+The top-level `all` target builds the `yggdrasil-c` CLI and test binaries;
+`test` runs the Ironwood suite and all project-level tests. The `ironwood/`
+library can still be built and tested independently with `mingw32-make` /
+`mingw32-make test` in that directory, or `make` / `make test` on POSIX hosts.
+
+## Gateway runtime
+
+Run `yggdrasil-c.exe --help` for options. By default the SOCKS5 listener binds
+to `127.0.0.1:1080`; override it with `--socks5-bind IPv4:PORT`. The node
+configuration is loaded with `--config FILE` and uses the existing
+Yggdrasil-style `PrivateKey`, `PrivateKeyPath`, `Peers`, `InterfacePeers`,
+`Listen`, and `IfMTU` fields. If neither private-key field is set, config
+initialization generates an ephemeral identity; use `PrivateKeyPath` for a
+persistent node key.
+
+For this pre-Milestone-4 C runtime, each static `Peers` or `Listen` endpoint
+must carry an explicit remote identity, for example
+`tcp://127.0.0.1:9002#<64-hex-public-key>`. `Peers` dials that host and uses the
+suffix as the expected peer key; `Listen` binds and uses it as the expected
+key of inbound peers. The suffix is a C development extension, not a standard
+Yggdrasil URI. `InterfacePeers` entries are treated as ordinary outbound peers
+(without per-interface binding); multicast discovery is not implemented.
+
+The runtime resolves SOCKS5 domain names with the host's IPv6 resolver; system
+DNS can block while resolving. UDP ASSOCIATE forwards IPv6 and IPv6-resolved
+domain targets. SOCKS UDP fragmentation and IPv4 target datagrams are dropped.
+Static configured keys provide direct routes only. The current raw-TCP
+Ironwood runtime does not implement the Yggdrasil 0.5.x TLS/link transport,
+peer discovery, or full network interoperability; Milestone 4 remains open.

@@ -268,3 +268,21 @@ size_t ygg_socks5_build_reply(uint8_t *output, size_t capacity,
     output[21] = (uint8_t)bound_port;
     return YGG_SOCKS5_REPLY_IPV6_SIZE;
 }
+
+size_t ygg_socks5_build_reply_ipv4(uint8_t *output, size_t capacity,
+                                  uint8_t reply_code,
+                                  const uint8_t bound_address[4],
+                                  uint16_t bound_port)
+{
+    if (output == NULL || bound_address == NULL ||
+        capacity < YGG_SOCKS5_REPLY_IPV4_SIZE)
+        return 0;
+    output[0] = 5u;
+    output[1] = reply_code;
+    output[2] = 0u;
+    output[3] = YGG_SOCKS5_ATYP_IPV4;
+    memcpy(output + 4, bound_address, 4);
+    output[8] = (uint8_t)(bound_port >> 8);
+    output[9] = (uint8_t)bound_port;
+    return YGG_SOCKS5_REPLY_IPV4_SIZE;
+}
