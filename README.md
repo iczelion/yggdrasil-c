@@ -26,8 +26,10 @@ dependencies; platform-specific code is isolated behind OS guards.
 
 ```
 ironwood/                 portable routing library (Milestone 2 complete)
-include/yggdrasil/        address, IPv6, TCP, SOCKS5, event loop, config, netif
-src/ygg/                  address, IPv6/UDP, TCP, SOCKS5, event loop, config
+include/yggdrasil/        address, IPv6, TCP, SOCKS5 gateway, event loop,
+                          config, netif
+src/ygg/                  address, IPv6/UDP, TCP, SOCKS5 gateway, event loop,
+                          config
 tests/                    project-level tests
 src/os/                   platform-specific backends (as needed)
 ```
@@ -53,12 +55,13 @@ src/os/                   platform-specific backends (as needed)
       defaults, Ed25519 inline/PKCS#8 key loading, and `PrivateKeyPath`
       precedence; see the compatibility boundary in the config guide.
 - [x] Milestone 3b2a: incremental RFC 1928 SOCKS5 codec for no-auth method
-      negotiation, IPv4/IPv6/domain request parsing, and IPv6 replies. This is
-      protocol-only; host-socket and TCP-stack integration remains pending.
+      negotiation, IPv4/IPv6/domain request parsing, and IPv6 replies.
 - [x] Milestone 3b2b: single-threaded `select` event loop with wrap-safe
       one-shot timers, socket readiness, and callback-safe watch mutation.
-- [ ] Milestone 3b2: host-socket relay, SOCKS5 TCP CONNECT integration,
-      UDP forwarding, DNS resolver, and CLI.
+- [x] Milestone 3b2c: nonblocking host-socket SOCKS5 CONNECT gateway to IPv6
+      destinations, driven by the event loop and project TCP stack; an
+      integration test relays a stream across two simulated Yggdrasil endpoints.
+- [ ] Milestone 3b2 follow-ups: UDP forwarding, DNS resolver, and CLI.
 - [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
       network (link handshake/framing, encrypted transport, key lookup).
 - [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
