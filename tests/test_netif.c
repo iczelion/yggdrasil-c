@@ -1,0 +1,329 @@
+/* yggdrasil-c static key store and virtual-netif integration tests. */
+#include "yggdrasil/addr.h"
+#include "yggdrasil/ip6.h"
+#include "yggdrasil/keystore.h"
+#include "yggdrasil/netif.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int checks;
+static int fails;
+
+#define CHECK(expr, label) do { \
+    checks++; \
+    if (!(expr)) { \
+        fails++; \
+        printf("FAIL %s (line %d)\n", label, __LINE__); \
+    } \
+} while (0)
+
+typedef struct node_context {
+    uint8_t local_key[32];
+    ygg_keystore *store;
+    ygg_netif *peer;
+    size_t received;
+    uint8_t last_from[32];
+    uint8_t last_source[16];
+    uint8_t last_destination[16];
+    uint8_t last_payload[64];
+    size_t last_payload_length;
+    uint8_t last_next_header;
+} node_context;
+
+static void make_key(uint8_t key[32], uint8_t seed)
+{
+    size_t i;
+    for (i = 0; i < 32; i++)
+        key[i] = (uint8_t)(seed + (uint8_t)(i * 17u));
+}
+
+static int route_cb(void *context, const uint8_t destination[16],
+                    uint8_t key_out[32])
+{
+    node_context *node = (node_context *)context;
+    return ygg_keystore_route(node->store, destination, key_out);
+}
+
+static int transmit_cb(void *context, const uint8_t peer_key[32],
+                       const uint8_t *packet, size_t length)
+{
+    node_context *node = (node_context *)context;
+    if (node->peer == NULL ||
+        memcmp(ygg_netif_local_key(node->peer), peer_key, 32) != 0)
+        return -1;
+    return (int)ygg_netif_input(node->peer, node->local_key, packet, length);
+}
+
+static int receive_cb(void *context, const ygg_ip6_view *packet,
+                      const uint8_t from_key[32])
+{
+    node_context *node = (node_context *)context;
+    size_t copy_length = packet->payload_length;
+    if (copy_length > sizeof node->last_payload)
+        copy_length = sizeof node->last_payload;
+    node->received++;
+    memcpy(node->last_from, from_key, 32);
+    memcpy(node->last_source, packet->source, 16);
+    memcpy(node->last_destination, packet->destination, 16);
+    if (copy_length != 0)
+        memcpy(node->last_payload, packet->payload, copy_length);
+    node->last_payload_length = packet->payload_length;
+    node->last_next_header = packet->next_header;
+    return 0;
+}
+
+static void test_keystore(void)
+{
+    uint8_t key_a[32], key_b[32], key_late[32];
+    uint8_t addr_a[16], addr_b[16], addr_late[16], subnet_a[8], subnet_b[8];
+    uint8_t out[32], other[16], packet[64];
+    size_t packet_len = 0;
+    node_context route_node;
+    ygg_netif *route_if;
+    ygg_keystore *store;
+
+    memset(key_a, 0xff, sizeof key_a);
+    memcpy(key_b, key_a, sizeof key_b);
+    key_b[10] = 0xfe; /* changes address bits after the /64 */
+    memcpy(key_late, key_a, sizeof key_late);
+    key_late[20] = 0xfe; /* beyond the 128-bit address encoding */
+    ygg_addr_for_key(key_a, addr_a);
+    ygg_addr_for_key(key_b, addr_b);
+    ygg_addr_for_key(key_late, addr_late);
+    ygg_subnet_for_key(key_a, subnet_a);
+    ygg_subnet_for_key(key_b, subnet_b);
+    CHECK(ygg_subnet_equal(subnet_a, subnet_b), "distinct keys share /64 test vector");
+    CHECK(!ygg_addr_equal(addr_a, addr_b), "shared subnet has different node addresses");
+    CHECK(ygg_addr_equal(addr_a, addr_late), "key suffix beyond encoded address collides");
+
+    store = ygg_keystore_create();
+    CHECK(store != NULL, "keystore allocation");
+    if (store == NULL)
+        return;
+    CHECK(ygg_keystore_add(store, key_a) == YGG_KEYSTORE_OK, "keystore add first key");
+    CHECK(ygg_keystore_add(store, key_a) == YGG_KEYSTORE_EXISTS, "keystore duplicate idempotent");
+    CHECK(ygg_keystore_add(store, key_late) == YGG_KEYSTORE_ERR_ADDR_COLLISION,
+          "ambiguous node address collision rejected");
+    CHECK(ygg_keystore_add(store, key_b) == YGG_KEYSTORE_OK, "keystore add shared-subnet key");
+    CHECK(ygg_keystore_count(store) == 2, "keystore count");
+    CHECK(ygg_keystore_lookup(store, addr_a, out) == YGG_KEYSTORE_OK &&
+          memcmp(out, key_a, 32) == 0, "exact address wins in shared subnet");
+    CHECK(ygg_keystore_lookup(store, addr_b, out) == YGG_KEYSTORE_OK &&
+          memcmp(out, key_b, 32) == 0, "second exact address lookup");
+    memcpy(other, addr_a, sizeof other);
+    other[15] ^= 1;
+    CHECK(ygg_keystore_lookup(store, other, out) == YGG_KEYSTORE_ERR_AMBIGUOUS,
+          "subnet-only route detects ambiguity");
+    other[0] |= 0x01;
+    CHECK(ygg_keystore_lookup(store, other, out) == YGG_KEYSTORE_ERR_NOT_FOUND,
+          "subnet marker is not a host-address route");
+    other[0] &= 0xfe;
+    memset(&route_node, 0, sizeof route_node);
+    memcpy(route_node.local_key, key_a, 32);
+    route_node.store = store;
+    route_if = ygg_netif_create(key_a, 1280, route_cb, transmit_cb,
+                                receive_cb, &route_node);
+    CHECK(route_if != NULL, "ambiguity-test netif allocated");
+    if (route_if != NULL) {
+        CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len, addr_a, other,
+                            0, 0, 253, 64, "x", 1) == YGG_IP6_OK,
+              "ambiguous subnet packet built");
+        CHECK(ygg_netif_send(route_if, packet, packet_len)
+              == YGG_NETIF_ERR_AMBIGUOUS_ROUTE,
+              "netif rejects ambiguous subnet route");
+        ygg_netif_destroy(route_if);
+    }
+    CHECK(ygg_keystore_remove(store, key_b) == YGG_KEYSTORE_OK, "keystore remove key");
+    CHECK(ygg_keystore_lookup(store, other, out) == YGG_KEYSTORE_OK &&
+          memcmp(out, key_a, 32) == 0, "unique subnet route after removal");
+    CHECK(ygg_keystore_remove(store, key_b) == YGG_KEYSTORE_ERR_NOT_FOUND,
+          "missing remove reported");
+    CHECK(ygg_keystore_count(store) == 1, "keystore count after removal");
+    CHECK(ygg_keystore_route(store, addr_a, out) == 1 &&
+          memcmp(out, key_a, 32) == 0, "route callback adapter");
+    CHECK(ygg_keystore_route(store, other, out) == 1,
+          "route adapter subnet lookup");
+    ygg_keystore_destroy(store);
+}
+
+static void test_netif_delivery(void)
+{
+    uint8_t key_a[32], key_b[32], key_c[32];
+    uint8_t addr_a[16], addr_b[16], addr_c[16], addr_local_alt[16];
+    uint8_t packet[1400], large_packet[1400], payload[1241];
+    size_t packet_len = 0, large_len = 0;
+    node_context a, b;
+    ygg_netif *net_a, *net_b;
+    ygg_keystore *store_a, *store_b;
+
+    make_key(key_a, 0x11);
+    make_key(key_b, 0x72);
+    make_key(key_c, 0xc3);
+    ygg_addr_for_key(key_a, addr_a);
+    ygg_addr_for_key(key_b, addr_b);
+    ygg_addr_for_key(key_c, addr_c);
+
+    store_a = ygg_keystore_create();
+    store_b = ygg_keystore_create();
+    CHECK(store_a != NULL && store_b != NULL, "node keystores allocated");
+    if (store_a == NULL || store_b == NULL) {
+        ygg_keystore_destroy(store_a);
+        ygg_keystore_destroy(store_b);
+        return;
+    }
+    CHECK(ygg_keystore_add(store_a, key_a) == YGG_KEYSTORE_OK, "node A local key");
+    CHECK(ygg_keystore_add(store_a, key_b) == YGG_KEYSTORE_OK, "node A peer key");
+    CHECK(ygg_keystore_add(store_b, key_b) == YGG_KEYSTORE_OK, "node B local key");
+    CHECK(ygg_keystore_add(store_b, key_a) == YGG_KEYSTORE_OK, "node B peer key");
+
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    memcpy(a.local_key, key_a, 32);
+    memcpy(b.local_key, key_b, 32);
+    a.store = store_a;
+    b.store = store_b;
+    net_a = ygg_netif_create(key_a, 1280, route_cb, transmit_cb, receive_cb, &a);
+    net_b = ygg_netif_create(key_b, 1280, route_cb, transmit_cb, receive_cb, &b);
+    CHECK(net_a != NULL && net_b != NULL, "virtual interfaces allocated");
+    if (net_a == NULL || net_b == NULL) {
+        ygg_netif_destroy(net_a);
+        ygg_netif_destroy(net_b);
+        ygg_keystore_destroy(store_a);
+        ygg_keystore_destroy(store_b);
+        return;
+    }
+    a.peer = net_b;
+    b.peer = net_a;
+    CHECK(ygg_netif_mtu(net_a) == 1280, "interface MTU");
+    CHECK(ygg_addr_equal(ygg_netif_address(net_a), addr_a), "local address derived");
+    CHECK(ygg_netif_send(NULL, packet, 0) == YGG_NETIF_ERR_ARGUMENT,
+          "null netif rejected");
+
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_b, 0, 0, 253, 64, "ping", 4)
+          == YGG_IP6_OK, "outgoing test packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_OK,
+          "A-to-B virtual packet routed");
+    CHECK(b.received == 1, "B receive callback invoked");
+    CHECK(memcmp(b.last_from, key_a, 32) == 0, "B source peer key");
+    CHECK(memcmp(b.last_source, addr_a, 16) == 0, "B source IPv6 address");
+    CHECK(memcmp(b.last_destination, addr_b, 16) == 0, "B destination IPv6 address");
+    CHECK(b.last_next_header == 253, "B next-header value");
+    CHECK(b.last_payload_length == 4 && memcmp(b.last_payload, "ping", 4) == 0,
+          "B packet payload");
+
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_b, addr_a, 0, 0, 253, 64, "pong", 4)
+          == YGG_IP6_OK, "reply packet built");
+    CHECK(ygg_netif_send(net_b, packet, packet_len) == YGG_NETIF_OK,
+          "B-to-A virtual packet routed");
+    CHECK(a.received == 1 && memcmp(a.last_payload, "pong", 4) == 0,
+          "A reply received");
+
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_a, 0, 0, 253, 64, "self", 4)
+          == YGG_IP6_OK, "local packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_OK,
+          "local packet looped back");
+    CHECK(a.received == 2 && memcmp(a.last_from, key_a, 32) == 0,
+          "local receive source key");
+
+    memcpy(addr_local_alt, addr_a, 16);
+    addr_local_alt[15] ^= 1;
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_local_alt, 0, 0, 253, 64, "subnet", 6)
+          == YGG_IP6_OK, "same-subnet address packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_OK,
+          "unique local subnet routed to self");
+    CHECK(a.received == 3, "same-subnet packet looped back");
+
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_c, 0, 0, 253, 64, "unknown", 7)
+          == YGG_IP6_OK, "unknown-peer packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_ERR_NO_ROUTE,
+          "destination without a configured peer has no route");
+
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_b, addr_a, 0, 0, 253, 64, "bad", 3)
+          == YGG_IP6_OK, "wrong-source packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_ERR_SOURCE,
+          "spoofed local source rejected");
+
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_local_alt, addr_b, 0, 0, 253, 64, "spoof", 5)
+          == YGG_IP6_OK, "spoofed remote packet built");
+    CHECK(ygg_netif_input(net_b, key_a, packet, packet_len)
+          == YGG_NETIF_ERR_SOURCE_KEY, "peer/source key mismatch rejected");
+
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_local_alt, 0, 0, 253, 64, "wrong-dst", 9)
+          == YGG_IP6_OK, "wrong-destination packet built");
+    CHECK(ygg_netif_input(net_b, key_a, packet, packet_len)
+          == YGG_NETIF_ERR_DESTINATION, "nonlocal destination rejected");
+    memcpy(addr_local_alt, addr_b, 16);
+    addr_local_alt[0] |= 0x01;
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_local_alt, 0, 0, 253, 64, "prefix", 6)
+          == YGG_IP6_OK, "subnet-marker destination packet built");
+    CHECK(ygg_netif_input(net_b, key_a, packet, packet_len)
+          == YGG_NETIF_ERR_DESTINATION, "subnet marker rejected as host destination");
+
+    memset(payload, 0x5a, sizeof payload);
+    CHECK(ygg_ip6_build(large_packet, sizeof large_packet, &large_len,
+                        addr_a, addr_b, 0, 0, 253, 64,
+                        payload, sizeof payload) == YGG_IP6_OK,
+          "oversize packet built for MTU check");
+    CHECK(large_len == 1281, "oversize packet length");
+    CHECK(ygg_netif_send(net_a, large_packet, large_len) == YGG_NETIF_ERR_MTU,
+          "outgoing packet over MTU rejected");
+    CHECK(ygg_netif_input(net_b, key_a, large_packet, large_len) == YGG_NETIF_ERR_MTU,
+          "incoming packet over MTU rejected");
+
+    memset(packet, 0, sizeof packet);
+    CHECK(ygg_netif_send(net_a, packet, 40) == YGG_NETIF_ERR_PACKET,
+          "invalid IPv6 packet rejected");
+
+    ygg_netif_destroy(net_a);
+    ygg_netif_destroy(net_b);
+    ygg_keystore_destroy(store_a);
+    ygg_keystore_destroy(store_b);
+}
+
+static void test_mtu_policy(void)
+{
+    uint8_t key[32];
+    ygg_keystore *store;
+    ygg_netif *netif;
+    node_context node;
+
+    make_key(key, 0x31);
+    store = ygg_keystore_create();
+    if (store == NULL) {
+        CHECK(0, "MTU test keystore allocation");
+        return;
+    }
+    memset(&node, 0, sizeof node);
+    node.store = store;
+    memcpy(node.local_key, key, 32);
+    CHECK(ygg_netif_create(key, 1279, route_cb, transmit_cb, receive_cb, &node) == NULL,
+          "MTU below IPv6 minimum rejected");
+    netif = ygg_netif_create(key, 0, route_cb, transmit_cb, receive_cb, &node);
+    CHECK(netif != NULL && ygg_netif_mtu(netif) == 1280,
+          "zero MTU uses IPv6 default");
+    ygg_netif_destroy(netif);
+    netif = ygg_netif_create(key, 70000, route_cb, transmit_cb, receive_cb, &node);
+    CHECK(netif != NULL && ygg_netif_mtu(netif) == 65535,
+          "MTU capped to IPv6 non-jumbo maximum");
+    ygg_netif_destroy(netif);
+    ygg_keystore_destroy(store);
+}
+
+int main(void)
+{
+    test_keystore();
+    test_netif_delivery();
+    test_mtu_policy();
+    printf("netif_checks=%d netif_fails=%d\n", checks, fails);
+    return fails != 0;
+}

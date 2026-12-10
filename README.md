@@ -21,8 +21,8 @@ dependencies; platform-specific code is isolated behind OS guards.
 
 ```
 ironwood/                 portable routing library (Milestone 2 complete)
-include/yggdrasil/        Yggdrasil address and gateway APIs
-src/ygg/                  address mapping, IPv6/UDP wire layer, future TCP stack
+include/yggdrasil/        address, IPv6, key-store, netif, and gateway APIs
+src/ygg/                  address, IPv6/UDP, static routes, virtual netif, TCP stack
 src/os/                   platform-specific backends (as needed)
 tests/                    project-level tests
 ```
@@ -34,9 +34,11 @@ tests/                    project-level tests
 - [x] Milestone 3a1: Yggdrasil address/subnet derivation, partial-key
       recovery, and bloom key transform (`5951a8a`).
 - [x] Milestone 3a2: strict IPv6 base-header and UDP wire helpers with
-      pseudo-header checksums (current work).
-- [ ] Milestone 3b: custom TCP state machine and virtual netif, then the
-      SOCKS5/forwarding/DNS gateway for yggdrasil-c peers.
+      pseudo-header checksums (`134072b`).
+- [x] Milestone 3a3: static key store and validated virtual-netif routing
+      for configured yggdrasil-c peers (current work).
+- [ ] Milestone 3b: custom TCP state machine, then SOCKS5/forwarding/DNS
+      gateway for yggdrasil-c peers.
 - [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
       network (link handshake/framing, encrypted transport, key lookup).
 - [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.

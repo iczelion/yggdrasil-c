@@ -1,0 +1,62 @@
+/* yggdrasil-c: virtual IPv6 interface backed by a packet transport. */
+#ifndef YGGDRASIL_NETIF_H
+#define YGGDRASIL_NETIF_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "yggdrasil/ip6.h"
+
+typedef struct ygg_netif ygg_netif;
+
+typedef enum ygg_netif_result {
+    YGG_NETIF_OK = 0,
+    YGG_NETIF_ERR_ARGUMENT = -1,
+    YGG_NETIF_ERR_PACKET = -2,
+    YGG_NETIF_ERR_MTU = -3,
+    YGG_NETIF_ERR_SOURCE = -4,
+    YGG_NETIF_ERR_DESTINATION = -5,
+    YGG_NETIF_ERR_NO_ROUTE = -6,
+    YGG_NETIF_ERR_AMBIGUOUS_ROUTE = -7,
+    YGG_NETIF_ERR_ROUTE = -8,
+    YGG_NETIF_ERR_TRANSPORT = -9,
+    YGG_NETIF_ERR_SOURCE_KEY = -10,
+    YGG_NETIF_ERR_DELIVERY = -11
+} ygg_netif_result;
+
+/* route: 1 found, 0 absent, -1 ambiguous, other negative error.
+ * transmit: 0 on success. receive: called synchronously with borrowed packet
+ * fields; return 0 on success. */
+typedef int (*ygg_netif_route_fn)(void *context, const uint8_t destination[16],
+                                  uint8_t peer_key_out[32]);
+typedef int (*ygg_netif_transmit_fn)(void *context,
+                                     const uint8_t peer_key[32],
+                                     const uint8_t *packet, size_t length);
+typedef int (*ygg_netif_receive_fn)(void *context,
+                                    const ygg_ip6_view *packet,
+                                    const uint8_t from_key[32]);
+
+ygg_netif *ygg_netif_create(const uint8_t local_key[32], uint32_t mtu,
+                             ygg_netif_route_fn route,
+                             ygg_netif_transmit_fn transmit,
+                             ygg_netif_receive_fn receive,
+                             void *context);
+void ygg_netif_destroy(ygg_netif *netif);
+
+/* send validates source/MTU, resolves the destination key and emits one raw
+ * IPv6 packet. Packets addressed to this node are delivered locally. */
+ygg_netif_result ygg_netif_send(ygg_netif *netif,
+                                const uint8_t *packet, size_t length);
+
+/* input validates destination and that source equals AddrForKey(from_key),
+ * then synchronously delivers to the protocol stack. */
+ygg_netif_result ygg_netif_input(ygg_netif *netif,
+                                 const uint8_t from_key[32],
+                                 const uint8_t *packet, size_t length);
+
+const uint8_t *ygg_netif_address(const ygg_netif *netif);
+const uint8_t *ygg_netif_subnet(const ygg_netif *netif);
+const uint8_t *ygg_netif_local_key(const ygg_netif *netif);
+uint32_t ygg_netif_mtu(const ygg_netif *netif);
+
+#endif /* YGGDRASIL_NETIF_H */
