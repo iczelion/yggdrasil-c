@@ -1,0 +1,340 @@
+/* Incremental SOCKS5 parser/reply tests. */
+#include "yggdrasil/socks5.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int checks;
+static int fails;
+
+#define CHECK(expr, label) do { \
+    checks++; \
+    if (!(expr)) { \
+        fails++; \
+        printf("FAIL %s (line %d)\n", label, __LINE__); \
+    } \
+} while (0)
+
+static ygg_socks5_session *begin_noauth(void)
+{
+    static const uint8_t greeting[] = {5, 1, YGG_SOCKS5_METHOD_NO_AUTH};
+    ygg_socks5_session *session = ygg_socks5_session_create();
+    uint8_t reply[2];
+    size_t consumed = 0;
+    if (session == NULL)
+        return NULL;
+    if (ygg_socks5_feed(session, greeting, sizeof greeting, &consumed) !=
+            YGG_SOCKS5_METHOD_REPLY_READY ||
+        consumed != sizeof greeting ||
+        !ygg_socks5_take_method_reply(session, reply) ||
+        reply[0] != 5 || reply[1] != YGG_SOCKS5_METHOD_NO_AUTH) {
+        ygg_socks5_session_destroy(session);
+        return NULL;
+    }
+    return session;
+}
+
+static void test_fragmented_greeting_and_ipv6_request(void)
+{
+    static const uint8_t greeting_a[] = {5, 2, 2};
+    static const uint8_t greeting_b[] = {0};
+    uint8_t request_bytes[24] = {
+        5, YGG_SOCKS5_CMD_CONNECT, 0, YGG_SOCKS5_ATYP_IPV6,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 7,
+        0x01, 0xbb, 0xaa, 0x55
+    };
+    ygg_socks5_session *session = ygg_socks5_session_create();
+    ygg_socks5_result result;
+    const ygg_socks5_request *request = NULL;
+    uint8_t reply[2];
+    size_t consumed = 0;
+
+    CHECK(session != NULL, "session allocated");
+    if (session == NULL)
+        return;
+    result = ygg_socks5_feed(session, greeting_a, sizeof greeting_a,
+                             &consumed);
+    CHECK(result == YGG_SOCKS5_NEED_MORE && consumed == sizeof greeting_a,
+          "partial greeting is buffered");
+    CHECK(!ygg_socks5_take_method_reply(session, reply),
+          "no method reply before greeting completes");
+    result = ygg_socks5_feed(session, greeting_b, sizeof greeting_b,
+                             &consumed);
+    CHECK(result == YGG_SOCKS5_METHOD_REPLY_READY && consumed == 1,
+          "split greeting selects no-auth");
+    CHECK(ygg_socks5_take_method_reply(session, reply) &&
+          reply[0] == 5 && reply[1] == YGG_SOCKS5_METHOD_NO_AUTH,
+          "no-auth method response bytes");
+
+    result = ygg_socks5_feed(session, request_bytes, 7, &consumed);
+    CHECK(result == YGG_SOCKS5_NEED_MORE && consumed == 7,
+          "IPv6 request is buffered across stream fragments");
+    result = ygg_socks5_feed(session, request_bytes + 7,
+                             sizeof request_bytes - 7, &consumed);
+    CHECK(result == YGG_SOCKS5_REQUEST_READY && consumed == 15,
+          "IPv6 request parsed without consuming following stream bytes");
+    CHECK(ygg_socks5_get_request(session, &request) ==
+              YGG_SOCKS5_REQUEST_READY && request != NULL,
+          "IPv6 request is available");
+    if (request != NULL) {
+        CHECK(request->command == YGG_SOCKS5_CMD_CONNECT,
+              "CONNECT command retained");
+        CHECK(request->address_type == YGG_SOCKS5_ATYP_IPV6,
+              "IPv6 address type retained");
+        CHECK(request->address[0] == 0x20 && request->address[1] == 0x01 &&
+              request->address[2] == 0x0d && request->address[3] == 0xb8 &&
+              request->address[15] == 7,
+              "IPv6 address bytes decoded");
+        CHECK(request->port == 443, "network-order port converted");
+    }
+    CHECK(ygg_socks5_feed(session, request_bytes, 1, &consumed) ==
+              YGG_SOCKS5_ERR_STATE && consumed == 0,
+          "completed session rejects additional request parsing");
+    ygg_socks5_session_destroy(session);
+}
+
+static void test_domain_and_ipv4_requests(void)
+{
+    static const uint8_t domain_request[] = {
+        5, YGG_SOCKS5_CMD_CONNECT, 0, YGG_SOCKS5_ATYP_DOMAIN, 11,
+        'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm',
+        0x01, 0xbb
+    };
+    static const uint8_t ipv4_request[] = {
+        5, YGG_SOCKS5_CMD_CONNECT, 0, YGG_SOCKS5_ATYP_IPV4,
+        192, 0, 2, 55, 0x1f, 0x90
+    };
+    ygg_socks5_session *session;
+    const ygg_socks5_request *request = NULL;
+    size_t consumed;
+    ygg_socks5_result result;
+
+    session = begin_noauth();
+    CHECK(session != NULL, "domain session initialized");
+    if (session == NULL)
+        return;
+    result = ygg_socks5_feed(session, domain_request, sizeof domain_request,
+                             &consumed);
+    CHECK(result == YGG_SOCKS5_REQUEST_READY &&
+          consumed == sizeof domain_request,
+          "domain request parsed");
+    CHECK(ygg_socks5_get_request(session, &request) ==
+              YGG_SOCKS5_REQUEST_READY && request != NULL,
+          "domain request retrieved");
+    if (request != NULL) {
+        CHECK(request->address_type == YGG_SOCKS5_ATYP_DOMAIN,
+              "domain address type retained");
+        CHECK(request->domain_length == 11 &&
+              strcmp(request->domain, "example.com") == 0,
+              "domain name retained with explicit length");
+        CHECK(request->port == 443, "domain request port decoded");
+    }
+    ygg_socks5_session_destroy(session);
+
+    session = begin_noauth();
+    CHECK(session != NULL, "IPv4 session initialized");
+    if (session == NULL)
+        return;
+    result = ygg_socks5_feed(session, ipv4_request, sizeof ipv4_request,
+                             &consumed);
+    CHECK(result == YGG_SOCKS5_REQUEST_READY &&
+          consumed == sizeof ipv4_request,
+          "IPv4 request parsed");
+    CHECK(ygg_socks5_get_request(session, &request) ==
+              YGG_SOCKS5_REQUEST_READY && request != NULL,
+          "IPv4 request retrieved");
+    if (request != NULL) {
+        CHECK(request->address_type == YGG_SOCKS5_ATYP_IPV4 &&
+              request->address[0] == 192 && request->address[1] == 0 &&
+              request->address[2] == 2 && request->address[3] == 55,
+              "IPv4 address bytes decoded");
+        CHECK(request->port == 8080, "IPv4 port decoded");
+    }
+    ygg_socks5_session_destroy(session);
+}
+
+static void test_maximum_domain_length(void)
+{
+    uint8_t request_bytes[262];
+    ygg_socks5_session *session = begin_noauth();
+    const ygg_socks5_request *request = NULL;
+    size_t consumed = 0;
+    ygg_socks5_result result;
+    size_t i;
+
+    CHECK(session != NULL, "maximum-domain session initialized");
+    if (session == NULL)
+        return;
+    request_bytes[0] = 5;
+    request_bytes[1] = YGG_SOCKS5_CMD_CONNECT;
+    request_bytes[2] = 0;
+    request_bytes[3] = YGG_SOCKS5_ATYP_DOMAIN;
+    request_bytes[4] = 255;
+    for (i = 0; i < 255; i++)
+        request_bytes[5 + i] = (uint8_t)('a' + (i % 26));
+    request_bytes[260] = 0x12;
+    request_bytes[261] = 0x34;
+    result = ygg_socks5_feed(session, request_bytes, sizeof request_bytes,
+                             &consumed);
+    CHECK(result == YGG_SOCKS5_REQUEST_READY &&
+          consumed == sizeof request_bytes,
+          "maximum-size domain request parsed without overflow");
+    CHECK(ygg_socks5_get_request(session, &request) ==
+              YGG_SOCKS5_REQUEST_READY && request != NULL,
+          "maximum domain request retrieved");
+    if (request != NULL) {
+        CHECK(request->domain_length == 255 && request->domain[255] == '\0',
+              "255-byte domain length and terminator retained");
+        CHECK(request->port == 0x1234, "maximum domain port decoded");
+    }
+    ygg_socks5_session_destroy(session);
+}
+
+static void test_rejections_and_reply_builder(void)
+{
+    static const uint8_t unsupported_method[] = {5, 1, 2};
+    static const uint8_t no_methods[] = {5, 0};
+    static const uint8_t bad_version[] = {4, 1, YGG_SOCKS5_METHOD_NO_AUTH};
+    static const uint8_t bad_reserved[] = {5, YGG_SOCKS5_CMD_CONNECT, 1,
+                                           YGG_SOCKS5_ATYP_IPV6};
+    static const uint8_t bad_address_type[] = {5, YGG_SOCKS5_CMD_CONNECT, 0, 9};
+    static const uint8_t empty_domain[] = {5, YGG_SOCKS5_CMD_CONNECT, 0,
+                                           YGG_SOCKS5_ATYP_DOMAIN, 0};
+    ygg_socks5_session *session;
+    ygg_socks5_result result;
+    uint8_t method_reply[2];
+    uint8_t reply[YGG_SOCKS5_REPLY_IPV6_SIZE];
+    uint8_t bound[16];
+    size_t consumed;
+    size_t written;
+    size_t i;
+
+    session = ygg_socks5_session_create();
+    CHECK(session != NULL, "zero-method session allocated");
+    if (session != NULL) {
+        result = ygg_socks5_feed(session, no_methods, sizeof no_methods,
+                                 &consumed);
+        CHECK(result == YGG_SOCKS5_METHOD_REJECTED && consumed == 2,
+              "empty method list rejected");
+        CHECK(ygg_socks5_take_method_reply(session, method_reply) &&
+              method_reply[1] == YGG_SOCKS5_METHOD_NONE_ACCEPTABLE,
+              "empty method list gets FF response");
+        ygg_socks5_session_destroy(session);
+    }
+
+    session = ygg_socks5_session_create();
+    CHECK(session != NULL, "bad-version session allocated");
+    if (session != NULL) {
+        result = ygg_socks5_feed(session, bad_version, sizeof bad_version,
+                                 &consumed);
+        CHECK(result == YGG_SOCKS5_METHOD_REJECTED && consumed == 2,
+              "unsupported SOCKS version rejected at header");
+        CHECK(ygg_socks5_take_method_reply(session, method_reply) &&
+              method_reply[0] == 5 &&
+              method_reply[1] == YGG_SOCKS5_METHOD_NONE_ACCEPTABLE,
+              "bad version receives version-5 method rejection");
+        ygg_socks5_session_destroy(session);
+    }
+
+    session = ygg_socks5_session_create();
+    CHECK(session != NULL, "unsupported-method session allocated");
+    if (session != NULL) {
+        result = ygg_socks5_feed(session, unsupported_method,
+                                 sizeof unsupported_method, &consumed);
+        CHECK(result == YGG_SOCKS5_METHOD_REJECTED &&
+              consumed == sizeof unsupported_method,
+              "no acceptable method rejected");
+        CHECK(ygg_socks5_take_method_reply(session, method_reply) &&
+              method_reply[0] == 5 &&
+              method_reply[1] == YGG_SOCKS5_METHOD_NONE_ACCEPTABLE,
+              "unsupported method response is FF");
+        ygg_socks5_session_destroy(session);
+    }
+
+    session = begin_noauth();
+    CHECK(session != NULL, "malformed-request session initialized");
+    if (session != NULL) {
+        result = ygg_socks5_feed(session, bad_reserved, sizeof bad_reserved,
+                                 &consumed);
+        CHECK(result == YGG_SOCKS5_PROTOCOL_REJECTED && consumed == 4,
+              "nonzero reserved field rejected");
+        CHECK(ygg_socks5_rejection_code(session) ==
+                  YGG_SOCKS5_REP_GENERAL_FAILURE,
+              "malformed request maps to general failure");
+        ygg_socks5_session_destroy(session);
+    }
+
+    session = begin_noauth();
+    CHECK(session != NULL, "unsupported-address session initialized");
+    if (session != NULL) {
+        result = ygg_socks5_feed(session, bad_address_type,
+                                 sizeof bad_address_type, &consumed);
+        CHECK(result == YGG_SOCKS5_PROTOCOL_REJECTED && consumed == 4,
+              "unsupported address type rejected");
+        CHECK(ygg_socks5_rejection_code(session) ==
+                  YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED,
+              "unsupported address type maps to REP 8");
+        ygg_socks5_session_destroy(session);
+    }
+
+    session = begin_noauth();
+    CHECK(session != NULL, "empty-domain session initialized");
+    if (session != NULL) {
+        result = ygg_socks5_feed(session, empty_domain, sizeof empty_domain,
+                                 &consumed);
+        CHECK(result == YGG_SOCKS5_PROTOCOL_REJECTED && consumed == 5,
+              "zero-length domain rejected");
+        CHECK(ygg_socks5_rejection_code(session) ==
+                  YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED,
+              "empty domain maps to address-type failure");
+        ygg_socks5_session_destroy(session);
+    }
+
+    for (i = 0; i < sizeof bound; i++)
+        bound[i] = (uint8_t)(i + 1);
+    written = ygg_socks5_build_reply(reply, sizeof reply,
+                                     YGG_SOCKS5_REP_SUCCEEDED, bound, 9001);
+    CHECK(written == YGG_SOCKS5_REPLY_IPV6_SIZE,
+          "IPv6 SOCKS reply has expected size");
+    CHECK(reply[0] == 5 && reply[1] == YGG_SOCKS5_REP_SUCCEEDED &&
+          reply[2] == 0 && reply[3] == YGG_SOCKS5_ATYP_IPV6,
+          "IPv6 SOCKS reply header encoded");
+    CHECK(memcmp(reply + 4, bound, sizeof bound) == 0,
+          "IPv6 bound address copied");
+    CHECK(reply[20] == (uint8_t)(9001 >> 8) && reply[21] == (uint8_t)9001,
+          "bound port encoded in network byte order");
+    written = ygg_socks5_build_reply(reply, sizeof reply,
+                                     YGG_SOCKS5_REP_GENERAL_FAILURE,
+                                     NULL, 0);
+    CHECK(written == YGG_SOCKS5_REPLY_IPV6_SIZE && reply[1] == 1 &&
+          reply[20] == 0 && reply[21] == 0,
+          "failure reply supports a zero IPv6 bind address");
+    for (i = 4; i < 20; i++)
+        CHECK(reply[i] == 0, "null bound address serializes as unspecified");
+    CHECK(ygg_socks5_build_reply(reply, sizeof reply - 1,
+                                 YGG_SOCKS5_REP_GENERAL_FAILURE,
+                                 NULL, 0) == 0,
+          "undersized reply buffer rejected");
+    CHECK(ygg_socks5_build_reply(NULL, sizeof reply,
+                                 YGG_SOCKS5_REP_GENERAL_FAILURE,
+                                 NULL, 0) == 0,
+          "null reply buffer rejected");
+}
+
+int main(void)
+{
+    size_t consumed = 99;
+    CHECK(ygg_socks5_feed(NULL, NULL, 0, &consumed) ==
+              YGG_SOCKS5_ERR_ARGUMENT && consumed == 0,
+          "null session argument rejected");
+    CHECK(ygg_socks5_feed(NULL, (const uint8_t *)"x", 1, NULL) ==
+              YGG_SOCKS5_ERR_ARGUMENT,
+          "null consumed pointer rejected");
+    test_fragmented_greeting_and_ipv6_request();
+    test_domain_and_ipv4_requests();
+    test_maximum_domain_length();
+    test_rejections_and_reply_builder();
+    printf("socks5_checks=%d socks5_fails=%d\n", checks, fails);
+    return fails != 0;
+}

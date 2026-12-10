@@ -17,6 +17,8 @@ ifeq ($(OS),Windows_NT)
   YGG_HJSON_TEST := test_ygg_hjson.exe
   YGG_KEYSEED_TEST := test_ygg_keyseed.exe
   YGG_CONFIG_TEST := test_ygg_config.exe
+  YGG_SOCKS5_TEST := test_ygg_socks5.exe
+  YGG_EVENT_LOOP_TEST := test_ygg_event_loop.exe
 else
   LIBS    += -lpthread
   YGG_ADDR_TEST := test_ygg_addr
@@ -27,6 +29,8 @@ else
   YGG_HJSON_TEST := test_ygg_hjson
   YGG_KEYSEED_TEST := test_ygg_keyseed
   YGG_CONFIG_TEST := test_ygg_config
+  YGG_SOCKS5_TEST := test_ygg_socks5
+  YGG_EVENT_LOOP_TEST := test_ygg_event_loop
 endif
 
 all: ironwood-build ygg-test-bin
@@ -38,7 +42,9 @@ ironwood/libironwood.a:
 	$(MAKE) -C ironwood libironwood.a
 
 ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
-              $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST)
+              $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) \
+              $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
+              $(YGG_EVENT_LOOP_TEST)
 
 $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_addr.c src/ygg/addr.c $(LIBS)
@@ -83,6 +89,14 @@ $(YGG_CONFIG_TEST): tests/test_config.c tests/fixtures/genconf-0.5.15.hjson \
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_config.c \
 	    src/ygg/config.c src/ygg/hjson.c ironwood/libironwood.a $(LIBS)
 
+$(YGG_SOCKS5_TEST): tests/test_socks5.c src/ygg/socks5.c include/yggdrasil/socks5.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_socks5.c src/ygg/socks5.c $(LIBS)
+
+$(YGG_EVENT_LOOP_TEST): tests/test_event_loop.c src/ygg/event_loop.c \
+                        include/yggdrasil/event_loop.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_event_loop.c \
+	    src/ygg/event_loop.c ironwood/libironwood.a $(LIBS)
+
 ygg-test: ygg-test-bin
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
@@ -92,6 +106,8 @@ ygg-test: ygg-test-bin
 	./$(YGG_HJSON_TEST)
 	./$(YGG_KEYSEED_TEST)
 	./$(YGG_CONFIG_TEST)
+	./$(YGG_SOCKS5_TEST)
+	./$(YGG_EVENT_LOOP_TEST)
 
 test: ironwood-test ygg-test
 
@@ -103,6 +119,7 @@ clean:
 	rm -f src/ygg/*.o test_ygg_addr test_ygg_addr.exe test_ygg_ip6 test_ygg_ip6.exe \
 	      test_ygg_net test_ygg_net.exe test_ygg_tcp test_ygg_tcp.exe \
 	      test_ygg_tcp_stack test_ygg_tcp_stack.exe test_ygg_hjson test_ygg_hjson.exe test_ygg_keyseed test_ygg_keyseed.exe \
-	      test_ygg_config test_ygg_config.exe
+	      test_ygg_config test_ygg_config.exe test_ygg_socks5 test_ygg_socks5.exe \
+	      test_ygg_event_loop test_ygg_event_loop.exe
 
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean
