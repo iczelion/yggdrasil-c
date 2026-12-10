@@ -36,8 +36,10 @@ tests/                    project-level tests
 - [x] Milestone 3a2: strict IPv6 base-header and UDP wire helpers with
       pseudo-header checksums (`134072b`).
 - [x] Milestone 3a3: static key store and validated virtual-netif routing
-      for configured yggdrasil-c peers (current work).
-- [ ] Milestone 3b: custom TCP state machine, then SOCKS5/forwarding/DNS
+      for configured yggdrasil-c peers (`2dbc887`).
+- [x] Milestone 3a4: TCP segment framing/checksums and standard option parsing
+      (current work).
+- [ ] Milestone 3b: custom TCP connection state machine, then SOCKS5/forwarding/DNS
       gateway for yggdrasil-c peers.
 - [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
       network (link handshake/framing, encrypted transport, key lookup).

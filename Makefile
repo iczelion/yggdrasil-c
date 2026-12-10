@@ -12,11 +12,13 @@ ifeq ($(OS),Windows_NT)
   YGG_ADDR_TEST := test_ygg_addr.exe
   YGG_IP6_TEST  := test_ygg_ip6.exe
   YGG_NET_TEST  := test_ygg_net.exe
+  YGG_TCP_TEST  := test_ygg_tcp.exe
 else
   LIBS    += -lpthread
   YGG_ADDR_TEST := test_ygg_addr
   YGG_IP6_TEST  := test_ygg_ip6
   YGG_NET_TEST  := test_ygg_net
+  YGG_TCP_TEST  := test_ygg_tcp
 endif
 
 all: ironwood-build ygg-test-bin
@@ -27,13 +29,18 @@ ironwood-build:
 ironwood/libironwood.a:
 	$(MAKE) -C ironwood libironwood.a
 
-ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST)
+ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) $(YGG_TCP_TEST)
 
 $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_addr.c src/ygg/addr.c $(LIBS)
 
 $(YGG_IP6_TEST): tests/test_ip6.c src/ygg/ip6.c include/yggdrasil/ip6.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_ip6.c src/ygg/ip6.c $(LIBS)
+
+$(YGG_TCP_TEST): tests/test_tcp_wire.c src/ygg/tcp_wire.c src/ygg/ip6.c \
+                 include/yggdrasil/tcp_wire.h include/yggdrasil/ip6.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_tcp_wire.c \
+	    src/ygg/tcp_wire.c src/ygg/ip6.c $(LIBS)
 
 $(YGG_NET_TEST): tests/test_netif.c src/ygg/addr.c src/ygg/ip6.c \
                  src/ygg/keystore.c src/ygg/netif.c \
@@ -48,6 +55,7 @@ ygg-test: ygg-test-bin
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
 	./$(YGG_NET_TEST)
+	./$(YGG_TCP_TEST)
 
 test: ironwood-test ygg-test
 
@@ -57,6 +65,6 @@ ironwood-test:
 clean:
 	$(MAKE) -C ironwood clean
 	rm -f test_ygg_addr test_ygg_addr.exe test_ygg_ip6 test_ygg_ip6.exe \
-	      test_ygg_net test_ygg_net.exe
+	      test_ygg_net test_ygg_net.exe test_ygg_tcp test_ygg_tcp.exe
 
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean
