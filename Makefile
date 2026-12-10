@@ -16,6 +16,7 @@ ifeq ($(OS),Windows_NT)
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack.exe
   YGG_HJSON_TEST := test_ygg_hjson.exe
   YGG_KEYSEED_TEST := test_ygg_keyseed.exe
+  YGG_CONFIG_TEST := test_ygg_config.exe
 else
   LIBS    += -lpthread
   YGG_ADDR_TEST := test_ygg_addr
@@ -25,6 +26,7 @@ else
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack
   YGG_HJSON_TEST := test_ygg_hjson
   YGG_KEYSEED_TEST := test_ygg_keyseed
+  YGG_CONFIG_TEST := test_ygg_config
 endif
 
 all: ironwood-build ygg-test-bin
@@ -36,7 +38,7 @@ ironwood/libironwood.a:
 	$(MAKE) -C ironwood libironwood.a
 
 ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
-              $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) $(YGG_KEYSEED_TEST)
+              $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST)
 
 $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_addr.c src/ygg/addr.c $(LIBS)
@@ -75,6 +77,12 @@ $(YGG_HJSON_TEST): tests/test_hjson.c src/ygg/hjson.c include/yggdrasil/hjson.h
 $(YGG_KEYSEED_TEST): tests/test_keyseed.c ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_keyseed.c ironwood/libironwood.a $(LIBS)
 
+$(YGG_CONFIG_TEST): tests/test_config.c tests/fixtures/genconf-0.5.15.hjson \
+                    src/ygg/config.c src/ygg/hjson.c include/yggdrasil/config.h \
+                    include/yggdrasil/hjson.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_config.c \
+	    src/ygg/config.c src/ygg/hjson.c ironwood/libironwood.a $(LIBS)
+
 ygg-test: ygg-test-bin
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
@@ -83,6 +91,7 @@ ygg-test: ygg-test-bin
 	./$(YGG_TCP_STACK_TEST)
 	./$(YGG_HJSON_TEST)
 	./$(YGG_KEYSEED_TEST)
+	./$(YGG_CONFIG_TEST)
 
 test: ironwood-test ygg-test
 
@@ -93,6 +102,7 @@ clean:
 	$(MAKE) -C ironwood clean
 	rm -f src/ygg/*.o test_ygg_addr test_ygg_addr.exe test_ygg_ip6 test_ygg_ip6.exe \
 	      test_ygg_net test_ygg_net.exe test_ygg_tcp test_ygg_tcp.exe \
-	      test_ygg_tcp_stack test_ygg_tcp_stack.exe test_ygg_hjson test_ygg_hjson.exe test_ygg_keyseed test_ygg_keyseed.exe
+	      test_ygg_tcp_stack test_ygg_tcp_stack.exe test_ygg_hjson test_ygg_hjson.exe test_ygg_keyseed test_ygg_keyseed.exe \
+	      test_ygg_config test_ygg_config.exe
 
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean

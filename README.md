@@ -17,17 +17,17 @@ dependencies; platform-specific code is isolated behind OS guards.
   IPv6/TCP/UDP stack and virtual network interface. Windows XP is a later
   runtime target; development starts on the Win7 DEV-PC.
 - Configuration is a compatibility contract, not a new private format:
-  accept the Yggdrasil 0.5.15 `NodeConfig` field names/types and both JSON and
-  HJSON syntax. See `docs/configuration-compatibility.md` before adding CLI or
-  runtime options. The current in-tree C HJSON reader is intentionally behind
-  a small API and has no Go/C++ runtime dependency.
+  use the Yggdrasil 0.5.15 `NodeConfig` field names/types/defaults and accept
+  JSON and HJSON. See `docs/configuration-compatibility.md` before adding CLI
+  or runtime options. The C reader has no Go/C++ runtime dependency; full HJSON
+  grammar conformance remains a tracked follow-up.
 
 ## Layout
 
 ```
 ironwood/                 portable routing library (Milestone 2 complete)
-include/yggdrasil/        address, IPv6, TCP, HJSON, key-store, netif APIs
-src/ygg/                  address, IPv6/UDP, TCP, HJSON, routes, virtual netif
+include/yggdrasil/        address, IPv6, TCP, config, HJSON, key-store, netif APIs
+src/ygg/                  address, IPv6/UDP, TCP, config, HJSON, virtual netif
 tests/                    project-level tests
 src/os/                   platform-specific backends (as needed)
 ```
@@ -47,10 +47,11 @@ src/os/                   platform-specific backends (as needed)
 - [x] Milestone 3b1: cooperative TCP client/server state machine with
       handshakes, retransmission, bounded stream buffers, and FIN/TIME_WAIT;
       tested across two virtual netifs with simulated packet loss (`9c8e4f1`).
-- [x] Milestone 3c1: compact C HJSON/JSON reader; validates the common
-      generated-config syntax forms and malformed-input handling (current).
-- [ ] Milestone 3c2: deserialize the complete Yggdrasil 0.5.15 `NodeConfig`,
-      apply platform defaults, and support private-key loading.
+- [x] Milestone 3c1: compact C HJSON/JSON parser, tested against common
+      generated-config syntax forms and malformed input (`4937c54`).
+- [x] Milestone 3c2: typed Yggdrasil 0.5.15 `NodeConfig` schema, platform
+      defaults, Ed25519 inline/PKCS#8 key loading, and `PrivateKeyPath`
+      precedence; see the compatibility boundary in the config guide.
 - [ ] Milestone 3b2: production event loop, host-socket relay, SOCKS5,
       TCP/UDP forwarders, DNS resolver, and CLI.
 - [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
