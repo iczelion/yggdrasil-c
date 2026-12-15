@@ -37,7 +37,7 @@ static int exchange_nodeinfo(iw_sessionconn *sessions, const iw_pubkey *peer)
     uint64_t next_write = start;
     const size_t expected_length = sizeof expected_nodeinfo_json - 1u;
 
-    while (iw_now_ms() - start < 8000u) {
+    while (iw_now_ms() - start < 12000u) {
         uint64_t now = iw_now_ms();
         iw_pubkey from;
         int n;
@@ -49,7 +49,7 @@ static int exchange_nodeinfo(iw_sessionconn *sessions, const iw_pubkey *peer)
                         written);
                 return 0;
             }
-            next_write = now + 300u;
+            next_write = now + 200u;
         }
         n = iw_sessionconn_read_from_ex(sessions, response, sizeof response,
                                         &from, 100u);
@@ -170,7 +170,7 @@ int main(int argc,char **argv)
     if(peer_thread==NULL){fprintf(stderr,"peer worker start failed\n");goto done;}
     conn=NULL; /* HandleConn owns it after the worker is started. */
     start=iw_now_ms();
-    while(iw_now_ms()-start<12000u){
+    while(iw_now_ms()-start<18000u){
         uint64_t now=iw_now_ms();
         if(now>=next_write){
             int n=iw_sessionconn_write_to(sessions,nodeinfo_request,

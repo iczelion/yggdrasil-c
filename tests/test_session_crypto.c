@@ -202,6 +202,26 @@ static int send_until_received(iw_sessionconn *sender,iw_sessionconn *receiver,
     return 0;
 }
 
+static int empty_session_payload_is_dropped(iw_sessionconn *sender,
+                                            iw_sessionconn *receiver,
+                                            const iw_pubkey *destination,
+                                            const iw_pubkey *expected_source)
+{
+    uint8_t got[128];
+    iw_pubkey from;
+    uint64_t start;
+    int written=iw_sessionconn_write_to(sender,NULL,0,destination);
+    if(written!=0)return 0;
+    start=iw_now_ms();
+    while(iw_now_ms()-start<1000u){
+        int n=iw_sessionconn_read_from_ex(receiver,got,sizeof got,&from,100u);
+        if(n==-IW_ERR_TIMEOUT)return 1;
+        if(n<0)return 0;
+        if(n==0&&iw_pubkey_equal(&from,expected_source))return 0;
+    }
+    return 1;
+}
+
 static int run_session_pair(const char *password_a,const char *password_b,
                             int expect_delivery)
 {
@@ -265,6 +285,8 @@ static int run_session_pair(const char *password_a,const char *password_b,
         (void)send_until_received(sess_a,sess_b,&addr_b,&addr_a,
                                   packet_b,sizeof packet_b,
                                   "subsequent session packet delivered");
+        CHECK("zero-length encrypted session payload is ignored",
+              empty_session_payload_is_dropped(sess_a,sess_b,&addr_b,&addr_a));
     }else{
         int written=iw_sessionconn_write_to(sess_a,packet_a,sizeof packet_a,&addr_b);
         int received=iw_sessionconn_read_from_ex(sess_b,recv_buf,sizeof recv_buf,

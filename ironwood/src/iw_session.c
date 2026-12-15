@@ -725,8 +725,11 @@ static void session_handle_traffic(iw_sessionconn *sessions,
         return;
     }
 
-    (void)session_enqueue_rx(sessions, from, plain + SESSION_BOX_KEY_SIZE,
-                             plain_len - SESSION_BOX_KEY_SIZE);
+    /* Go's Core.ReadFrom discards zero-length frames. Do likewise here so
+     * empty packets cannot bypass the bounded receive-queue byte accounting. */
+    if (plain_len > SESSION_BOX_KEY_SIZE)
+        (void)session_enqueue_rx(sessions, from, plain + SESSION_BOX_KEY_SIZE,
+                                 plain_len - SESSION_BOX_KEY_SIZE);
     if (mode == 1) {
         info->recv_nonce = nonce_value;
     } else if (mode == 2) {

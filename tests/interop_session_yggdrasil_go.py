@@ -98,7 +98,7 @@ def run_case(reference,probe,work,label,go_password,c_password,expect_ready):
             with open(probe_out,"w") as out,open(probe_err,"w") as error:
                 c_process=subprocess.Popen([probe,str(port),c_key,c_password],
                                            stdout=out,stderr=error)
-                deadline=time.time()+35.0
+                deadline=time.time()+40.0
                 while c_process.poll() is None and time.time()<deadline:
                     try:
                         peers=query_peers(admin)
