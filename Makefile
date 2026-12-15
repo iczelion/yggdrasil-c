@@ -19,6 +19,9 @@ ifeq ($(OS),Windows_NT)
   YGG_CONFIG_TEST := test_ygg_config.exe
   YGG_SOCKS5_TEST := test_ygg_socks5.exe
   YGG_DNS_TEST := test_ygg_dns.exe
+  YGG_PEER_HANDSHAKE_TEST := test_ygg_peer_handshake.exe
+  YGG_SESSION_CRYPTO_TEST := test_session_crypto.exe
+  YGG_SESSION_PROBE := session_interop_probe.exe
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop.exe
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server.exe
   YGG_APP := yggdrasil-c.exe
@@ -34,6 +37,9 @@ else
   YGG_CONFIG_TEST := test_ygg_config
   YGG_SOCKS5_TEST := test_ygg_socks5
   YGG_DNS_TEST := test_ygg_dns
+  YGG_PEER_HANDSHAKE_TEST := test_ygg_peer_handshake
+  YGG_SESSION_CRYPTO_TEST := test_session_crypto
+  YGG_SESSION_PROBE := session_interop_probe
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server
   YGG_APP := yggdrasil-c
@@ -50,24 +56,32 @@ ironwood/libironwood.a:
 ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
               $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) \
               $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
-              $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST)
+              $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) \
+              $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST)
 
 $(YGG_APP): src/main.c src/ygg/config.c src/ygg/hjson.c src/ygg/addr.c \
             src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
             src/ygg/tcp_wire.c src/ygg/tcp_stack.c src/ygg/event_loop.c \
             src/ygg/socks5.c src/ygg/socks5_server.c src/ygg/dns.c \
+            src/ygg/blake2b.c src/ygg/peer_handshake.c \
+            src/ygg/sha256.c src/ygg/session_crypto.c \
             include/yggdrasil/config.h include/yggdrasil/hjson.h \
             include/yggdrasil/addr.h include/yggdrasil/ip6.h \
             include/yggdrasil/keystore.h include/yggdrasil/netif.h \
             include/yggdrasil/tcp_stack.h include/yggdrasil/tcp_wire.h \
             include/yggdrasil/event_loop.h include/yggdrasil/socks5.h \
             include/yggdrasil/socks5_server.h include/yggdrasil/dns.h \
-            ironwood/include/ironwood/iw_packetconn.h ironwood/libironwood.a
+            include/yggdrasil/blake2b.h include/yggdrasil/peer_handshake.h \
+            include/yggdrasil/sha256.h include/yggdrasil/session_crypto.h \
+            ironwood/include/ironwood/iw_packetconn.h \
+            ironwood/include/ironwood/iw_session.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c \
 	    src/ygg/config.c src/ygg/hjson.c src/ygg/addr.c src/ygg/ip6.c \
 	    src/ygg/keystore.c src/ygg/netif.c src/ygg/tcp_wire.c \
 	    src/ygg/tcp_stack.c src/ygg/event_loop.c src/ygg/socks5.c \
-	    src/ygg/socks5_server.c src/ygg/dns.c ironwood/libironwood.a $(LIBS)
+	    src/ygg/socks5_server.c src/ygg/dns.c src/ygg/blake2b.c \
+	    src/ygg/peer_handshake.c src/ygg/sha256.c src/ygg/session_crypto.c \
+	    ironwood/libironwood.a $(LIBS)
 
 $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_addr.c src/ygg/addr.c $(LIBS)
@@ -144,6 +158,38 @@ $(YGG_SOCKS5_SERVER_TEST): tests/test_socks5_server.c src/ygg/addr.c src/ygg/ip6
 	    src/ygg/tcp_wire.c src/ygg/tcp_stack.c src/ygg/socks5.c \
 	    src/ygg/event_loop.c src/ygg/socks5_server.c src/ygg/dns.c \
 	    ironwood/libironwood.a $(LIBS)
+$(YGG_PEER_HANDSHAKE_TEST): tests/test_peer_handshake.c src/ygg/blake2b.c \
+                            src/ygg/peer_handshake.c include/yggdrasil/blake2b.h \
+                            include/yggdrasil/peer_handshake.h \
+                            ironwood/include/ironwood/iw_crypto.h \
+                            ironwood/include/ironwood/iw_conn.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_peer_handshake.c \
+	    src/ygg/blake2b.c src/ygg/peer_handshake.c ironwood/libironwood.a $(LIBS)
+
+$(YGG_SESSION_CRYPTO_TEST): tests/test_session_crypto.c src/ygg/sha256.c \
+                            src/ygg/session_crypto.c include/yggdrasil/sha256.h \
+                            include/yggdrasil/session_crypto.h \
+                            ironwood/include/ironwood/iw_crypto.h \
+                            ironwood/include/ironwood/iw_session.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_session_crypto.c \
+	    src/ygg/sha256.c src/ygg/session_crypto.c ironwood/libironwood.a $(LIBS)
+
+$(YGG_SESSION_PROBE): tests/session_interop_probe.c src/ygg/addr.c \
+                       src/ygg/blake2b.c src/ygg/peer_handshake.c \
+                       src/ygg/sha256.c src/ygg/session_crypto.c \
+                       include/yggdrasil/addr.h \
+                       include/yggdrasil/peer_handshake.h \
+                       include/yggdrasil/session_crypto.h \
+                       ironwood/include/ironwood/iw_config.h \
+                       ironwood/include/ironwood/iw_core.h \
+                       ironwood/include/ironwood/iw_packetconn.h \
+                       ironwood/include/ironwood/iw_session.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/session_interop_probe.c \
+	    src/ygg/addr.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
+	    src/ygg/sha256.c src/ygg/session_crypto.c ironwood/libironwood.a $(LIBS)
+
+session-interop-probe: $(YGG_SESSION_PROBE)
+
 ygg-test: ygg-test-bin $(YGG_APP)
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
@@ -157,6 +203,8 @@ ygg-test: ygg-test-bin $(YGG_APP)
 	./$(YGG_EVENT_LOOP_TEST)
 	./$(YGG_DNS_TEST)
 	./$(YGG_SOCKS5_SERVER_TEST)
+	./$(YGG_PEER_HANDSHAKE_TEST)
+	./$(YGG_SESSION_CRYPTO_TEST)
 	./$(YGG_APP) --help
 
 test: ironwood-test ygg-test
@@ -171,6 +219,9 @@ clean:
 	      test_ygg_tcp_stack test_ygg_tcp_stack.exe test_ygg_hjson test_ygg_hjson.exe test_ygg_keyseed test_ygg_keyseed.exe \
 	      test_ygg_config test_ygg_config.exe test_ygg_socks5 test_ygg_socks5.exe \
 	      yggdrasil-c yggdrasil-c.exe \
-	      test_ygg_event_loop test_ygg_event_loop.exe test_ygg_socks5_server test_ygg_socks5_server.exe test_ygg_dns test_ygg_dns.exe
+	      test_ygg_event_loop test_ygg_event_loop.exe test_ygg_socks5_server test_ygg_socks5_server.exe test_ygg_dns test_ygg_dns.exe \
+	      test_ygg_peer_handshake test_ygg_peer_handshake.exe \
+	      test_session_crypto test_session_crypto.exe \
+	      session_interop_probe session_interop_probe.exe
 
-.PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean
+.PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean session-interop-probe

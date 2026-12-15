@@ -42,6 +42,7 @@ OBJS = \
 	src/iw_conn.o \
 	src/iw_peers.o \
 	src/iw_packetconn.o \
+	src/iw_session.o \
 	$(RANDOM_SRC:.c=.o) \
 	$(OS_SRC:.c=.o) \
 	$(SOCKET_SRC:.c=.o)
@@ -86,7 +87,8 @@ $(OBJS): include/ironwood/iw_types.h include/ironwood/iw_wire.h \
          include/ironwood/iw_config.h include/ironwood/iw_map.h \
          include/ironwood/iw_pq.h include/ironwood/iw_core.h \
          include/ironwood/iw_router.h include/ironwood/iw_conn.h \
-         include/ironwood/iw_peers.h include/ironwood/iw_packetconn.h
+         include/ironwood/iw_peers.h include/ironwood/iw_packetconn.h \
+         include/ironwood/iw_session.h
 
 clean:
 	rm -f $(OBJS) libironwood.a \

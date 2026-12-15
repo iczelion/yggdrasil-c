@@ -11,6 +11,10 @@ void randombytes(unsigned char *x, unsigned long long n);
 /* Deterministic seed expansion implemented beside TweetNaCl static primitives. */
 int iw_tn_ed25519_keypair_from_seed(uint8_t pk[32], uint8_t sk[64],
                                       const uint8_t seed[32]);
+int iw_tn_ed25519_public_to_curve25519(uint8_t out[32], const uint8_t ed[32]);
+int iw_tn_ed25519_private_to_curve25519(uint8_t out[32], const uint8_t ed[64]);
+int iw_tn_box_precompute(uint8_t out[32], const uint8_t remote[32],
+                         const uint8_t local[32]);
 
 /* TweetNaCl API: the header carries the full macro chain
  * (crypto_sign -> crypto_sign_ed25519 -> crypto_sign_ed25519_tweet);
@@ -122,6 +126,121 @@ int iw_crypto_verify(const iw_pubkey *key,
     if (sm != stack)
         free(sm);
     return ok;
+}
+
+int iw_ed25519_public_to_curve25519(const iw_pubkey *ed_public,
+                                    uint8_t curve_public[IW_CURVE25519_KEY_SIZE])
+{
+    if (ed_public == NULL || curve_public == NULL ||
+        !iw_pubkey_valid(ed_public->b))
+        return -1;
+    return iw_tn_ed25519_public_to_curve25519(curve_public, ed_public->b);
+}
+
+int iw_ed25519_private_to_curve25519(const iw_privkey *ed_private,
+                                     uint8_t curve_private[IW_CURVE25519_KEY_SIZE])
+{
+    if (ed_private == NULL || curve_private == NULL)
+        return -1;
+    return iw_tn_ed25519_private_to_curve25519(curve_private, ed_private->b);
+}
+
+int iw_box_keypair(uint8_t public_key[IW_CURVE25519_KEY_SIZE],
+                   uint8_t private_key[IW_CURVE25519_KEY_SIZE])
+{
+    if (public_key == NULL || private_key == NULL)
+        return -1;
+    return crypto_box_keypair(public_key, private_key);
+}
+
+int iw_box_precompute(uint8_t shared[IW_CURVE25519_KEY_SIZE],
+                      const uint8_t remote_public[IW_CURVE25519_KEY_SIZE],
+                      const uint8_t local_private[IW_CURVE25519_KEY_SIZE])
+{
+    if (shared == NULL || remote_public == NULL || local_private == NULL)
+        return -1;
+    return iw_tn_box_precompute(shared, remote_public, local_private);
+}
+
+int iw_box_seal_after(uint8_t *ciphertext, size_t ciphertext_capacity,
+                      size_t *ciphertext_length, const uint8_t *plaintext,
+                      size_t plaintext_length,
+                      const uint8_t nonce[IW_BOX_NONCE_SIZE],
+                      const uint8_t shared[IW_CURVE25519_KEY_SIZE])
+{
+    size_t padded_length, result_length;
+    uint8_t *padded_plaintext, *padded_ciphertext;
+    int result;
+    if (ciphertext == NULL || ciphertext_length == NULL || nonce == NULL ||
+        shared == NULL || (plaintext_length != 0 && plaintext == NULL) ||
+        plaintext_length > SIZE_MAX - 32u)
+        return -1;
+    result_length = plaintext_length + IW_BOX_OVERHEAD;
+    if (ciphertext_capacity < result_length)
+        return -1;
+    padded_length = plaintext_length + 32u;
+    padded_plaintext = (uint8_t *)calloc(1, padded_length);
+    padded_ciphertext = (uint8_t *)malloc(padded_length);
+    if (padded_plaintext == NULL || padded_ciphertext == NULL) {
+        free(padded_plaintext);
+        free(padded_ciphertext);
+        return -1;
+    }
+    if (plaintext_length != 0)
+        memcpy(padded_plaintext + 32, plaintext, plaintext_length);
+    result = crypto_box_afternm(padded_ciphertext, padded_plaintext,
+                                (unsigned long long)padded_length, nonce, shared);
+    if (result == 0) {
+        memcpy(ciphertext, padded_ciphertext + 16, result_length);
+        *ciphertext_length = result_length;
+    }
+    memset(padded_plaintext, 0, padded_length);
+    memset(padded_ciphertext, 0, padded_length);
+    free(padded_plaintext);
+    free(padded_ciphertext);
+    return result;
+}
+
+int iw_box_open_after(uint8_t *plaintext, size_t plaintext_capacity,
+                      size_t *plaintext_length, const uint8_t *ciphertext,
+                      size_t ciphertext_length,
+                      const uint8_t nonce[IW_BOX_NONCE_SIZE],
+                      const uint8_t shared[IW_CURVE25519_KEY_SIZE])
+{
+    size_t padded_length, result_length;
+    uint8_t *padded_ciphertext, *padded_plaintext;
+    int result;
+    if (plaintext_length == NULL || ciphertext == NULL || nonce == NULL ||
+        shared == NULL || ciphertext_length < IW_BOX_OVERHEAD ||
+        ciphertext_length > SIZE_MAX - 16u)
+        return -1;
+    result_length = ciphertext_length - IW_BOX_OVERHEAD;
+    if (result_length != 0 && plaintext == NULL)
+        return -1;
+    if (plaintext_capacity < result_length)
+        return -1;
+    padded_length = ciphertext_length + 16u;
+    padded_ciphertext = (uint8_t *)calloc(1, padded_length);
+    padded_plaintext = (uint8_t *)malloc(padded_length);
+    if (padded_ciphertext == NULL || padded_plaintext == NULL) {
+        free(padded_ciphertext);
+        free(padded_plaintext);
+        return -1;
+    }
+    memcpy(padded_ciphertext + 16, ciphertext, ciphertext_length);
+    result = crypto_box_open_afternm(padded_plaintext, padded_ciphertext,
+                                     (unsigned long long)padded_length,
+                                     nonce, shared);
+    if (result == 0) {
+        if (result_length != 0)
+            memcpy(plaintext, padded_plaintext + 32, result_length);
+        *plaintext_length = result_length;
+    }
+    memset(padded_ciphertext, 0, padded_length);
+    memset(padded_plaintext, 0, padded_length);
+    free(padded_ciphertext);
+    free(padded_plaintext);
+    return result;
 }
 
 void iw_random_bytes(uint8_t *buf, size_t len)

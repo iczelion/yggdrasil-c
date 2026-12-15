@@ -78,7 +78,8 @@ static void *pc_maint(void *arg)
 
 /* ---- lifecycle ---- */
 
-iw_packetconn *iw_packetconn_create(const uint8_t *secret)
+iw_packetconn *iw_packetconn_create_with_config(const uint8_t *secret,
+                                                 const iw_config *config)
 {
     iw_packetconn *pc = (iw_packetconn *)calloc(1, sizeof *pc);
     if (!pc)
@@ -87,6 +88,8 @@ iw_packetconn *iw_packetconn_create(const uint8_t *secret)
         free(pc);
         return NULL;
     }
+    if (config != NULL)
+        pc->core.config = *config;
     pc->core.pconn = pc;
     pc->recv_q = iw_queue_create();
     pc->recv_lock = iw_mutex_create();
@@ -108,6 +111,11 @@ iw_packetconn *iw_packetconn_create(const uint8_t *secret)
     iw_router_set_pconn(pc->core.router, &pc_ops, pc);
     pc->maint = iw_thread_create(pc_maint, pc);
     return pc;
+}
+
+iw_packetconn *iw_packetconn_create(const uint8_t *secret)
+{
+    return iw_packetconn_create_with_config(secret, NULL);
 }
 
 void iw_packetconn_free(iw_packetconn *pc)

@@ -9,10 +9,10 @@ dependencies; platform-specific code is isolated behind OS guards.
 - Development and Git operations happen on the DEV-PC; the sandbox is only
   a transport. Each milestone is gated by passing tests and a Git commit.
 - No TUN/TAP for the current SOCKS5 gateway stage.
-- The initial gateway connects yggdrasil-c nodes over plain IPv6 packets
-  carried by ironwood. The later interop milestone adds yggdrasil link
-  compatibility, encrypted sessions, and address/key lookup for the real
-  Yggdrasil network.
+- The initial gateway connects yggdrasil-c nodes over IPv6 packets carried by
+  Ironwood. Milestone 4 incrementally adds Yggdrasil 0.5.x link and session
+  compatibility; passing a link handshake alone does not establish end-to-end
+  network or data-plane compatibility.
 - The gateway replaces yggstack's gVisor dependency with a small project-owned
   IPv6/TCP/UDP stack and virtual network interface. Windows XP is a later
   runtime target; development starts on the Win7 DEV-PC.
@@ -67,8 +67,16 @@ src/os/                   platform-specific backends (as needed)
       integration test covers a request/echo/response across simulated peers.
 - [x] Milestone 3b2e: CLI/runtime that joins Ironwood PacketConn, static key
       routing, the IPv6/TCP stack, event loop, and SOCKS5 server.
-- [ ] Milestone 4: interoperability with yggdrasil 0.5.x peers and the real
-      network (link handshake/framing, encrypted transport, key lookup).
+- [ ] Milestone 4: full interoperability with yggdrasil 0.5.x peers and the
+      real network remains open. Signed TCP metadata, Ironwood peer wire,
+      Yggdrasil Bloom key transformation, and the encrypted session/GroupPassword
+      layer are implemented. Live v0.5.15 tests verify signed session init/ack
+      and a NodeInfo request/response payload exchange with empty and matching
+      GroupPasswords, and reject a mismatch. General IPv6 data-plane delivery,
+      broad routing convergence, end-to-end IPv6/TCP and SOCKS traffic, and
+      remaining transports are still unverified; see
+      `docs/peer-transport-compatibility.md` and both live
+      interop scripts in `tests/`.
 - [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
 
 ## Build and test
@@ -77,9 +85,8 @@ On the Windows DEV-PC, using w64devkit-x86:
 
 ```
 cd /d C:\yggdrasil-c
-set PATH=C:\w64devkit\bin;%PATH%
-mingw32-make
-mingw32-make test
+C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe
+C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe test
 ```
 
 The top-level `all` target builds the `yggdrasil-c` CLI and test binaries;
@@ -97,17 +104,44 @@ Yggdrasil-style `PrivateKey`, `PrivateKeyPath`, `Peers`, `InterfacePeers`,
 initialization generates an ephemeral identity; use `PrivateKeyPath` for a
 persistent node key.
 
-For this pre-Milestone-4 C runtime, each static `Peers` or `Listen` endpoint
-must carry an explicit remote identity, for example
-`tcp://127.0.0.1:9002#<64-hex-public-key>`. `Peers` dials that host and uses the
-suffix as the expected peer key; `Listen` binds and uses it as the expected
-key of inbound peers. The suffix is a C development extension, not a standard
-Yggdrasil URI. `InterfacePeers` entries are treated as ordinary outbound peers
-(without per-interface binding); multicast discovery is not implemented.
-
 The runtime resolves SOCKS5 domain names with the host's IPv6 resolver; system
 DNS can block while resolving. UDP ASSOCIATE forwards IPv6 and IPv6-resolved
 domain targets. SOCKS UDP fragmentation and IPv4 target datagrams are dropped.
-Static configured keys provide direct routes only. The current raw-TCP
-Ironwood runtime does not implement the Yggdrasil 0.5.x TLS/link transport,
-peer discovery, or full network interoperability; Milestone 4 remains open.
+
+Peer endpoints use standard TCP URIs such as `tcp://127.0.0.1:9002`. The
+C runtime accepts the upstream `key`, `priority`, `password`, and `maxbackoff`
+query options, for example:
+
+```text
+tcp://peer.example:9002?key=<64-hex-public-key>&priority=10&password=<link-password>&maxbackoff=4m
+```
+
+`key` may be repeated to pin more than one remote identity. The older
+`#<64-hex-public-key>` suffix remains accepted as a C-only pin extension; it is
+not part of the standard Yggdrasil URI. `password` authenticates the TCP link
+metadata handshake; it is distinct from `GroupPassword`. `GroupPassword` is
+used by the encrypted Ironwood session layer; matching and mismatched password
+behavior has been checked against yggdrasil-go 0.5.15. The live session test
+also verifies a NodeInfo protocol request and its exact Go-generated response
+over the encrypted session; general IPv6 data-plane delivery remains unverified.
+Inbound peers can
+be restricted with `AllowedPublicKeys`.
+
+`InterfacePeers` are currently started as ordinary outbound TCP peers, without
+per-interface binding. Multicast discovery is not implemented. The supported
+link carrier is TCP over IPv4; TLS, QUIC, WebSocket, SOCKS peer transports,
+IPv6 transport, and other discovery paths remain unsupported.
+
+Two live interoperability tests use a yggdrasil-go 0.5.15 reference binary.
+`tests/interop_yggdrasil_go.py` checks signed metadata negotiation, connection
+acceptance, and active peer registration in both TCP dial directions.
+`tests/interop_session_yggdrasil_go.py` builds a C probe and checks encrypted
+session init/ack negotiation over a real routed Ironwood link for empty and
+matching `GroupPassword` values; a mismatch must not establish a session. For
+successful cases, the C probe sends a valid NodeInfo request and checks the
+exact Go-generated response, confirming that Go handled the encrypted request
+and C decrypted the reverse payload. This covers that NodeInfo exchange only;
+it does not establish general IPv6 data-plane delivery, multi-hop route
+convergence, or SOCKS traffic over the real Yggdrasil network. Full Milestone 4
+remains open. See
+`docs/peer-transport-compatibility.md` for the precise boundary and commands.

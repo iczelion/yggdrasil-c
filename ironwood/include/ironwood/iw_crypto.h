@@ -32,6 +32,31 @@ int  iw_crypto_verify(const iw_pubkey *key,
                       const uint8_t *msg, size_t len,
                       const iw_signature *sig);
 
+/* Ed25519-to-Curve25519 conversions and NaCl box operations used by
+ * Yggdrasil's encrypted session layer. */
+#define IW_CURVE25519_KEY_SIZE 32u
+#define IW_BOX_NONCE_SIZE 24u
+#define IW_BOX_OVERHEAD 16u
+int iw_ed25519_public_to_curve25519(const iw_pubkey *ed_public,
+                                    uint8_t curve_public[IW_CURVE25519_KEY_SIZE]);
+int iw_ed25519_private_to_curve25519(const iw_privkey *ed_private,
+                                     uint8_t curve_private[IW_CURVE25519_KEY_SIZE]);
+int iw_box_keypair(uint8_t public_key[IW_CURVE25519_KEY_SIZE],
+                   uint8_t private_key[IW_CURVE25519_KEY_SIZE]);
+int iw_box_precompute(uint8_t shared[IW_CURVE25519_KEY_SIZE],
+                      const uint8_t remote_public[IW_CURVE25519_KEY_SIZE],
+                      const uint8_t local_private[IW_CURVE25519_KEY_SIZE]);
+int iw_box_seal_after(uint8_t *ciphertext, size_t ciphertext_capacity,
+                      size_t *ciphertext_length, const uint8_t *plaintext,
+                      size_t plaintext_length,
+                      const uint8_t nonce[IW_BOX_NONCE_SIZE],
+                      const uint8_t shared[IW_CURVE25519_KEY_SIZE]);
+int iw_box_open_after(uint8_t *plaintext, size_t plaintext_capacity,
+                      size_t *plaintext_length, const uint8_t *ciphertext,
+                      size_t ciphertext_length,
+                      const uint8_t nonce[IW_BOX_NONCE_SIZE],
+                      const uint8_t shared[IW_CURVE25519_KEY_SIZE]);
+
 /* CSPRNG for key generation (backing for TweetNaCl's randombytes). */
 void iw_random_bytes(uint8_t *buf, size_t len);
 

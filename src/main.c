@@ -1,9 +1,9 @@
 /*
- * Minimal C runtime for the SOCKS5 gateway.
- *
- * This milestone uses explicit peer identities on raw TCP endpoints:
- * tcp://host:port#<64-hex-public-key>. It is intentionally not the Yggdrasil
- * 0.5.x authenticated transport (Milestone 4); see README for the limitation.
+ * C SOCKS5 gateway with the first Yggdrasil 0.5.x peer-link slice:
+ * standard tcp:// endpoints, signed metadata handshake, and Ironwood peer wire.
+ * Signed peer links, Yggdrasil-compatible encrypted sessions, and the routed
+ * IPv6/SOCKS data path are integrated; see the compatibility notes for the
+ * remaining end-to-end scope and test boundaries.
  */
 #include "yggdrasil/addr.h"
 #include "yggdrasil/config.h"
@@ -11,10 +11,13 @@
 #include "yggdrasil/ip6.h"
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/netif.h"
+#include "yggdrasil/peer_handshake.h"
 #include "yggdrasil/socks5_server.h"
 #include "yggdrasil/tcp_stack.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_packetconn.h"
+#include "ironwood/iw_session.h"
+#include "yggdrasil/session_crypto.h"
 #include "ironwood/iw_platform.h"
 #include "ironwood/iw_types.h"
 
@@ -23,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <ctype.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -36,20 +40,26 @@
 #define RUNTIME_MAX_WORKERS 128u
 #define RUNTIME_PACKET_CAPACITY (YGG_IP6_HEADER_SIZE + YGG_IP6_MAX_PAYLOAD)
 #define RUNTIME_MAX_ENDPOINTS 128u
+#define RUNTIME_MAX_PEER_PINS 8u
+#define RUNTIME_DEFAULT_MAX_BACKOFF_MS 4096000u
+#define RUNTIME_MIN_MAX_BACKOFF_MS 5000u
 
 typedef struct runtime runtime;
 
 typedef struct peer_endpoint {
     uint32_t ipv4_host_order;
     uint16_t port;
-    iw_pubkey key;
+    iw_pubkey pinned_keys[RUNTIME_MAX_PEER_PINS];
+    size_t pinned_key_count;
+    uint8_t priority;
+    uint32_t max_backoff_ms;
+    uint8_t password[YGG_PEER_PASSWORD_MAX];
+    size_t password_length;
 } peer_endpoint;
 
 typedef struct runtime_listener {
     runtime *owner;
-    uint32_t ipv4_host_order;
-    uint16_t port;
-    iw_pubkey expected_peer;
+    peer_endpoint endpoint;
     iw_tcp_listener *socket;
 } runtime_listener;
 
@@ -67,7 +77,7 @@ typedef struct worker_record {
 typedef struct peer_worker_context {
     runtime *owner;
     iw_conn *connection;
-    iw_pubkey peer_key;
+    peer_endpoint endpoint;
 } peer_worker_context;
 
 typedef struct dial_worker_context {
@@ -78,6 +88,7 @@ typedef struct dial_worker_context {
 struct runtime {
     ygg_config config;
     iw_packetconn *packetconn;
+    iw_sessionconn *sessions;
     ygg_keystore *keystore;
     ygg_netif *netif;
     ygg_tcp_stack *tcp_stack;
@@ -191,45 +202,180 @@ static int parse_host_port(const char *text, int allow_zero,
            resolve_ipv4(host, ipv4_out);
 }
 
-/* Parse the milestone's explicit identity URI:
- * tcp://host:port#<64 lower/upper-case hex chars>. */
+static int uri_decode_component(const char *input, size_t input_length,
+                                char *output, size_t output_capacity)
+{
+    size_t in = 0, out = 0;
+    if (input == NULL || output == NULL || output_capacity == 0)
+        return 0;
+    while (in < input_length) {
+        unsigned char value = (unsigned char)input[in++];
+        if (value == '+') {
+            value = ' ';
+        } else if (value == '%') {
+            int hi, lo;
+            if (in + 1 >= input_length)
+                return 0;
+            hi = hex_nibble(input[in]);
+            lo = hex_nibble(input[in + 1]);
+            if (hi < 0 || lo < 0)
+                return 0;
+            value = (unsigned char)((hi << 4) | lo);
+            in += 2;
+        }
+        if (value == 0 || out + 1 >= output_capacity)
+            return 0;
+        output[out++] = (char)value;
+    }
+    output[out] = '\0';
+    return 1;
+}
+
+static int add_peer_pin(peer_endpoint *endpoint, const char *hex)
+{
+    iw_pubkey key;
+    if (endpoint->pinned_key_count >= RUNTIME_MAX_PEER_PINS ||
+        !parse_public_key(hex, &key))
+        return 0;
+    endpoint->pinned_keys[endpoint->pinned_key_count++] = key;
+    return 1;
+}
+
+static int parse_max_backoff(const char *text, uint32_t *milliseconds_out)
+{
+    const char *p = text;
+    double total = 0.0;
+    if (text == NULL || *text == '\0' || milliseconds_out == NULL)
+        return 0;
+    while (*p != '\0') {
+        char *end = NULL;
+        double amount = strtod(p, &end);
+        double scale;
+        if (end == p || amount < 0.0)
+            return 0;
+        p = end;
+        if (p[0] == 'n' && p[1] == 's') { scale = 0.000001; p += 2; }
+        else if (p[0] == 'u' && p[1] == 's') { scale = 0.001; p += 2; }
+        else if (p[0] == 'm' && p[1] == 's') { scale = 1.0; p += 2; }
+        else if (p[0] == 's') { scale = 1000.0; p++; }
+        else if (p[0] == 'm') { scale = 60000.0; p++; }
+        else if (p[0] == 'h') { scale = 3600000.0; p++; }
+        else return 0;
+        total += amount * scale;
+        if (total > (double)UINT32_MAX)
+            return 0;
+    }
+    if (total < (double)RUNTIME_MIN_MAX_BACKOFF_MS)
+        return 0;
+    *milliseconds_out = (uint32_t)total;
+    return 1;
+}
+
+/* Parse upstream tcp://HOST:PORT URIs plus 0.5.x link options. The old
+ * #<hex-key> pin remains accepted only as a C-runtime extension. */
 static int parse_peer_uri(const char *text, int allow_zero,
                           peer_endpoint *endpoint_out)
 {
-    static const char prefix[] = "tcp://";
-    const char *identity;
+    static const char scheme[] = "tcp://";
+    const char *start, *query, *fragment, *authority_end;
+    size_t i, address_length;
     char host_port[320];
-    size_t address_length;
-    if (text == NULL || endpoint_out == NULL ||
-        strncmp(text, prefix, sizeof prefix - 1) != 0)
-        return 0;
-    identity = strchr(text + sizeof prefix - 1, '#');
-    if (identity == NULL || strchr(identity + 1, '#') != NULL ||
-        !parse_public_key(identity + 1, &endpoint_out->key))
-        return 0;
-    address_length = (size_t)(identity - (text + sizeof prefix - 1));
-    if (address_length == 0 || address_length >= sizeof host_port)
-        return 0;
-    memcpy(host_port, text + sizeof prefix - 1, address_length);
-    host_port[address_length] = '\0';
-    return parse_host_port(host_port, allow_zero,
-                           &endpoint_out->ipv4_host_order,
-                           &endpoint_out->port);
-}
+    int seen_priority = 0, seen_password = 0, seen_backoff = 0;
 
+    if (text == NULL || endpoint_out == NULL ||
+        strlen(text) < sizeof scheme - 1)
+        return 0;
+    for (i = 0; i < sizeof scheme - 1; i++) {
+        if (tolower((unsigned char)text[i]) != scheme[i])
+            return 0;
+    }
+    memset(endpoint_out, 0, sizeof *endpoint_out);
+    endpoint_out->max_backoff_ms = RUNTIME_DEFAULT_MAX_BACKOFF_MS;
+    start = text + sizeof scheme - 1;
+    query = strchr(start, '?');
+    fragment = strchr(start, '#');
+    if (fragment != NULL && strchr(fragment + 1, '#') != NULL)
+        return 0;
+    if (query != NULL && fragment != NULL && query > fragment)
+        return 0;
+    authority_end = text + strlen(text);
+    if (query != NULL && query < authority_end)
+        authority_end = query;
+    if (fragment != NULL && fragment < authority_end)
+        authority_end = fragment;
+    address_length = (size_t)(authority_end - start);
+    if (address_length == 0 || address_length >= sizeof host_port ||
+        memchr(start, '/', address_length) != NULL)
+        return 0;
+    memcpy(host_port, start, address_length);
+    host_port[address_length] = '\0';
+    if (!parse_host_port(host_port, allow_zero,
+                         &endpoint_out->ipv4_host_order,
+                         &endpoint_out->port))
+        return 0;
+
+    if (fragment != NULL && !add_peer_pin(endpoint_out, fragment + 1))
+        return 0;
+    if (query != NULL) {
+        const char *qend = fragment != NULL ? fragment : text + strlen(text);
+        const char *pair = query + 1;
+        while (pair < qend) {
+            const char *amp = (const char *)memchr(pair, '&',
+                                                   (size_t)(qend - pair));
+            const char *pair_end = amp != NULL ? amp : qend;
+            const char *equals = (const char *)memchr(pair, '=',
+                                      (size_t)(pair_end - pair));
+            size_t name_length = (size_t)((equals != NULL ? equals : pair_end) - pair);
+            size_t value_length = equals != NULL ? (size_t)(pair_end - equals - 1) : 0;
+            char name[64], value[512];
+            if (!uri_decode_component(pair, name_length, name, sizeof name) ||
+                !uri_decode_component(equals != NULL ? equals + 1 : pair_end,
+                                      value_length, value, sizeof value))
+                return 0;
+            if (strcmp(name, "key") == 0) {
+                if (value[0] != '\0' && !add_peer_pin(endpoint_out, value))
+                    return 0;
+            } else if (strcmp(name, "priority") == 0 && !seen_priority) {
+                if (value[0] != '\0') {
+                    char *end = NULL;
+                    unsigned long number = strtoul(value, &end, 10);
+                    if (end == value || *end != '\0' || number > 255u)
+                        return 0;
+                    endpoint_out->priority = (uint8_t)number;
+                }
+                seen_priority = 1;
+            } else if (strcmp(name, "password") == 0 && !seen_password) {
+                size_t length = strlen(value);
+                if (length > YGG_PEER_PASSWORD_MAX)
+                    return 0;
+                if (length != 0)
+                    memcpy(endpoint_out->password, value, length);
+                endpoint_out->password_length = length;
+                seen_password = 1;
+            } else if (strcmp(name, "maxbackoff") == 0 && !seen_backoff) {
+                if (value[0] != '\0' &&
+                    !parse_max_backoff(value, &endpoint_out->max_backoff_ms))
+                    return 0;
+                seen_backoff = 1;
+            }
+            pair = amp != NULL ? amp + 1 : qend;
+        }
+    }
+    return 1;
+}
 static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream,
         "Usage: %s [--config FILE] [--socks5-bind IPv4:PORT]\n"
         "       %s --help\n\n"
         "Run the C SOCKS5 gateway. Default bind: 127.0.0.1:1080.\n"
-        "Static Peers and Listen entries must use the milestone endpoint form:\n"
-        "  tcp://HOST:PORT#<64-hex-remote-public-key>\n"
-        "The explicit key suffix is a C-runtime development extension; it is\n"
-        "not the Yggdrasil 0.5.x TLS/transport handshake.\n",
+        "Static Peers and Listen accept standard Yggdrasil TCP URIs:\n"
+        "  tcp://HOST:PORT[?key=HEX&priority=N&password=TEXT&maxbackoff=4m]\n"
+        "The old #<64-hex-key> suffix remains a C-only pin extension.\n"
+        "This build supports TCP/IPv4 link transport; see the compatibility\n"
+        "document for remaining protocol and data-plane gaps.\n",
         program, program);
 }
-
 static int route_packet(void *context, const uint8_t destination[16],
                         uint8_t peer_key_out[32])
 {
@@ -244,9 +390,9 @@ static int transmit_packet(void *context, const uint8_t peer_key[32],
     iw_pubkey destination;
     int result;
     memcpy(destination.b, peer_key, sizeof destination.b);
-    result = iw_packetconn_write_to(owner->packetconn, packet, length,
-                                    &destination);
-    return result == 0 ? 0 : -1;
+    result = iw_sessionconn_write_to(owner->sessions, packet, length,
+                                     &destination);
+    return result == (int)length ? 0 : -1;
 }
 
 static int tcp_emit(void *context, const uint8_t *packet, size_t length)
@@ -300,30 +446,112 @@ static int start_worker(runtime *owner, void *(*function)(void *),
     return 1;
 }
 
+static int inbound_key_allowed(runtime *owner, const iw_pubkey *key)
+{
+    size_t i;
+    if (owner->config.allowed_public_keys.count == 0)
+        return 1;
+    for (i = 0; i < owner->config.allowed_public_keys.count; i++) {
+        iw_pubkey allowed;
+        if (parse_public_key(owner->config.allowed_public_keys.items[i], &allowed) &&
+            iw_pubkey_equal(&allowed, key))
+            return 1;
+    }
+    return 0;
+}
+
+static int complete_peer_handshake(runtime *owner, iw_conn *connection,
+                                   const peer_endpoint *endpoint, int inbound,
+                                   iw_pubkey *peer_key_out,
+                                   uint8_t *priority_out)
+{
+    ygg_peer_metadata remote;
+    const iw_pubkey *local_key;
+    ygg_keystore_result route_result;
+    int result;
+    char key_hex[65];
+    iw_addr key_address;
+
+    result = ygg_peer_handshake(connection, owner->config.private_key,
+                                endpoint->priority,
+                                endpoint->password_length ? endpoint->password : NULL,
+                                endpoint->password_length,
+                                endpoint->pinned_keys,
+                                endpoint->pinned_key_count, &remote);
+    if (result != YGG_PEER_HANDSHAKE_OK) {
+        fprintf(stderr, "%s TCP peer handshake failed: %s\n",
+                inbound ? "inbound" : "outbound",
+                ygg_peer_handshake_strerror(result));
+        return 0;
+    }
+    local_key = iw_packetconn_local_addr(owner->packetconn);
+    if (iw_pubkey_equal(local_key, &remote.public_key)) {
+        fprintf(stderr, "peer handshake rejected: node connected to itself\n");
+        return 0;
+    }
+    if (inbound && !inbound_key_allowed(owner, &remote.public_key)) {
+        iw_pubkey_to_addr(&remote.public_key, &key_address);
+        iw_addr_hex(&key_address, key_hex);
+        fprintf(stderr, "inbound peer %s is not in AllowedPublicKeys\n", key_hex);
+        return 0;
+    }
+    route_result = ygg_keystore_add(owner->keystore, remote.public_key.b);
+    if (route_result < 0) {
+        fprintf(stderr, "could not register authenticated peer route (%d)\n",
+                (int)route_result);
+        return 0;
+    }
+    *peer_key_out = remote.public_key;
+    *priority_out = remote.priority > endpoint->priority ?
+                    remote.priority : endpoint->priority;
+    iw_pubkey_to_addr(&remote.public_key, &key_address);
+    iw_addr_hex(&key_address, key_hex);
+    fprintf(stdout, "Yggdrasil TCP peer %s key=%s priority=%u\n",
+            inbound ? "inbound" : "outbound", key_hex,
+            (unsigned)*priority_out);
+    (void)fflush(stdout);
+    return 1;
+}
+
 static void *peer_worker(void *argument)
 {
     peer_worker_context *context = (peer_worker_context *)argument;
     runtime *owner = context->owner;
     iw_conn *connection = context->connection;
-    iw_pubkey peer_key = context->peer_key;
+    peer_endpoint endpoint = context->endpoint;
+    iw_pubkey peer_key;
+    uint8_t priority = 0;
+    char key_hex[65];
+    iw_addr key_address;
+    int result;
     free(context);
-    (void)iw_packetconn_handle_conn(owner->packetconn, &peer_key,
-                                    connection, 0);
+    if (!complete_peer_handshake(owner, connection, &endpoint, 1,
+                                 &peer_key, &priority)) {
+        close_connection(connection);
+        return NULL;
+    }
+    iw_pubkey_to_addr(&peer_key, &key_address);
+    iw_addr_hex(&key_address, key_hex);
+    result = iw_packetconn_handle_conn(owner->packetconn, &peer_key,
+                                       connection, priority);
+    if (!stop_requested)
+        fprintf(stderr, "inbound Ironwood peer session ended key=%s (%d)\n",
+                key_hex, result);
     return NULL;
 }
 
 static int start_peer_connection(runtime *owner, iw_conn *connection,
-                                 const iw_pubkey *peer_key)
+                                 const peer_endpoint *endpoint)
 {
     peer_worker_context *context;
-    if (connection == NULL || peer_key == NULL || stop_requested)
+    if (connection == NULL || endpoint == NULL || stop_requested)
         return 0;
     context = (peer_worker_context *)calloc(1, sizeof *context);
     if (context == NULL)
         return 0;
     context->owner = owner;
     context->connection = connection;
-    context->peer_key = *peer_key;
+    context->endpoint = *endpoint;
     if (!start_worker(owner, peer_worker, context, WORKER_PEER)) {
         free(context);
         return 0;
@@ -331,29 +559,66 @@ static int start_peer_connection(runtime *owner, iw_conn *connection,
     return 1;
 }
 
+static void wait_before_retry(runtime *owner, uint32_t milliseconds)
+{
+    while (milliseconds != 0 && !stop_requested &&
+           !iw_packetconn_is_closed(owner->packetconn)) {
+        uint32_t slice = milliseconds > 100u ? 100u : milliseconds;
+        iw_sleep_ms(slice);
+        milliseconds -= slice;
+    }
+}
+
 static void *dial_peer_worker(void *argument)
 {
     dial_worker_context *context = (dial_worker_context *)argument;
     runtime *owner = context->owner;
     peer_endpoint endpoint = context->endpoint;
-    iw_conn *connection = NULL;
+    uint32_t backoff_ms = 2000u;
     free(context);
-    if (iw_tcp_connect(endpoint.ipv4_host_order, endpoint.port,
-                       &connection) != 0) {
-        fprintf(stderr, "peer connect failed: %u.%u.%u.%u:%u\n",
-                (unsigned)((endpoint.ipv4_host_order >> 24) & 255u),
-                (unsigned)((endpoint.ipv4_host_order >> 16) & 255u),
-                (unsigned)((endpoint.ipv4_host_order >> 8) & 255u),
-                (unsigned)(endpoint.ipv4_host_order & 255u),
-                (unsigned)endpoint.port);
-        return NULL;
+    while (!stop_requested && !iw_packetconn_is_closed(owner->packetconn)) {
+        iw_conn *connection = NULL;
+        iw_pubkey peer_key;
+        uint8_t priority = 0;
+        int session_result;
+        if (iw_tcp_connect(endpoint.ipv4_host_order, endpoint.port,
+                           &connection) != 0) {
+            fprintf(stderr, "peer TCP connect failed: %u.%u.%u.%u:%u\n",
+                    (unsigned)((endpoint.ipv4_host_order >> 24) & 255u),
+                    (unsigned)((endpoint.ipv4_host_order >> 16) & 255u),
+                    (unsigned)((endpoint.ipv4_host_order >> 8) & 255u),
+                    (unsigned)(endpoint.ipv4_host_order & 255u),
+                    (unsigned)endpoint.port);
+        } else if (stop_requested) {
+            close_connection(connection);
+            break;
+        } else if (!complete_peer_handshake(owner, connection, &endpoint, 0,
+                                            &peer_key, &priority)) {
+            close_connection(connection);
+        } else {
+            session_result = iw_packetconn_handle_conn(owner->packetconn,
+                                                       &peer_key, connection,
+                                                       priority);
+            if (stop_requested || iw_packetconn_is_closed(owner->packetconn))
+                break;
+            {
+                char key_hex[65];
+                iw_addr key_address;
+                iw_pubkey_to_addr(&peer_key, &key_address);
+                iw_addr_hex(&key_address, key_hex);
+                fprintf(stderr, "outbound Ironwood peer session ended key=%s (%d)\n",
+                        key_hex, session_result);
+            }
+            backoff_ms = 2000u;
+        }
+        wait_before_retry(owner, backoff_ms);
+        if (backoff_ms < endpoint.max_backoff_ms) {
+            if (backoff_ms > endpoint.max_backoff_ms / 2u)
+                backoff_ms = endpoint.max_backoff_ms;
+            else
+                backoff_ms *= 2u;
+        }
     }
-    if (stop_requested) {
-        close_connection(connection);
-        return NULL;
-    }
-    if (!start_peer_connection(owner, connection, &endpoint.key))
-        close_connection(connection);
     return NULL;
 }
 
@@ -373,15 +638,13 @@ static void *listener_worker(void *argument)
             close_connection(connection);
             break;
         }
-        if (!start_peer_connection(owner, connection,
-                                   &listener->expected_peer)) {
+        if (!start_peer_connection(owner, connection, &listener->endpoint)) {
             close_connection(connection);
             fprintf(stderr, "could not start inbound peer worker\n");
         }
     }
     return NULL;
 }
-
 static void join_workers(runtime *owner, worker_kind kind)
 {
     size_t i;
@@ -400,13 +663,13 @@ static void wake_listeners(runtime *owner)
     size_t i;
     for (i = 0; i < owner->listener_count; i++) {
         runtime_listener *listener = &owner->listeners[i];
-        uint32_t address = listener->ipv4_host_order;
+        uint32_t address = listener->endpoint.ipv4_host_order;
         iw_conn *connection = NULL;
-        if (listener->socket == NULL || listener->port == 0)
+        if (listener->socket == NULL || listener->endpoint.port == 0)
             continue;
         if (address == 0)
             address = 0x7f000001u;
-        if (iw_tcp_connect(address, listener->port, &connection) == 0)
+        if (iw_tcp_connect(address, listener->endpoint.port, &connection) == 0)
             close_connection(connection);
     }
 }
@@ -466,12 +729,18 @@ static void cleanup_runtime(runtime *owner)
         }
     }
 
-    /* Dialers can still finish connecting after the stop request; wait for
-     * them before closing PacketConn so no peer worker can be added afterward. */
-    join_workers(owner, WORKER_DIAL);
+    /* Closing PacketConn terminates active Ironwood streams. Outbound workers
+     * then stop retrying, and inbound handshakes have a six-second read limit. */
+    if (owner->sessions != NULL)
+        iw_sessionconn_close(owner->sessions);
     if (owner->packetconn != NULL)
         (void)iw_packetconn_close(owner->packetconn);
+    join_workers(owner, WORKER_DIAL);
     join_workers(owner, WORKER_PEER);
+    if (owner->sessions != NULL) {
+        iw_sessionconn_free(owner->sessions);
+        owner->sessions = NULL;
+    }
     if (owner->packetconn != NULL) {
         iw_packetconn_free(owner->packetconn);
         owner->packetconn = NULL;
@@ -542,6 +811,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "configuration has no Ed25519 private key\n");
         goto cleanup;
     }
+    for (i = 0; i < owner.config.allowed_public_keys.count; i++) {
+        iw_pubkey allowed;
+        if (!parse_public_key(owner.config.allowed_public_keys.items[i], &allowed)) {
+            fprintf(stderr, "invalid AllowedPublicKeys entry at index %lu\n",
+                    (unsigned long)i);
+            goto cleanup;
+        }
+    }
     if (owner.config.peers.count > RUNTIME_MAX_ENDPOINTS ||
         owner.config.listen.count > RUNTIME_MAX_ENDPOINTS) {
         fprintf(stderr, "too many peer/listen endpoints (limit %u each)\n",
@@ -576,8 +853,8 @@ int main(int argc, char **argv)
             if (!parse_peer_uri(owner.config.peers.items[i], 0,
                                 &owner.peers[peer_index])) {
                 fprintf(stderr,
-                        "unsupported Peers entry: %s\n"
-                        "expected tcp://HOST:PORT#<64-hex-remote-public-key>\n",
+                        "unsupported Peers TCP entry: %s\n"
+                        "expected tcp://HOST:PORT with optional key, priority, password, or maxbackoff query options\n",
                         owner.config.peers.items[i]);
                 goto cleanup;
             }
@@ -591,8 +868,8 @@ int main(int argc, char **argv)
                 if (!parse_peer_uri(list->items[j], 0,
                                     &owner.peers[peer_index])) {
                     fprintf(stderr,
-                            "unsupported InterfacePeers entry: %s\n"
-                            "expected tcp://HOST:PORT#<64-hex-remote-public-key>\n",
+                            "unsupported InterfacePeers TCP entry: %s\n"
+                            "expected tcp://HOST:PORT with optional link query options\n",
                             list->items[j]);
                     goto cleanup;
                 }
@@ -604,15 +881,13 @@ int main(int argc, char **argv)
         peer_endpoint parsed;
         if (!parse_peer_uri(owner.config.listen.items[i], 1, &parsed)) {
             fprintf(stderr,
-                    "unsupported Listen entry: %s\n"
-                    "expected tcp://HOST:PORT#<64-hex-expected-peer-public-key>\n",
+                    "unsupported Listen TCP entry: %s\n"
+                    "expected tcp://HOST:PORT with optional link query options\n",
                     owner.config.listen.items[i]);
             goto cleanup;
         }
         owner.listeners[i].owner = &owner;
-        owner.listeners[i].ipv4_host_order = parsed.ipv4_host_order;
-        owner.listeners[i].port = parsed.port;
-        owner.listeners[i].expected_peer = parsed.key;
+        owner.listeners[i].endpoint = parsed;
     }
     if (owner.config.interface_peers_count != 0) {
         fprintf(stderr,
@@ -622,10 +897,36 @@ int main(int argc, char **argv)
     if (owner.config.multicast_interfaces_count != 0)
         fprintf(stderr, "note: MulticastInterfaces are not started by this runtime\n");
 
-    owner.packetconn = iw_packetconn_create(owner.config.private_key);
+    {
+        iw_config packetconn_config;
+        iw_config_defaults(&packetconn_config);
+        packetconn_config.bloom_transform = ygg_addr_bloom_xform;
+        owner.packetconn = iw_packetconn_create_with_config(
+            owner.config.private_key, &packetconn_config);
+    }
     if (owner.packetconn == NULL) {
-        fprintf(stderr, "could not create Ironwood PacketConn\n");
+        fprintf(stderr, "could not create raw Ironwood PacketConn\n");
         goto cleanup;
+    }
+    {
+        ygg_session_group_auth auth;
+        const char *password = owner.config.group_password != NULL ?
+                               owner.config.group_password : "";
+        const uint8_t *preimage;
+        size_t preimage_length;
+        if (ygg_session_group_auth_init(&auth, (const uint8_t *)password,
+                                        strlen(password)) != 0) {
+            fprintf(stderr, "could not derive encrypted-session GroupPassword\n");
+            goto cleanup;
+        }
+        preimage = ygg_session_group_auth_preimage(&auth, &preimage_length);
+        owner.sessions = iw_sessionconn_create(owner.packetconn,
+                            owner.config.private_key, preimage, preimage_length);
+        memset(&auth, 0, sizeof auth);
+        if (owner.sessions == NULL) {
+            fprintf(stderr, "could not create encrypted Ironwood session layer\n");
+            goto cleanup;
+        }
     }
     owner.keystore = ygg_keystore_create();
     if (owner.keystore == NULL) {
@@ -642,35 +943,43 @@ int main(int argc, char **argv)
             goto cleanup;
         }
         for (i = 0; i < owner.peer_count; i++) {
-            ygg_keystore_result result;
-            if (memcmp(owner.peers[i].key.b, local_key->b, IW_PUBKEY_SIZE) == 0) {
-                fprintf(stderr, "a peer endpoint names this node's own public key\n");
-                goto cleanup;
-            }
-            result = ygg_keystore_add(owner.keystore, owner.peers[i].key.b);
-            if (result < 0) {
-                fprintf(stderr, "could not add a peer to the route table\n");
-                goto cleanup;
+            size_t j;
+            for (j = 0; j < owner.peers[i].pinned_key_count; j++) {
+                ygg_keystore_result result;
+                const iw_pubkey *key = &owner.peers[i].pinned_keys[j];
+                if (iw_pubkey_equal(key, local_key)) {
+                    fprintf(stderr, "a peer endpoint pins this node's own public key\n");
+                    goto cleanup;
+                }
+                result = ygg_keystore_add(owner.keystore, key->b);
+                if (result < 0) {
+                    fprintf(stderr, "could not add a pinned peer route\n");
+                    goto cleanup;
+                }
             }
         }
         for (i = 0; i < owner.listener_count; i++) {
-            ygg_keystore_result result;
-            if (memcmp(owner.listeners[i].expected_peer.b, local_key->b,
-                       IW_PUBKEY_SIZE) == 0) {
-                fprintf(stderr, "a listener's expected key is this node's own key\n");
-                goto cleanup;
-            }
-            result = ygg_keystore_add(owner.keystore,
-                                      owner.listeners[i].expected_peer.b);
-            if (result < 0) {
-                fprintf(stderr, "could not add a listener peer to the route table\n");
-                goto cleanup;
+            size_t j;
+            for (j = 0; j < owner.listeners[i].endpoint.pinned_key_count; j++) {
+                ygg_keystore_result result;
+                const iw_pubkey *key = &owner.listeners[i].endpoint.pinned_keys[j];
+                if (iw_pubkey_equal(key, local_key)) {
+                    fprintf(stderr, "a listener pins this node's own public key\n");
+                    goto cleanup;
+                }
+                result = ygg_keystore_add(owner.keystore, key->b);
+                if (result < 0) {
+                    fprintf(stderr, "could not add a listener pin route\n");
+                    goto cleanup;
+                }
             }
         }
     }
-    packet_mtu = iw_packetconn_mtu(owner.packetconn);
-    if (packet_mtu == 0)
-        packet_mtu = YGG_IP6_HEADER_SIZE + YGG_IP6_MAX_PAYLOAD;
+    packet_mtu = iw_sessionconn_mtu(owner.sessions);
+    if (packet_mtu < YGG_IP6_HEADER_SIZE) {
+        fprintf(stderr, "encrypted-session MTU is too small for IPv6\n");
+        goto cleanup;
+    }
     if (packet_mtu > UINT32_MAX)
         packet_mtu = UINT32_MAX;
     interface_mtu = (uint32_t)packet_mtu;
@@ -709,14 +1018,14 @@ int main(int argc, char **argv)
 
     for (i = 0; i < owner.listener_count; i++) {
         runtime_listener *listener = &owner.listeners[i];
-        if (iw_tcp_listen(listener->ipv4_host_order, listener->port,
-                          &listener->socket) != 0) {
+        if (iw_tcp_listen(listener->endpoint.ipv4_host_order,
+                          listener->endpoint.port, &listener->socket) != 0) {
             fprintf(stderr, "could not start configured TCP peer listener %lu\n",
                     (unsigned long)i);
             goto cleanup;
         }
-        listener->port = iw_tcp_listener_port(listener->socket);
-        if (listener->port == 0 ||
+        listener->endpoint.port = iw_tcp_listener_port(listener->socket);
+        if (listener->endpoint.port == 0 ||
             !start_worker(&owner, listener_worker, listener,
                           WORKER_LISTENER)) {
             fprintf(stderr, "could not start peer accept worker\n");
@@ -742,6 +1051,9 @@ int main(int argc, char **argv)
     ygg_addr_format(local_address, address_text);
     fprintf(stdout, "Yggdrasil C gateway address: %s\n", address_text);
     fprintf(stdout, "Ironwood public key: %s\n", public_key_hex);
+    fprintf(stderr,
+            "notice: TCP link handshake, Ironwood routing, encrypted sessions, "
+            "and GroupPassword authentication are enabled\n");
     fprintf(stdout, "SOCKS5 TCP listening at %u.%u.%u.%u:%u\n",
             (unsigned)((socks_bind_ipv4 >> 24) & 255u),
             (unsigned)((socks_bind_ipv4 >> 16) & 255u),
@@ -770,8 +1082,8 @@ int main(int argc, char **argv)
         while (received_count++ < 64u && !stop_requested) {
             uint8_t packet[RUNTIME_PACKET_CAPACITY];
             iw_pubkey from;
-            int length = iw_packetconn_read_from_ex(
-                owner.packetconn, packet, sizeof packet, &from, 1u);
+            int length = iw_sessionconn_read_from_ex(
+                owner.sessions, packet, sizeof packet, &from, 1u);
             if (length == -IW_ERR_TIMEOUT)
                 break;
             if (length == -IW_ERR_CLOSED) {

@@ -301,7 +301,14 @@ int iw_net_peer_run(iw_net_peer *np)
     iw_core *c = np->ps->core;
     int err = 0;
 
-    np->conn->ops->set_recv_timeout(np->conn, c->config.peer_timeout_ms);
+    /*
+     * The upstream peer monitor applies peer_timeout only after sending a
+     * non-keepalive packet and waiting for a response. A fixed socket receive
+     * timeout here disconnects healthy idle peers. Leave reads blocking until
+     * response-deadline tracking is implemented; closing the socket still
+     * wakes the reader during teardown.
+     */
+    np->conn->ops->set_recv_timeout(np->conn, 0);
     iw_mutex_lock(c->lock);
     iw_router_add_peer(c->router, &np->base);
     iw_mutex_unlock(c->lock);

@@ -15,6 +15,11 @@ typedef struct iw_packetconn iw_packetconn;
 /* NewPacketConn: defaults + crypto + router + peers + maintenance
  * thread (tick + keepalives). secret = ed25519 private key (64 bytes). */
 iw_packetconn *iw_packetconn_create(const uint8_t *secret);
+/* As above, but use a fully initialized iw_config before starting the router.
+ * Pass NULL for defaults; otherwise start from iw_config_defaults() and apply
+ * the desired callbacks/options before passing the config. */
+iw_packetconn *iw_packetconn_create_with_config(const uint8_t *secret,
+                                                 const iw_config *config);
 void iw_packetconn_free(iw_packetconn *pc);
 
 /* Blocks while the conn is in use (Go HandleConn). On return the conn is

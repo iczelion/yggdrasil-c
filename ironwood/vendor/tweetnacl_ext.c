@@ -90,3 +90,64 @@ int iw_tn_ed25519_keypair_from_seed(uint8_t pk[32], uint8_t sk[64],
         sk[32 + i] = pk[i];
     return 0;
 }
+
+/* Convert Ed25519 identity keys to the Curve25519 representation used by
+ * golang.org/x/crypto/nacl/box. */
+int iw_tn_ed25519_public_to_curve25519(uint8_t out[32], const uint8_t ed[32])
+{
+    gf p[4], numerator, denominator, inverse, u;
+    if (out == NULL || ed == NULL || !iw_tn_pubkey_valid(ed) ||
+        unpackneg(p, ed) != 0)
+        return -1;
+    /* unpackneg gives affine Y in p[1] with projective Z = 1.
+     * Montgomery u = (1 + y) / (1 - y). */
+    A(numerator, p[2], p[1]);
+    Z(denominator, p[2], p[1]);
+    inv25519(inverse, denominator);
+    M(u, numerator, inverse);
+    pack25519(out, u);
+    memset(p, 0, sizeof p);
+    memset(numerator, 0, sizeof numerator);
+    memset(denominator, 0, sizeof denominator);
+    memset(inverse, 0, sizeof inverse);
+    memset(u, 0, sizeof u);
+    return 0;
+}
+
+int iw_tn_ed25519_private_to_curve25519(uint8_t out[32], const uint8_t ed[64])
+{
+    uint8_t digest[64];
+    if (out == NULL || ed == NULL)
+        return -1;
+    if (crypto_hash(digest, ed, 32) != 0) {
+        memset(digest, 0, sizeof digest);
+        return -1;
+    }
+    memcpy(out, digest, 32);
+    memset(digest, 0, sizeof digest);
+    return 0;
+}
+
+/* NaCl box precomputation with Go's Curve25519 all-zero shared-secret check. */
+int iw_tn_box_precompute(uint8_t out[32], const uint8_t remote[32],
+                         const uint8_t local[32])
+{
+    uint8_t shared[32];
+    uint8_t nonzero = 0;
+    unsigned i;
+    if (out == NULL || remote == NULL || local == NULL)
+        return -1;
+    if (crypto_scalarmult(shared, local, remote) != 0) {
+        memset(shared, 0, sizeof shared);
+        return -1;
+    }
+    for (i = 0; i < sizeof shared; i++)
+        nonzero |= shared[i];
+    if (nonzero == 0) {
+        memset(shared, 0, sizeof shared);
+        return -1;
+    }
+    crypto_core_hsalsa20(out, _0, shared, sigma);
+    memset(shared, 0, sizeof shared);
+    return 0;
+}
