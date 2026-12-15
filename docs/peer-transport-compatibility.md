@@ -49,14 +49,21 @@ handled the C request and that C decrypted a Go payload in the reverse
 direction. The test checks empty `GroupPassword`, a shared non-empty password,
 and rejection of a mismatched password; it also observes the Go admin API
 reporting the C peer as up while the session is live. These assertions cover
-this NodeInfo protocol exchange only, not arbitrary IPv6 data-plane packets.
+that NodeInfo protocol exchange.
 
-The session probe proves delivery and handling of a NodeInfo protocol payload
-in both directions, but does **not** prove arbitrary IPv6/data-plane packet
-delivery, full Yggdrasil data-plane compatibility, multi-hop routing
-convergence, or SOCKS traffic across the real Yggdrasil network. These tests
-deliberately do not claim full 0.5.x
-interoperability.
+`tests/interop_session_udp_yggdrasil_go.py` adds one deliberately narrow data
+packet check with a matching non-empty `GroupPassword`: C builds a checksum-valid
+74-byte IPv6/UDP packet using the peers' Yggdrasil addresses and sends it once
+as encrypted session traffic. After the NodeInfo exchange has settled, the
+harness records a stable Go `getSessions.bytes_recvd` baseline and requires an
+exact 74-byte increase. The Go node runs with `IfName: none`; this demonstrates
+arrival/decryption into the Go session receive path, not consumption by
+`Core.ReadFrom`, TUN or a host UDP socket.
+
+Together, these tests do **not** prove UDP socket delivery or a UDP reply,
+bidirectional application data-plane traffic, broad IPv6 compatibility,
+multi-hop routing convergence, or SOCKS traffic across the real Yggdrasil
+network. They deliberately do not claim full 0.5.x interoperability.
 
 On Windows with the v0.5.15 reference executable installed at its default
 path, build the app and session probe, then run:
@@ -66,6 +73,7 @@ cd /d C:\yggdrasil-c
 C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe yggdrasil-c.exe session-interop-probe
 python tests\interop_yggdrasil_go.py
 python tests\interop_session_yggdrasil_go.py
+python tests\interop_session_udp_yggdrasil_go.py
 ```
 
 Use `--reference PATH` for a different location, or `--keep` to retain test
@@ -74,9 +82,10 @@ configs, which contain generated private keys.
 
 ## Remaining work / known limits
 
-- Verify general encrypted data-plane delivery (the Go `typeSessionTraffic`
-  path) in both directions using IPv6 packets or an equivalent application
-  harness; the current live probe covers only the NodeInfo protocol exchange.
+- Verify that Go consumes IPv6 packets from `Core.ReadFrom` and delivers them
+  to a TUN/host UDP endpoint, and verify a UDP response in the reverse direction.
+  The current live UDP check proves only one C-to-Go packet reached the encrypted
+  session receive path.
 - Verify sustained route convergence between real C/Go nodes; then run
   end-to-end IPv6/TCP and SOCKS5 traffic tests across the real peer link.
 - Port the peer monitor's response-deadline semantics. The current C reader
@@ -89,5 +98,6 @@ configs, which contain generated private keys.
   fixtures.
 
 `GroupPassword` now participates in the encrypted session handshake. Matching
-and mismatched values are covered by the live session-interoperability probe;
-general encrypted IPv6/data-plane traffic remains unverified.
+and mismatched values are covered by the live session-interoperability probe.
+Beyond the single 74-byte C-to-Go UDP packet reaching the session receive path,
+end-to-end encrypted IPv6/data-plane traffic remains unverified.

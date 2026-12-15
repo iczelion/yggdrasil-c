@@ -175,9 +175,9 @@ $(YGG_SESSION_CRYPTO_TEST): tests/test_session_crypto.c src/ygg/sha256.c \
 	    src/ygg/sha256.c src/ygg/session_crypto.c ironwood/libironwood.a $(LIBS)
 
 $(YGG_SESSION_PROBE): tests/session_interop_probe.c src/ygg/addr.c \
-                       src/ygg/blake2b.c src/ygg/peer_handshake.c \
+                       src/ygg/ip6.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
                        src/ygg/sha256.c src/ygg/session_crypto.c \
-                       include/yggdrasil/addr.h \
+                       include/yggdrasil/addr.h include/yggdrasil/ip6.h \
                        include/yggdrasil/peer_handshake.h \
                        include/yggdrasil/session_crypto.h \
                        ironwood/include/ironwood/iw_config.h \
@@ -185,7 +185,7 @@ $(YGG_SESSION_PROBE): tests/session_interop_probe.c src/ygg/addr.c \
                        ironwood/include/ironwood/iw_packetconn.h \
                        ironwood/include/ironwood/iw_session.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/session_interop_probe.c \
-	    src/ygg/addr.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
+	    src/ygg/addr.c src/ygg/ip6.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
 	    src/ygg/sha256.c src/ygg/session_crypto.c ironwood/libironwood.a $(LIBS)
 
 session-interop-probe: $(YGG_SESSION_PROBE)

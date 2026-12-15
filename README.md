@@ -70,13 +70,16 @@ src/os/                   platform-specific backends (as needed)
 - [ ] Milestone 4: full interoperability with yggdrasil 0.5.x peers and the
       real network remains open. Signed TCP metadata, Ironwood peer wire,
       Yggdrasil Bloom key transformation, and the encrypted session/GroupPassword
-      layer are implemented. Live v0.5.15 tests verify signed session init/ack
-      and a NodeInfo request/response payload exchange with empty and matching
-      GroupPasswords, and reject a mismatch. General IPv6 data-plane delivery,
-      broad routing convergence, end-to-end IPv6/TCP and SOCKS traffic, and
-      remaining transports are still unverified; see
-      `docs/peer-transport-compatibility.md` and both live
-      interop scripts in `tests/`.
+      layer are implemented. Live v0.5.15 tests verify signed session init/ack,
+      a NodeInfo request/response with empty and matching GroupPasswords, and
+      rejection of a mismatch. A separate live check sends one checksum-valid
+      IPv6/UDP packet C-to-Go and requires the Go per-session `bytes_recvd`
+      counter to increase by exactly that packet's length. This only confirms
+      arrival at the Go session receive path; TUN/host-UDP delivery, replies,
+      general data-plane compatibility, broad route convergence, IPv6/TCP and
+      SOCKS traffic remain unverified. See
+      `docs/peer-transport-compatibility.md` and the live interop scripts in
+      `tests/`.
 - [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
 
 ## Build and test
@@ -123,7 +126,9 @@ metadata handshake; it is distinct from `GroupPassword`. `GroupPassword` is
 used by the encrypted Ironwood session layer; matching and mismatched password
 behavior has been checked against yggdrasil-go 0.5.15. The live session test
 also verifies a NodeInfo protocol request and its exact Go-generated response
-over the encrypted session; general IPv6 data-plane delivery remains unverified.
+over the encrypted session. A separate test checks one valid IPv6/UDP packet
+C-to-Go by its exact per-session `bytes_recvd` delta; this does not verify TUN or
+host UDP socket delivery, replies, or general IPv6 data-plane compatibility.
 Inbound peers can
 be restricted with `AllowedPublicKeys`.
 
@@ -132,7 +137,7 @@ per-interface binding. Multicast discovery is not implemented. The supported
 link carrier is TCP over IPv4; TLS, QUIC, WebSocket, SOCKS peer transports,
 IPv6 transport, and other discovery paths remain unsupported.
 
-Two live interoperability tests use a yggdrasil-go 0.5.15 reference binary.
+The live interoperability scripts use a yggdrasil-go 0.5.15 reference binary.
 `tests/interop_yggdrasil_go.py` checks signed metadata negotiation, connection
 acceptance, and active peer registration in both TCP dial directions.
 `tests/interop_session_yggdrasil_go.py` builds a C probe and checks encrypted
@@ -140,8 +145,14 @@ session init/ack negotiation over a real routed Ironwood link for empty and
 matching `GroupPassword` values; a mismatch must not establish a session. For
 successful cases, the C probe sends a valid NodeInfo request and checks the
 exact Go-generated response, confirming that Go handled the encrypted request
-and C decrypted the reverse payload. This covers that NodeInfo exchange only;
-it does not establish general IPv6 data-plane delivery, multi-hop route
-convergence, or SOCKS traffic over the real Yggdrasil network. Full Milestone 4
-remains open. See
+and C decrypted the reverse payload.
+
+`tests/interop_session_udp_yggdrasil_go.py` sends one checksum-valid, 74-byte
+IPv6/UDP packet from C to Go over a direct peer link. After the NodeInfo exchange
+settles, the test requires Go's `getSessions.bytes_recvd` counter to advance by
+exactly 74 bytes. This confirms arrival of that one packet at Go's encrypted
+session receive path. Go runs with `IfName: none`; the test does not establish
+that `Core.ReadFrom`, a TUN interface, or a host UDP socket consumed the packet,
+nor does it test a UDP reply, multihop routing, or general data-plane delivery.
+Full Milestone 4 remains open. See
 `docs/peer-transport-compatibility.md` for the precise boundary and commands.

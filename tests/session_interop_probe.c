@@ -1,5 +1,6 @@
 /* Live session interop probe: C encrypted PacketConn to yggdrasil-go 0.5.15. */
 #include "yggdrasil/addr.h"
+#include "yggdrasil/ip6.h"
 #include "yggdrasil/peer_handshake.h"
 #include "yggdrasil/session_crypto.h"
 #include "ironwood/iw_conn.h"
@@ -81,6 +82,80 @@ static int exchange_nodeinfo(iw_sessionconn *sessions, const iw_pubkey *peer)
     return 0;
 }
 
+static int wait_for_harness(const char *expected)
+{
+    char line[64];
+    if (fgets(line, sizeof line, stdin) == NULL) {
+        fprintf(stderr, "test harness closed the control pipe while waiting for %s\n",
+                expected);
+        return 0;
+    }
+    line[strcspn(line, "\r\n")] = 0;
+    if (strcmp(line, expected) != 0) {
+        fprintf(stderr, "unexpected test-harness command: %s\n", line);
+        return 0;
+    }
+    return 1;
+}
+
+static int exchange_ipv6_udp(iw_sessionconn *sessions, iw_packetconn *pc,
+                             const iw_pubkey *peer)
+{
+    static const uint8_t udp_payload[] = "yggdrasil-c-ipv6-udp-probe";
+    const uint16_t source_port = 41231u;
+    const uint16_t destination_port = 41232u;
+    const iw_pubkey *local_key = iw_packetconn_local_addr(pc);
+    uint8_t source[16], destination[16];
+    uint8_t udp[128], packet[256];
+    size_t udp_length = 0, packet_length = 0;
+    ygg_ip6_view ip6;
+    ygg_udp_view datagram;
+    int written;
+
+    if (local_key == NULL || peer == NULL) {
+        fprintf(stderr, "IPv6/UDP probe has no local or remote key\n");
+        return 0;
+    }
+    ygg_addr_for_key(local_key->b, source);
+    ygg_addr_for_key(peer->b, destination);
+    if (ygg_udp_build(udp, sizeof udp, &udp_length, source, destination,
+                      source_port, destination_port, udp_payload,
+                      sizeof udp_payload - 1u) != YGG_IP6_OK ||
+        ygg_ip6_build(packet, sizeof packet, &packet_length, source,
+                      destination, 0, 0, YGG_IP6_NH_UDP,
+                      YGG_IP6_DEFAULT_HOP_LIMIT, udp, udp_length) != YGG_IP6_OK ||
+        ygg_ip6_parse(packet, packet_length, &ip6) != YGG_IP6_OK ||
+        ip6.next_header != YGG_IP6_NH_UDP ||
+        memcmp(ip6.source, source, sizeof source) != 0 ||
+        memcmp(ip6.destination, destination, sizeof destination) != 0 ||
+        ygg_udp_parse(ip6.source, ip6.destination, ip6.payload,
+                      ip6.payload_length, &datagram) != YGG_IP6_OK ||
+        datagram.source_port != source_port ||
+        datagram.destination_port != destination_port ||
+        datagram.payload_length != sizeof udp_payload - 1u ||
+        memcmp(datagram.payload, udp_payload, sizeof udp_payload - 1u) != 0) {
+        fprintf(stderr, "could not construct/validate IPv6 UDP probe packet\n");
+        return 0;
+    }
+
+    printf("SESSION_DATAPLANE_READY bytes=%zu\n", packet_length);
+    (void)fflush(stdout);
+    if (!wait_for_harness("SEND_UDP"))
+        return 0;
+    written = iw_sessionconn_write_to(sessions, packet, packet_length, peer);
+    if (written != (int)packet_length) {
+        fprintf(stderr, "encrypted IPv6/UDP write failed: %d\n", written);
+        return 0;
+    }
+    printf("SESSION_DATAPLANE_UDP_SENT bytes=%zu\n", packet_length);
+    (void)fflush(stdout);
+    if (!wait_for_harness("ACK"))
+        return 0;
+    puts("SESSION_DATAPLANE_UDP_CONFIRMED by Go receive-counter delta");
+    (void)fflush(stdout);
+    return 1;
+}
+
 static void *run_peer(void *arg)
 {
     probe_peer *peer=(probe_peer *)arg;
@@ -125,9 +200,11 @@ int main(int argc,char **argv)
     ygg_session_group_auth auth;
     const uint8_t *auth_preimage;
     size_t auth_length;
-    int ready=0,exit_code=1;
-    if(argc!=4){
-        fprintf(stderr,"usage: %s TCP_PORT ED25519_PRIVATE_KEY_HEX GROUP_PASSWORD_OR_DASH\n",argv[0]);
+    int ready=0,exit_code=1,udp_mode=0;
+    if(argc==5&&strcmp(argv[4],"--udp")==0)
+        udp_mode=1;
+    else if(argc!=4){
+        fprintf(stderr,"usage: %s TCP_PORT ED25519_PRIVATE_KEY_HEX GROUP_PASSWORD_OR_DASH [--udp]\n",argv[0]);
         return 2;
     }
     port=strtoul(argv[1],&end,10);
@@ -190,10 +267,12 @@ int main(int argc,char **argv)
     if(ready){
         printf("SESSION_READY remote session established after signed init/ack exchange\n");
         (void)fflush(stdout);
-        if(exchange_nodeinfo(sessions,&remote.public_key))
-            exit_code=0;
-        else
+        if(!exchange_nodeinfo(sessions,&remote.public_key))
             exit_code=4;
+        else if(udp_mode)
+            exit_code=exchange_ipv6_udp(sessions,pc,&remote.public_key)?0:5;
+        else
+            exit_code=0;
     }else{
         printf("SESSION_NOT_READY no authenticated session ack within timeout\n");
         exit_code=3;
