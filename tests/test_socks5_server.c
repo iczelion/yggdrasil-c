@@ -1,13 +1,13 @@
 /* End-to-end SOCKS5 TCP relay across two in-memory Yggdrasil netifs. */
 #include "yggdrasil/addr.h"
-#include "yggdrasil/event_loop.h"
+#include "yggstack/event_loop.h"
 #include "yggdrasil/ip6.h"
 #include "yggdrasil/ip6.h"
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/netif.h"
-#include "yggdrasil/socks5.h"
-#include "yggdrasil/socks5_server.h"
-#include "yggdrasil/tcp_stack.h"
+#include "yggstack/socks5.h"
+#include "yggstack/socks5_server.h"
+#include "yggstack/tcp_stack.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_platform.h"
 

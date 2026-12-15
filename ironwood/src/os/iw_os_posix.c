@@ -2,8 +2,14 @@
  * pthreads + condition variables; no dependencies beyond libc/pthreads. */
 #if !defined(_WIN32)
 
+/* Strict -std=c23 hides POSIX declarations unless requested explicitly. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "ironwood/iw_platform.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <time.h>

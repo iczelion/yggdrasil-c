@@ -16,6 +16,7 @@ ifeq ($(OS),Windows_NT)
   OS_SRC     := src/os/iw_os_win.c
   SOCKET_SRC := src/os/iw_socket_win.c
 else
+  CFLAGS    += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
   RANDOM_SRC := src/os/iw_random_posix.c
   OS_SRC     := src/os/iw_os_posix.c
   SOCKET_SRC := src/os/iw_socket_posix.c

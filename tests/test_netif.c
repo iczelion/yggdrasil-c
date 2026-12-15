@@ -3,6 +3,7 @@
 #include "yggdrasil/ip6.h"
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/netif.h"
+#include "ironwood/iw_platform.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +24,7 @@ typedef struct node_context {
     ygg_keystore *store;
     ygg_netif *peer;
     size_t received;
+    int lookup_on_miss;
     uint8_t last_from[32];
     uint8_t last_source[16];
     uint8_t last_destination[16];
@@ -42,7 +44,10 @@ static int route_cb(void *context, const uint8_t destination[16],
                     uint8_t key_out[32])
 {
     node_context *node = (node_context *)context;
-    return ygg_keystore_route(node->store, destination, key_out);
+    int result = ygg_keystore_route(node->store, destination, key_out);
+    if (node->lookup_on_miss && (result == 0 || result == -1))
+        return YGG_NETIF_ROUTE_PENDING;
+    return result;
 }
 
 static int transmit_cb(void *context, const uint8_t peer_key[32],
@@ -113,8 +118,8 @@ static void test_keystore(void)
           memcmp(out, key_b, 32) == 0, "second exact address lookup");
     memcpy(other, addr_a, sizeof other);
     other[15] ^= 1;
-    CHECK(ygg_keystore_lookup(store, other, out) == YGG_KEYSTORE_ERR_AMBIGUOUS,
-          "subnet-only route detects ambiguity");
+    CHECK(ygg_keystore_lookup(store, other, out) == YGG_KEYSTORE_ERR_NOT_FOUND,
+          "shared /64 does not resolve a distinct host address");
     other[0] |= 0x01;
     CHECK(ygg_keystore_lookup(store, other, out) == YGG_KEYSTORE_ERR_NOT_FOUND,
           "subnet marker is not a host-address route");
@@ -130,20 +135,20 @@ static void test_keystore(void)
                             0, 0, 253, 64, "x", 1) == YGG_IP6_OK,
               "ambiguous subnet packet built");
         CHECK(ygg_netif_send(route_if, packet, packet_len)
-              == YGG_NETIF_ERR_AMBIGUOUS_ROUTE,
-              "netif rejects ambiguous subnet route");
+              == YGG_NETIF_ERR_NO_ROUTE,
+              "netif requires an exact host route");
         ygg_netif_destroy(route_if);
     }
     CHECK(ygg_keystore_remove(store, key_b) == YGG_KEYSTORE_OK, "keystore remove key");
-    CHECK(ygg_keystore_lookup(store, other, out) == YGG_KEYSTORE_OK &&
-          memcmp(out, key_a, 32) == 0, "unique subnet route after removal");
+    CHECK(ygg_keystore_lookup(store, other, out) == YGG_KEYSTORE_ERR_NOT_FOUND,
+          "removing sibling does not turn /64 into a host route");
     CHECK(ygg_keystore_remove(store, key_b) == YGG_KEYSTORE_ERR_NOT_FOUND,
           "missing remove reported");
     CHECK(ygg_keystore_count(store) == 1, "keystore count after removal");
     CHECK(ygg_keystore_route(store, addr_a, out) == 1 &&
           memcmp(out, key_a, 32) == 0, "route callback adapter");
-    CHECK(ygg_keystore_route(store, other, out) == 1,
-          "route adapter subnet lookup");
+    CHECK(ygg_keystore_route(store, other, out) == 0,
+          "route adapter leaves non-exact host address unresolved");
     ygg_keystore_destroy(store);
 }
 
@@ -213,6 +218,24 @@ static void test_netif_delivery(void)
     CHECK(b.last_payload_length == 4 && memcmp(b.last_payload, "ping", 4) == 0,
           "B packet payload");
 
+    CHECK(ygg_keystore_remove(store_a, key_b) == YGG_KEYSTORE_OK,
+          "remove cached destination before lookup test");
+    a.lookup_on_miss = 1;
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_b, 0, 0, 253, 64, "deferred", 8)
+          == YGG_IP6_OK, "deferred route packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_QUEUED,
+          "unknown host packet accepted while partial-key lookup is pending");
+    CHECK(b.received == 1, "deferred packet is not sent before route notification");
+    CHECK(ygg_keystore_add(store_a, key_b) == YGG_KEYSTORE_OK,
+          "PathNotify-equivalent route update registered");
+    CHECK(ygg_netif_flush_pending(net_a, iw_now_ms()) == 1,
+          "route update flushes one buffered packet");
+    CHECK(b.received == 2 && b.last_payload_length == 8 &&
+          memcmp(b.last_payload, "deferred", 8) == 0,
+          "buffered packet reaches destination after route update");
+    a.lookup_on_miss = 0;
+
     CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
                         addr_b, addr_a, 0, 0, 253, 64, "pong", 4)
           == YGG_IP6_OK, "reply packet built");
@@ -234,15 +257,30 @@ static void test_netif_delivery(void)
     CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
                         addr_a, addr_local_alt, 0, 0, 253, 64, "subnet", 6)
           == YGG_IP6_OK, "same-subnet address packet built");
-    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_OK,
-          "unique local subnet routed to self");
-    CHECK(a.received == 3, "same-subnet packet looped back");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_ERR_NO_ROUTE,
+          "same /64 without an exact host key is not routed locally");
+    CHECK(a.received == 2, "unresolved same-subnet host is not looped back");
 
     CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
                         addr_a, addr_c, 0, 0, 253, 64, "unknown", 7)
           == YGG_IP6_OK, "unknown-peer packet built");
     CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_ERR_NO_ROUTE,
           "destination without a configured peer has no route");
+
+    a.lookup_on_miss = 1;
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_c, 0, 0, 253, 64, "expire", 6)
+          == YGG_IP6_OK, "expiring route packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_QUEUED,
+          "unresolved packet enters bounded pending queue");
+    {
+        uint64_t future = iw_now_ms() + YGG_NETIF_PENDING_TIMEOUT_MS;
+        CHECK(ygg_netif_flush_pending(net_a, future) == 1,
+              "unresolved packet expires from pending queue");
+        CHECK(ygg_netif_flush_pending(net_a, future + 1u) == 0,
+              "expired packet is not retained");
+    }
+    a.lookup_on_miss = 0;
 
     CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
                         addr_b, addr_a, 0, 0, 253, 64, "bad", 3)

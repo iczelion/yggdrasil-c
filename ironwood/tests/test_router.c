@@ -142,10 +142,19 @@ static const iw_pconn_ops sink_ops = { sink_handle };
 static int g_notify_calls;
 static iw_pubkey g_notify_key;
 
-static void path_notify_cb(const uint8_t *key)
+static void path_notify_cb(void *context, const uint8_t *key)
 {
+    (void)context;
     g_notify_calls++;
     memcpy(g_notify_key.b, key, 32);
+}
+
+/* Test transform with the same lookup property as Yggdrasil's subnet xform:
+ * a full key and a partial key sharing the known prefix map to one bloom key. */
+static void test_bloom_transform(const uint8_t in[32], uint8_t out[32])
+{
+    memcpy(out, in, 12);
+    memset(out + 12, 0xff, 20);
 }
 
 /* ---- helpers ---- */
@@ -183,6 +192,8 @@ static int run_once(int verbose)
     iw_config_defaults(&cfgB);
     cfgA.path_notify = path_notify_cb;
     cfgB.path_notify = path_notify_cb;
+    cfgA.bloom_transform = test_bloom_transform;
+    cfgB.bloom_transform = test_bloom_transform;
 
     CHECK(iw_crypto_keygen(&keyA) == 0);
     CHECK(iw_crypto_keygen(&keyB) == 0);
@@ -247,6 +258,14 @@ static int run_once(int verbose)
     memset(&sinkA, 0, sizeof sinkA);
     iw_router_set_pconn(rA, &sink_ops, &sinkA);
     g_notify_calls = 0;
+    {
+        iw_pubkey partial = keyA.publicKey;
+        memset(partial.b + 12, 0xff, 20);
+        g_notify_calls = 0;
+        iw_pf_rumor_send_lookup(rB, &partial);
+        CHECK(g_notify_calls >= 1);
+        CHECK(iw_pubkey_equal(&g_notify_key, &keyA.publicKey));
+    }
     {
         iw_traffic *tr1 = mk_traffic(&keyB.publicKey, &keyA.publicKey,
                                      "hello-ironwood");

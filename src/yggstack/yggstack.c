@@ -1,0 +1,343 @@
+/* yggstack-c: gateway runtime joining the Yggdrasil node core, the project
+ * IPv6/TCP stack, and the SOCKS5 server (the gVisor-netstack replacement). */
+#include "yggstack/yggstack.h"
+#include "yggstack/event_loop.h"
+#include "yggstack/socks5_server.h"
+#include "yggstack/tcp_forward.h"
+#include "yggstack/tcp_stack.h"
+#include "yggdrasil/addr.h"
+#include "yggdrasil/netif.h"
+#include "yggdrasil/node.h"
+#include "yggdrasil/ip6.h"
+#include "ironwood/iw_platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct yggstack {
+    const ygg_config *config;
+    ygg_node *node;
+    ygg_netif *netif;
+    ygg_tcp_stack *tcp_stack;
+    ygg_event_loop *event_loop;
+    ygg_socks5_server *socks5;
+    ygg_tcp_forward_mgr *forwards;
+    uint32_t socks_ipv4;
+    uint16_t socks_port;
+    int socks_enabled;
+    int started;
+};
+
+static void set_error(yggstack_error *error, const char *field,
+                      const char *message)
+{
+    if (error == NULL)
+        return;
+    snprintf(error->field, sizeof error->field, "%s", field);
+    snprintf(error->message, sizeof error->message, "%s", message);
+}
+
+static void log_path_notify(void *context, const uint8_t key[32],
+                            int newly_added)
+{
+    uint8_t address[16];
+    char address_text[46];
+    (void)context;
+    if (!newly_added)
+        return;
+    ygg_addr_for_key(key, address);
+    ygg_addr_format(address, address_text);
+    fprintf(stderr, "PathNotify learned IPv6 route %s\n", address_text);
+}
+
+static int route_adapter(void *context, const uint8_t destination[16],
+                         uint8_t peer_key_out[32])
+{
+    yggstack *stack = (yggstack *)context;
+    return ygg_node_route(stack->node, destination, peer_key_out);
+}
+
+static int transmit_adapter(void *context, const uint8_t peer_key[32],
+                            const uint8_t *packet, size_t length)
+{
+    yggstack *stack = (yggstack *)context;
+    return ygg_node_send_packet(stack->node, packet, length, peer_key);
+}
+
+static int tcp_emit(void *context, const uint8_t *packet, size_t length)
+{
+    yggstack *stack = (yggstack *)context;
+    ygg_netif_result result = ygg_netif_send(stack->netif, packet, length);
+    return result == YGG_NETIF_OK || result == YGG_NETIF_QUEUED ? 0 : -1;
+}
+
+static int receive_adapter(void *context, const ygg_ip6_view *packet,
+                           const uint8_t from_key[32])
+{
+    yggstack *stack = (yggstack *)context;
+    (void)from_key; /* ygg_netif_input has already authenticated source mapping. */
+    if (packet->next_header == YGG_IP6_NH_TCP) {
+        return ygg_tcp_stack_input(stack->tcp_stack, packet, iw_now_ms()) ==
+                       YGG_TCP_STACK_OK ? 0 : -1;
+    }
+    if (packet->next_header == YGG_IP6_NH_UDP && stack->socks5 != NULL) {
+        ygg_socks5_server_udp_input(stack->socks5, packet);
+        return 0;
+    }
+    return -1;
+}
+
+yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
+                                yggstack_error *error)
+{
+    yggstack *stack;
+    if (config == NULL || out == NULL) {
+        set_error(error, "yggstack", "invalid runtime creation arguments");
+        return YGGSTACK_ERR_ARGUMENT;
+    }
+    *out = NULL;
+    stack = (yggstack *)calloc(1, sizeof *stack);
+    if (stack == NULL) {
+        set_error(error, "yggstack", "out of memory");
+        return YGGSTACK_ERR_NOMEM;
+    }
+    stack->config = config;
+    stack->socks_ipv4 = 0x7f000001u;
+    stack->socks_port = 1080u;
+    {
+        ygg_node_error node_error;
+        ygg_node *node = NULL;
+        if (ygg_node_create(config, &node, &node_error) != YGG_NODE_OK) {
+            set_error(error, node_error.field, node_error.message);
+            free(stack);
+            return YGGSTACK_ERR_CONFIG;
+        }
+        stack->node = node;
+    }
+    ygg_node_set_path_notify(stack->node, log_path_notify, NULL);
+    stack->netif = ygg_netif_create(ygg_node_public_key(stack->node)->b,
+                                    ygg_node_mtu(stack->node),
+                                    route_adapter, transmit_adapter,
+                                    receive_adapter, stack);
+    if (stack->netif == NULL) {
+        set_error(error, "netif", "could not create IPv6 netif");
+        yggstack_destroy(stack);
+        return YGGSTACK_ERR_NOMEM;
+    }
+    stack->tcp_stack = ygg_tcp_stack_create(
+        ygg_node_public_key(stack->node)->b, ygg_node_mtu(stack->node),
+        tcp_emit, stack);
+    if (stack->tcp_stack == NULL) {
+        set_error(error, "tcp", "could not create IPv6 TCP stack");
+        yggstack_destroy(stack);
+        return YGGSTACK_ERR_NOMEM;
+    }
+    stack->event_loop = ygg_event_loop_create();
+    if (stack->event_loop == NULL) {
+        set_error(error, "event_loop", "could not create gateway event loop");
+        yggstack_destroy(stack);
+        return YGGSTACK_ERR_NOMEM;
+    }
+    stack->forwards = ygg_tcp_forward_create(stack->event_loop,
+                                             stack->tcp_stack);
+    if (stack->forwards == NULL) {
+        set_error(error, "forwards", "could not create TCP forward manager");
+        yggstack_destroy(stack);
+        return YGGSTACK_ERR_NOMEM;
+    }
+    *out = stack;
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_set_socks(yggstack *stack,
+                                   uint32_t bind_ipv4_host_order,
+                                   uint16_t port)
+{
+    if (stack == NULL || stack->started)
+        return YGGSTACK_ERR_ARGUMENT;
+    stack->socks_ipv4 = bind_ipv4_host_order;
+    stack->socks_port = port;
+    stack->socks_enabled = 1;
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_add_remote_tcp(yggstack *stack, uint16_t ygg_port,
+                                        uint32_t host_ipv4_host_order,
+                                        uint16_t host_port)
+{
+    ygg_tcp_forward_spec spec;
+    if (stack == NULL || stack->started || ygg_port == 0)
+        return YGGSTACK_ERR_ARGUMENT;
+    memset(&spec, 0, sizeof spec);
+    spec.remote = 1;
+    spec.host_ipv4_host_order = host_ipv4_host_order;
+    spec.host_port = host_port;
+    spec.ygg_port = ygg_port;
+    return ygg_tcp_forward_add(stack->forwards, &spec) ?
+           YGGSTACK_OK : YGGSTACK_ERR_LIMIT;
+}
+
+yggstack_result yggstack_add_local_tcp(yggstack *stack,
+                                       uint32_t listen_ipv4_host_order,
+                                       uint16_t listen_port,
+                                       const uint8_t ygg_target[16],
+                                       uint16_t ygg_target_port)
+{
+    ygg_tcp_forward_spec spec;
+    if (stack == NULL || stack->started || ygg_target == NULL ||
+        ygg_target_port == 0)
+        return YGGSTACK_ERR_ARGUMENT;
+    memset(&spec, 0, sizeof spec);
+    spec.remote = 0;
+    spec.listen_ipv4_host_order = listen_ipv4_host_order;
+    spec.listen_port = listen_port;
+    memcpy(spec.ygg_target, ygg_target, 16);
+    spec.ygg_port = ygg_target_port;
+    return ygg_tcp_forward_add(stack->forwards, &spec) ?
+           YGGSTACK_OK : YGGSTACK_ERR_LIMIT;
+}
+
+size_t yggstack_local_tcp_count(const yggstack *stack)
+{
+    size_t i, count = 0;
+    if (stack == NULL || stack->forwards == NULL)
+        return 0;
+    for (i = 0; i < ygg_tcp_forward_count(stack->forwards); i++)
+        count++;
+    return count;
+}
+
+uint16_t yggstack_local_tcp_port(const yggstack *stack, size_t index)
+{
+    if (stack == NULL || stack->forwards == NULL)
+        return 0;
+    return ygg_tcp_forward_local_port(stack->forwards, index);
+}
+
+yggstack_result yggstack_start(yggstack *stack, yggstack_error *error)
+{
+    ygg_node_error node_error;
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    if (ygg_node_start(stack->node, &node_error) != YGG_NODE_OK) {
+        set_error(error, node_error.field, node_error.message);
+        return YGGSTACK_ERR_RUNTIME;
+    }
+    if (ygg_tcp_forward_count(stack->forwards) != 0 &&
+        !ygg_tcp_forward_start(stack->forwards)) {
+        set_error(error, "forwards", "could not bind TCP forward listeners");
+        return YGGSTACK_ERR_SOCKET;
+    }
+    if (stack->socks_enabled) {
+        if (ygg_socks5_server_create(stack->event_loop, stack->tcp_stack,
+                                     stack->netif, stack->socks_ipv4,
+                                     stack->socks_port, &stack->socks5,
+                                     NULL) != YGG_SOCKS5_SERVER_OK) {
+            set_error(error, "socks", "could not bind SOCKS5 listener");
+            return YGGSTACK_ERR_SOCKET;
+        }
+    }
+    stack->started = 1;
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_run_once(yggstack *stack, uint32_t max_wait_ms)
+{
+    ygg_event_loop_result loop_result;
+    unsigned received_count = 0;
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    loop_result = ygg_event_loop_run_once(stack->event_loop, max_wait_ms);
+    if (loop_result < 0)
+        return YGGSTACK_ERR_RUNTIME;
+    while (received_count++ < 64u && !ygg_node_stopping(stack->node)) {
+        uint8_t packet[65536];
+        uint8_t from_key[32];
+        int length = ygg_node_read_packet(stack->node, packet, sizeof packet,
+                                          from_key, 1u);
+        if (length == 0 || length == -1)
+            break;
+        if (length < 0)
+            continue;
+        (void)ygg_netif_input(stack->netif, from_key, packet,
+                              (size_t)length);
+    }
+    (void)ygg_netif_flush_pending(stack->netif, iw_now_ms());
+    return YGGSTACK_OK;
+}
+
+void yggstack_request_stop(yggstack *stack)
+{
+    if (stack != NULL)
+        ygg_node_request_stop(stack->node);
+}
+
+int yggstack_stopping(const yggstack *stack)
+{
+    return stack == NULL || ygg_node_stopping(stack->node);
+}
+
+yggstack_result yggstack_stop(yggstack *stack)
+{
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    if (stack->socks5 != NULL) {
+        ygg_socks5_server_destroy(stack->socks5);
+        stack->socks5 = NULL;
+    }
+    if (stack->forwards != NULL) {
+        ygg_tcp_forward_destroy(stack->forwards);
+        stack->forwards = NULL;
+    }
+    if (stack->event_loop != NULL) {
+        ygg_event_loop_destroy(stack->event_loop);
+        stack->event_loop = NULL;
+    }
+    if (stack->node != NULL)
+        (void)ygg_node_stop(stack->node);
+    if (stack->tcp_stack != NULL) {
+        ygg_tcp_stack_destroy(stack->tcp_stack);
+        stack->tcp_stack = NULL;
+    }
+    if (stack->netif != NULL) {
+        ygg_netif_destroy(stack->netif);
+        stack->netif = NULL;
+    }
+    stack->started = 0;
+    return YGGSTACK_OK;
+}
+
+void yggstack_destroy(yggstack *stack)
+{
+    if (stack == NULL)
+        return;
+    (void)yggstack_stop(stack);
+    if (stack->node != NULL) {
+        ygg_node_destroy(stack->node);
+        stack->node = NULL;
+    }
+    free(stack);
+}
+
+const uint8_t *yggstack_address(const yggstack *stack)
+{
+    return stack != NULL ? ygg_node_address(stack->node) : NULL;
+}
+
+const uint8_t *yggstack_subnet(const yggstack *stack)
+{
+    return stack != NULL ? ygg_node_subnet(stack->node) : NULL;
+}
+
+const uint8_t *yggstack_public_key(const yggstack *stack)
+{
+    return stack != NULL ? (const uint8_t *)ygg_node_public_key(stack->node)->b
+                         : NULL;
+}
+
+uint16_t yggstack_socks_port(const yggstack *stack)
+{
+    return stack != NULL && stack->socks5 != NULL ?
+           ygg_socks5_server_port(stack->socks5) : 0;
+}

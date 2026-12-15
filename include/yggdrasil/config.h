@@ -74,4 +74,12 @@ int ygg_config_parse_text(const char *input, size_t input_length,
 int ygg_config_load_file(const char *path, ygg_config *out,
                          ygg_config_error *error);
 
+/* Serialize a configuration in yggdrasil-go -genconf shape (JSON, or HJSON
+ * with comments and bare keys). Returns 1 on success; *length_out excludes
+ * the terminating NUL. NodeInfo is emitted recursively. */
+int ygg_config_format_json(const ygg_config *config, char *out,
+                           size_t capacity, size_t *length_out);
+int ygg_config_format_hjson(const ygg_config *config, char *out,
+                            size_t capacity, size_t *length_out);
+
 #endif /* YGGDRASIL_CONFIG_H */

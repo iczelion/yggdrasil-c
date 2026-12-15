@@ -1,9 +1,17 @@
-/* yggdrasil-c: validation and routing glue for raw IPv6 packets. */
+/* yggdrasil-c: validation, asynchronous route resolution and IPv6 packet glue. */
 #include "yggdrasil/netif.h"
 #include "yggdrasil/addr.h"
+#include "ironwood/iw_platform.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+typedef struct ygg_pending_packet {
+    struct ygg_pending_packet *next;
+    uint8_t *data;
+    size_t length;
+    uint64_t queued_at_ms;
+} ygg_pending_packet;
 
 struct ygg_netif {
     uint8_t local_key[32];
@@ -14,6 +22,10 @@ struct ygg_netif {
     ygg_netif_transmit_fn transmit;
     ygg_netif_receive_fn receive;
     void *context;
+    ygg_pending_packet *pending_head;
+    ygg_pending_packet *pending_tail;
+    size_t pending_count;
+    size_t pending_bytes;
 };
 
 static int address_in_subnet(const uint8_t address[16], const uint8_t subnet[8])
@@ -28,6 +40,60 @@ static ygg_netif_result deliver(ygg_netif *netif, const ygg_ip6_view *view,
     if (netif->receive(netif->context, view, from_key) != 0)
         return YGG_NETIF_ERR_DELIVERY;
     return YGG_NETIF_OK;
+}
+
+static void pending_packet_free(ygg_pending_packet *pending)
+{
+    if (pending == NULL)
+        return;
+    free(pending->data);
+    free(pending);
+}
+
+static void pending_queue_remove(ygg_netif *netif,
+                                 ygg_pending_packet **link,
+                                 ygg_pending_packet *previous,
+                                 ygg_pending_packet *pending)
+{
+    *link = pending->next;
+    if (netif->pending_tail == pending)
+        netif->pending_tail = previous;
+    if (netif->pending_count != 0)
+        netif->pending_count--;
+    if (netif->pending_bytes >= pending->length)
+        netif->pending_bytes -= pending->length;
+    else
+        netif->pending_bytes = 0;
+    pending_packet_free(pending);
+}
+
+static int pending_queue_packet(ygg_netif *netif, const uint8_t *packet,
+                                size_t length)
+{
+    ygg_pending_packet *pending;
+    if (netif->pending_count >= YGG_NETIF_PENDING_MAX_PACKETS ||
+        length > YGG_NETIF_PENDING_MAX_BYTES ||
+        netif->pending_bytes > YGG_NETIF_PENDING_MAX_BYTES - length)
+        return 0;
+    pending = (ygg_pending_packet *)calloc(1, sizeof *pending);
+    if (pending == NULL)
+        return 0;
+    pending->data = (uint8_t *)malloc(length);
+    if (pending->data == NULL) {
+        free(pending);
+        return 0;
+    }
+    memcpy(pending->data, packet, length);
+    pending->length = length;
+    pending->queued_at_ms = iw_now_ms();
+    if (netif->pending_tail != NULL)
+        netif->pending_tail->next = pending;
+    else
+        netif->pending_head = pending;
+    netif->pending_tail = pending;
+    netif->pending_count++;
+    netif->pending_bytes += length;
+    return 1;
 }
 
 ygg_netif *ygg_netif_create(const uint8_t local_key[32], uint32_t mtu,
@@ -62,6 +128,15 @@ ygg_netif *ygg_netif_create(const uint8_t local_key[32], uint32_t mtu,
 
 void ygg_netif_destroy(ygg_netif *netif)
 {
+    ygg_pending_packet *pending;
+    if (netif == NULL)
+        return;
+    pending = netif->pending_head;
+    while (pending != NULL) {
+        ygg_pending_packet *next = pending->next;
+        pending_packet_free(pending);
+        pending = next;
+    }
     free(netif);
 }
 
@@ -89,6 +164,11 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
         return deliver(netif, &view, netif->local_key);
 
     route_result = netif->route(netif->context, view.destination, peer_key);
+    if (route_result == YGG_NETIF_ROUTE_PENDING) {
+        if (!pending_queue_packet(netif, packet, length))
+            return YGG_NETIF_ERR_PENDING_FULL;
+        return YGG_NETIF_QUEUED;
+    }
     if (route_result == 0)
         return YGG_NETIF_ERR_NO_ROUTE;
     if (route_result == -1)
@@ -100,6 +180,68 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
     if (netif->transmit(netif->context, peer_key, packet, length) != 0)
         return YGG_NETIF_ERR_TRANSPORT;
     return YGG_NETIF_OK;
+}
+
+size_t ygg_netif_flush_pending(ygg_netif *netif, uint64_t now_ms)
+{
+    size_t removed = 0;
+    ygg_pending_packet **link;
+    ygg_pending_packet *previous = NULL;
+
+    if (netif == NULL)
+        return 0;
+    link = &netif->pending_head;
+    while (*link != NULL) {
+        ygg_pending_packet *pending = *link;
+        ygg_ip6_view view;
+        uint8_t peer_key[32];
+        ygg_netif_result result;
+        int route_result;
+
+        if (now_ms >= pending->queued_at_ms &&
+            now_ms - pending->queued_at_ms >= YGG_NETIF_PENDING_TIMEOUT_MS) {
+            pending_queue_remove(netif, link, previous, pending);
+            removed++;
+            continue;
+        }
+        if (ygg_ip6_parse(pending->data, pending->length, &view) != YGG_IP6_OK) {
+            pending_queue_remove(netif, link, previous, pending);
+            removed++;
+            continue;
+        }
+        if (ygg_addr_equal(view.destination, netif->address)) {
+            result = deliver(netif, &view, netif->local_key);
+            if (result == YGG_NETIF_OK) {
+                pending_queue_remove(netif, link, previous, pending);
+                removed++;
+                continue;
+            }
+            previous = pending;
+            link = &pending->next;
+            continue;
+        }
+
+        route_result = netif->route(netif->context, view.destination, peer_key);
+        if (route_result != 1) {
+            previous = pending;
+            link = &pending->next;
+            continue;
+        }
+        if (memcmp(peer_key, netif->local_key, 32) == 0)
+            result = deliver(netif, &view, netif->local_key);
+        else
+            result = netif->transmit(netif->context, peer_key,
+                                     pending->data, pending->length) == 0 ?
+                     YGG_NETIF_OK : YGG_NETIF_ERR_TRANSPORT;
+        if (result == YGG_NETIF_OK) {
+            pending_queue_remove(netif, link, previous, pending);
+            removed++;
+            continue;
+        }
+        previous = pending;
+        link = &pending->next;
+    }
+    return removed;
 }
 
 ygg_netif_result ygg_netif_input(ygg_netif *netif,

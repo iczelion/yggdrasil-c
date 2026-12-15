@@ -43,6 +43,7 @@ static void test_config(void)
     CHECK(c.peer_max_message_size == 1048576);
     CHECK(c.bloom_transform == NULL);
     CHECK(c.path_notify == NULL);
+    CHECK(c.path_notify_context == NULL);
     CHECK(c.path_timeout_ms == 60000);
     CHECK(c.path_throttle_ms == 1000);
 }

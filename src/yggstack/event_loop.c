@@ -1,5 +1,5 @@
 /* Cooperative XP-compatible select loop with wrap-safe one-shot timers. */
-#include "yggdrasil/event_loop.h"
+#include "yggstack/event_loop.h"
 #include "ironwood/iw_platform.h"
 
 #include <stdlib.h>
@@ -306,15 +306,50 @@ ygg_event_loop_result ygg_event_loop_run_once(ygg_event_loop *loop,
 #endif
     }
 
-    timeout.tv_sec = (long)(wait_ms / 1000u);
-    timeout.tv_usec = (long)((wait_ms % 1000u) * 1000u);
-    if (socket_count != 0) {
-        selected = native_select(loop, &read_set, &write_set, &except_set,
-                                 &timeout, max_fd);
-        if (selected < 0)
-            return YGG_EVENT_LOOP_ERR_SOCKET;
-    } else if (wait_ms != 0) {
-        iw_sleep_ms(wait_ms);
+    /* Wait. The host clock can be coarse (GetTickCount advances every
+     * ~15.6 ms), so one sleep of `wait_ms` may return before the timer
+     * clock has advanced past a short deadline. Re-wait until something
+     * is due, a socket wakes us, or the budget is spent. */
+    {
+        uint32_t budget_start = (uint32_t)iw_now_ms();
+        for (;;) {
+            uint32_t spent;
+            timeout.tv_sec = (long)(wait_ms / 1000u);
+            timeout.tv_usec = (long)((wait_ms % 1000u) * 1000u);
+            if (socket_count != 0) {
+                selected = native_select(loop, &read_set, &write_set,
+                                         &except_set, &timeout, max_fd);
+                if (selected < 0)
+                    return YGG_EVENT_LOOP_ERR_SOCKET;
+            } else if (wait_ms != 0) {
+                iw_sleep_ms(wait_ms);
+            }
+            spent = (uint32_t)iw_now_ms() - budget_start;
+            if (selected > 0 || wait_ms == 0 || spent >= max_wait_ms)
+                break;
+            now = (uint32_t)iw_now_ms();
+            {
+                int due_seen = 0;
+                uint32_t next_wait = max_wait_ms - spent;
+                for (i = 0; i < YGG_EVENT_LOOP_MAX_TIMERS; i++) {
+                    if (!loop->timers[i].active)
+                        continue;
+                    if (deadline_due(now, loop->timers[i].deadline)) {
+                        due_seen = 1;
+                        break;
+                    }
+                    {
+                        uint32_t remaining =
+                            deadline_remaining(now, loop->timers[i].deadline);
+                        if (remaining < next_wait)
+                            next_wait = remaining;
+                    }
+                }
+                if (due_seen)
+                    break;
+                wait_ms = next_wait != 0 ? next_wait : 1u;
+            }
+        }
     }
 
     if (selected > 0) {

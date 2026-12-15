@@ -1001,3 +1001,329 @@ int ygg_config_load_file(const char *path, ygg_config *out,
     free(data);
     return result;
 }
+
+
+/* ---- configuration serialization (genconf) ---- */
+
+typedef struct config_writer {
+    char *out;
+    size_t capacity;
+    size_t length;
+    int overflow;
+} config_writer;
+
+static void writer_init(config_writer *w, char *out, size_t capacity)
+{
+    w->out = out;
+    w->capacity = capacity;
+    w->length = 0;
+    w->overflow = out == NULL || capacity == 0;
+}
+
+static void writer_puts(config_writer *w, const char *text)
+{
+    size_t n = strlen(text);
+    if (w->overflow)
+        return;
+    if (w->length + n + 1u > w->capacity) {
+        w->overflow = 1;
+        return;
+    }
+    memcpy(w->out + w->length, text, n);
+    w->length += n;
+    w->out[w->length] = '\0';
+}
+
+static void writer_putc(config_writer *w, char c)
+{
+    char text[2];
+    text[0] = c;
+    text[1] = '\0';
+    writer_puts(w, text);
+}
+
+static void writer_hex(config_writer *w, const uint8_t *data, size_t length)
+{
+    static const char digits[] = "0123456789abcdef";
+    size_t i;
+    for (i = 0; i < length; i++) {
+        char text[3];
+        text[0] = digits[(data[i] >> 4) & 15u];
+        text[1] = digits[data[i] & 15u];
+        text[2] = '\0';
+        writer_puts(w, text);
+    }
+}
+
+static void writer_json_string(config_writer *w, const char *text)
+{
+    const unsigned char *p;
+    writer_putc(w, '"');
+    if (text != NULL) {
+        for (p = (const unsigned char *)text; *p != '\0'; p++) {
+            switch (*p) {
+            case '"': writer_puts(w, "\\\""); break;
+            case '\\': writer_puts(w, "\\\\"); break;
+            case '\n': writer_puts(w, "\\n"); break;
+            case '\r': writer_puts(w, "\\r"); break;
+            case '\t': writer_puts(w, "\\t"); break;
+            default:
+                if (*p < 0x20u) {
+                    char escape[8];
+                    snprintf(escape, sizeof escape, "\\u%04x", (unsigned)*p);
+                    writer_puts(w, escape);
+                } else {
+                    writer_putc(w, (char)*p);
+                }
+            }
+        }
+    }
+    writer_putc(w, '"');
+}
+
+static void writer_indent(config_writer *w, int indent)
+{
+    int i;
+    writer_putc(w, '\n');
+    for (i = 0; i < indent; i++)
+        writer_puts(w, "  ");
+}
+
+static void writer_hjson_value(config_writer *w, const ygg_hjson_value *value,
+                               int indent)
+{
+    size_t i;
+    if (value == NULL) {
+        writer_puts(w, "null");
+        return;
+    }
+    switch (value->type) {
+    case YGG_HJSON_NULL:
+        writer_puts(w, "null");
+        break;
+    case YGG_HJSON_BOOL:
+        writer_puts(w, value->as.boolean ? "true" : "false");
+        break;
+    case YGG_HJSON_NUMBER:
+        writer_puts(w, value->as.scalar.text);
+        break;
+    case YGG_HJSON_STRING:
+        writer_json_string(w, value->as.scalar.text);
+        break;
+    case YGG_HJSON_ARRAY:
+        if (value->as.array.count == 0) {
+            writer_puts(w, "[]");
+            break;
+        }
+        writer_putc(w, '[');
+        for (i = 0; i < value->as.array.count; i++) {
+            writer_indent(w, indent + 1);
+            writer_hjson_value(w, value->as.array.items[i], indent + 1);
+            if (i + 1 < value->as.array.count)
+                writer_putc(w, ',');
+        }
+        writer_indent(w, indent);
+        writer_putc(w, ']');
+        break;
+    case YGG_HJSON_OBJECT:
+        if (value->as.object.count == 0) {
+            writer_puts(w, "{}");
+            break;
+        }
+        writer_putc(w, '{');
+        for (i = 0; i < value->as.object.count; i++) {
+            writer_indent(w, indent + 1);
+            writer_json_string(w, value->as.object.items[i].key);
+            writer_puts(w, ": ");
+            writer_hjson_value(w, value->as.object.items[i].value, indent + 1);
+            if (i + 1 < value->as.object.count)
+                writer_putc(w, ',');
+        }
+        writer_indent(w, indent);
+        writer_putc(w, '}');
+        break;
+    }
+}
+
+static void writer_string_list(config_writer *w,
+                               const ygg_config_string_list *list,
+                               int indent)
+{
+    size_t i;
+    if (list->count == 0) {
+        writer_puts(w, "[]");
+        return;
+    }
+    writer_putc(w, '[');
+    for (i = 0; i < list->count; i++) {
+        writer_indent(w, indent + 1);
+        writer_json_string(w, list->items[i]);
+        if (i + 1 < list->count)
+            writer_putc(w, ',');
+    }
+    writer_indent(w, indent);
+    writer_putc(w, ']');
+}
+
+static void writer_key(config_writer *w, const char *key, int hjson)
+{
+    if (hjson)
+        writer_puts(w, key);
+    else
+        writer_json_string(w, key);
+    writer_puts(w, ": ");
+}
+
+static int config_format(const ygg_config *config, char *out, size_t capacity,
+                         size_t *length_out, int hjson)
+{
+    config_writer w;
+    size_t i;
+
+    if (config == NULL || out == NULL || capacity == 0)
+        return 0;
+    writer_init(&w, out, capacity);
+    if (hjson)
+        writer_puts(&w,
+            "// Generated by yggdrasil-c (HJSON form).\n"
+            "// Edit with care; PrivateKey is the node's Ed25519 identity.\n");
+    writer_putc(&w, '{');
+    writer_indent(&w, 1);
+    writer_key(&w, "PrivateKey", hjson);
+    writer_putc(&w, '"');
+    writer_hex(&w, config->private_key, sizeof config->private_key);
+    writer_putc(&w, '"');
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "Peers", hjson);
+    writer_string_list(&w, &config->peers, 1);
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "InterfacePeers", hjson);
+    if (config->interface_peers_count == 0) {
+        writer_puts(&w, "{}");
+    } else {
+        writer_putc(&w, '{');
+        for (i = 0; i < config->interface_peers_count; i++) {
+            writer_indent(&w, 2);
+            writer_json_string(&w, config->interface_peers[i].interface_name);
+            writer_puts(&w, ": ");
+            writer_string_list(&w, &config->interface_peers[i].peers, 2);
+            if (i + 1 < config->interface_peers_count)
+                writer_putc(&w, ',');
+        }
+        writer_indent(&w, 1);
+        writer_putc(&w, '}');
+    }
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "Listen", hjson);
+    writer_string_list(&w, &config->listen, 1);
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "AdminListen", hjson);
+    writer_json_string(&w, config->admin_listen);
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "MulticastInterfaces", hjson);
+    if (config->multicast_interfaces_count == 0) {
+        writer_puts(&w, "[]");
+    } else {
+        writer_putc(&w, '[');
+        for (i = 0; i < config->multicast_interfaces_count; i++) {
+            const ygg_config_multicast_interface *item =
+                &config->multicast_interfaces[i];
+            char number[24];
+            writer_indent(&w, 2);
+            writer_putc(&w, '{');
+            writer_indent(&w, 3);
+            writer_key(&w, "Regex", hjson);
+            writer_json_string(&w, item->regex);
+            writer_putc(&w, ',');
+            writer_indent(&w, 3);
+            writer_key(&w, "Beacon", hjson);
+            writer_puts(&w, item->beacon ? "true" : "false");
+            writer_putc(&w, ',');
+            writer_indent(&w, 3);
+            writer_key(&w, "Listen", hjson);
+            writer_puts(&w, item->listen ? "true" : "false");
+            writer_putc(&w, ',');
+            writer_indent(&w, 3);
+            writer_key(&w, "Port", hjson);
+            snprintf(number, sizeof number, "%u", (unsigned)item->port);
+            writer_puts(&w, number);
+            writer_putc(&w, ',');
+            writer_indent(&w, 3);
+            writer_key(&w, "Priority", hjson);
+            snprintf(number, sizeof number, "%llu",
+                     (unsigned long long)item->priority);
+            writer_puts(&w, number);
+            writer_putc(&w, ',');
+            writer_indent(&w, 3);
+            writer_key(&w, "Password", hjson);
+            writer_json_string(&w, item->password);
+            writer_indent(&w, 2);
+            writer_putc(&w, '}');
+            if (i + 1 < config->multicast_interfaces_count)
+                writer_putc(&w, ',');
+        }
+        writer_indent(&w, 1);
+        writer_putc(&w, ']');
+    }
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "AllowedPublicKeys", hjson);
+    writer_string_list(&w, &config->allowed_public_keys, 1);
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "GroupPassword", hjson);
+    writer_json_string(&w, config->group_password);
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "IfName", hjson);
+    writer_json_string(&w, config->if_name);
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "IfMTU", hjson);
+    {
+        char number[24];
+        snprintf(number, sizeof number, "%llu",
+                 (unsigned long long)config->if_mtu);
+        writer_puts(&w, number);
+    }
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "LogLookups", hjson);
+    writer_puts(&w, config->log_lookups ? "true" : "false");
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "NodeInfoPrivacy", hjson);
+    writer_puts(&w, config->node_info_privacy ? "true" : "false");
+    writer_putc(&w, ',');
+    writer_indent(&w, 1);
+    writer_key(&w, "NodeInfo", hjson);
+    if (config->node_info_is_null || config->node_info == NULL)
+        writer_puts(&w, "null");
+    else
+        writer_hjson_value(&w, config->node_info, 1);
+    writer_indent(&w, 0);
+    writer_putc(&w, '}');
+    writer_putc(&w, '\n');
+    if (w.overflow)
+        return 0;
+    if (length_out != NULL)
+        *length_out = w.length;
+    return 1;
+}
+
+int ygg_config_format_json(const ygg_config *config, char *out,
+                           size_t capacity, size_t *length_out)
+{
+    return config_format(config, out, capacity, length_out, 0);
+}
+
+int ygg_config_format_hjson(const ygg_config *config, char *out,
+                            size_t capacity, size_t *length_out)
+{
+    return config_format(config, out, capacity, length_out, 1);
+}

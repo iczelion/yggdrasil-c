@@ -1,5 +1,5 @@
 /* Minimal IPv6 DNS resolution using the system resolver. */
-#include "yggdrasil/dns.h"
+#include "yggstack/dns.h"
 
 #include "ironwood/iw_conn.h"
 

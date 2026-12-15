@@ -1,0 +1,39 @@
+/* yggstack-c: YggStack-style TCP port forwards over the project IPv6/TCP stack.
+ * remote-tcp exposes a Yggdrasil TCP port that relays to a host TCP target;
+ * local-tcp listens on a host TCP port and relays to a Yggdrasil TCP target. */
+#ifndef YGGSTACK_TCP_FORWARD_H
+#define YGGSTACK_TCP_FORWARD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "yggstack/event_loop.h"
+#include "yggstack/tcp_stack.h"
+
+typedef struct ygg_tcp_forward_mgr ygg_tcp_forward_mgr;
+
+typedef struct ygg_tcp_forward_spec {
+    int remote;                      /* 1 = remote-tcp, 0 = local-tcp */
+    uint32_t listen_ipv4_host_order; /* local-tcp: host listener address */
+    uint16_t listen_port;            /* local-tcp: host listener port (0 = ephemeral) */
+    uint32_t host_ipv4_host_order;   /* remote-tcp: host target address */
+    uint16_t host_port;              /* remote-tcp: host target port */
+    uint8_t ygg_target[16];          /* local-tcp: Yggdrasil target address */
+    uint16_t ygg_port;               /* remote-tcp: listen port / local-tcp: target port */
+} ygg_tcp_forward_spec;
+
+#define YGG_TCP_FORWARD_MAX 16u
+#define YGG_TCP_FORWARD_MAX_BRIDGES 32u
+
+ygg_tcp_forward_mgr *ygg_tcp_forward_create(ygg_event_loop *loop,
+                                            ygg_tcp_stack *stack);
+/* Register one forward; call before ygg_tcp_forward_start. Returns 1 on ok. */
+int ygg_tcp_forward_add(ygg_tcp_forward_mgr *mgr,
+                        const ygg_tcp_forward_spec *spec);
+int ygg_tcp_forward_start(ygg_tcp_forward_mgr *mgr); /* 1 on ok */
+size_t ygg_tcp_forward_count(const ygg_tcp_forward_mgr *mgr);
+uint16_t ygg_tcp_forward_local_port(const ygg_tcp_forward_mgr *mgr,
+                                    size_t index);
+void ygg_tcp_forward_destroy(ygg_tcp_forward_mgr *mgr);
+
+#endif /* YGGSTACK_TCP_FORWARD_H */

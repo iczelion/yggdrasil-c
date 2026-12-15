@@ -3,7 +3,7 @@
 #include "yggdrasil/ip6.h"
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/netif.h"
-#include "yggdrasil/tcp_stack.h"
+#include "yggstack/tcp_stack.h"
 
 #include <stdio.h>
 #include <stdlib.h>

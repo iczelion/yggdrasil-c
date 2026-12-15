@@ -1,4 +1,4 @@
-/* yggdrasil-c: thread-safe static key/address table for configured peers. */
+/* yggdrasil-c: thread-safe exact IPv6 host-address to Ed25519-key table. */
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/addr.h"
 #include "ironwood/iw_platform.h"
@@ -18,12 +18,6 @@ struct ygg_keystore {
     size_t count;
     size_t capacity;
 };
-
-static int address_in_subnet(const uint8_t address[16], const uint8_t subnet[8])
-{
-    return (uint8_t)(address[0] | 0x01u) == subnet[0] &&
-           memcmp(address + 1, subnet + 1, 7) == 0;
-}
 
 ygg_keystore *ygg_keystore_create(void)
 {
@@ -121,8 +115,6 @@ ygg_keystore_result ygg_keystore_lookup(ygg_keystore *store,
                                         uint8_t key_out[32])
 {
     size_t i;
-    const ygg_keystore_entry *subnet_match = NULL;
-    int ambiguous = 0;
 
     if (store == NULL || destination == NULL || key_out == NULL)
         return YGG_KEYSTORE_ERR_ARGUMENT;
@@ -136,21 +128,6 @@ ygg_keystore_result ygg_keystore_lookup(ygg_keystore *store,
             iw_mutex_unlock(store->lock);
             return YGG_KEYSTORE_OK;
         }
-        if (address_in_subnet(destination, entry->subnet)) {
-            if (subnet_match == NULL)
-                subnet_match = entry;
-            else if (memcmp(subnet_match->key, entry->key, 32) != 0)
-                ambiguous = 1;
-        }
-    }
-    if (ambiguous) {
-        iw_mutex_unlock(store->lock);
-        return YGG_KEYSTORE_ERR_AMBIGUOUS;
-    }
-    if (subnet_match != NULL) {
-        memcpy(key_out, subnet_match->key, 32);
-        iw_mutex_unlock(store->lock);
-        return YGG_KEYSTORE_OK;
     }
     iw_mutex_unlock(store->lock);
     return YGG_KEYSTORE_ERR_NOT_FOUND;

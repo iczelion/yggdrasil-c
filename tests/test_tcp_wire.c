@@ -1,6 +1,6 @@
 /* yggdrasil-c TCP segment and option-parser tests. */
 #include "yggdrasil/ip6.h"
-#include "yggdrasil/tcp_wire.h"
+#include "yggstack/tcp_wire.h"
 
 #include <stdio.h>
 #include <string.h>

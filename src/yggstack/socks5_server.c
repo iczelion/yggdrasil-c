@@ -1,8 +1,8 @@
 /* Nonblocking host-socket SOCKS5 server backed by ygg_tcp_stack. */
-#include "yggdrasil/socks5_server.h"
+#include "yggstack/socks5_server.h"
 
-#include "yggdrasil/socks5.h"
-#include "yggdrasil/dns.h"
+#include "yggstack/socks5.h"
+#include "yggstack/dns.h"
 #include "yggdrasil/addr.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_platform.h"
@@ -430,6 +430,7 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
     uint64_t now_ms = iw_now_ms();
     uint8_t address_type;
     ygg_ip6_result result;
+    ygg_netif_result send_result;
 
     if (length < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0)
         return 0; /* RSV must be zero and fragmented datagrams are unsupported. */
@@ -475,9 +476,10 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
                            client->server->udp_segment_buffer, segment_length);
     if (result != YGG_IP6_OK)
         return 0;
-    if (ygg_netif_send(client->server->netif,
-                       client->server->udp_packet_buffer,
-                       packet_length) != YGG_NETIF_OK)
+    send_result = ygg_netif_send(client->server->netif,
+                                 client->server->udp_packet_buffer,
+                                 packet_length);
+    if (send_result != YGG_NETIF_OK && send_result != YGG_NETIF_QUEUED)
         return 0;
     (void)client_touch_udp_flow(client, destination, destination_port,
                                 (uint32_t)now_ms);

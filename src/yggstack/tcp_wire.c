@@ -1,5 +1,5 @@
 /* yggdrasil-c: portable TCP segment framing and option parsing. */
-#include "yggdrasil/tcp_wire.h"
+#include "yggstack/tcp_wire.h"
 #include "yggdrasil/ip6.h"
 
 #include <string.h>

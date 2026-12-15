@@ -26,14 +26,18 @@ dependencies; platform-specific code is isolated behind OS guards.
 
 ```
 ironwood/                 portable routing library (Milestone 2 complete)
-include/yggdrasil/        address, IPv6/UDP, TCP, SOCKS5 gateway, DNS,
-                          event loop, config, netif
-src/ygg/                  address, IPv6/UDP, TCP, SOCKS5 gateway, DNS,
-                          event loop, config
-src/main.c                CLI/runtime joining PacketConn, netif, TCP, and SOCKS5
+include/yggdrasil/        Yggdrasil core: address, config/HJSON, netif
+                          (ipv6rwc port), link/session crypto, node API
+src/ygg/                  core sources + src/main.c (yggdrasil-c CLI)
+include/yggstack/         YggStack gateway: IPv6/TCP stack, event loop,
+                          DNS, SOCKS5, runtime API
+src/yggstack/             gateway sources + main.c (yggstack-c CLI)
+yggdrasil-c               node core binary: peers, sessions, routing (no
+                          SOCKS; TUN lands in a later milestone)
+yggstack-c                gateway binary: core + userspace IPv6/TCP stack +
+                          SOCKS5, the YggStack/gVisor-netstack replacement
 tests/                    project-level tests and interoperability harnesses
 tools/                    standalone development helpers (not runtime components)
-src/os/                   platform-specific backends (as needed)
 ```
 
 ## Status
@@ -44,8 +48,8 @@ src/os/                   platform-specific backends (as needed)
       recovery, and bloom key transform (`5951a8a`).
 - [x] Milestone 3a2: strict IPv6 base-header and UDP wire helpers with
       pseudo-header checksums (`134072b`).
-- [x] Milestone 3a3: static key store and validated virtual-netif routing
-      for configured yggdrasil-c peers (`2dbc887`).
+- [x] Milestone 3a3: exact IPv6 host-key store and validated virtual-netif
+      routing for configured yggdrasil-c peers (`2dbc887`).
 - [x] Milestone 3a4: TCP segment framing/checksums and standard option parsing
       (`bc1b1f4`).
 - [x] Milestone 3b1: cooperative TCP client/server state machine with
@@ -66,8 +70,11 @@ src/os/                   platform-specific backends (as needed)
 - [x] Milestone 3b2d: SOCKS5 UDP ASSOCIATE over the IPv6/UDP netif, plus
       IPv6 system DNS resolution for CONNECT and UDP domain targets. The UDP
       integration test covers a request/echo/response across simulated peers.
-- [x] Milestone 3b2e: CLI/runtime that joins Ironwood PacketConn, static key
-      routing, the IPv6/TCP stack, event loop, and SOCKS5 server.
+- [x] Milestone 3b2e: CLI/runtime joining Ironwood PacketConn, IPv6/TCP,
+      event loop, and SOCKS5 server.
+- [x] Milestone 3b2f: C PacketConn partial-key `SendLookup`, context-aware
+      `PathNotify` route learning, and bounded buffering/flush of IPv6 packets
+      while the exact destination host key is unresolved.
 - [ ] Milestone 4: full interoperability with yggdrasil 0.5.x peers and the
       real network remains open. Signed TCP metadata, Ironwood peer wire,
       Yggdrasil Bloom key transformation, and the encrypted session/GroupPassword
@@ -77,12 +84,32 @@ src/os/                   platform-specific backends (as needed)
       C session-probe packet at Go `Core.ReadFrom` and a 91-byte Go `Core.WriteTo`
       reply at the C probe. `tests/interop_socks5_tcp_yggstack.py` additionally
       verifies SOCKS5 no-auth, IPv6 CONNECT, and an exact TCP echo through the C
-      runtime and encrypted one-hop peer link, using a temporary Go YggStack node
-      only as the test peer. This does not establish route convergence, multi-hop
-      reachability, broad 0.5.x data-plane compatibility, or Windows XP behavior.
+      runtime and encrypted one-hop peer link. It now asserts that the destination
+      was learned through partial-key lookup and `PathNotify`, using a temporary Go
+      YggStack node only as the test peer. This does not establish multi-hop route
+      convergence, public-network reachability, broad 0.5.x compatibility, or XP
+      behavior.
       See `docs/peer-transport-compatibility.md` and the live interop scripts in
       `tests/`.
-- [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
+- [x] Milestone 3b3: product split per upstream architecture. `yggdrasil-c`
+      is the embeddable node core (`ygg_node` API: peers, sessions, routing,
+      partial-key lookups, packet I/O); `yggstack-c` embeds it and owns the
+      userspace IPv6/TCP stack and the SOCKS5 gateway. SOCKS/forwards live
+      only in yggstack-c. Both binaries pass the full suite and the live
+      SOCKS5/TCP-echo interop runs through `yggstack-c.exe`.
+- [x] Milestone 3b4: YggStack CLI features in `yggstack-c`. `-genconf`
+      (HJSON) and `-genconf -json` write a generated NodeConfig with a fresh
+      ephemeral key (also on `yggdrasil-c`); `-autoconf` runs with generated
+      identity and defaults; `-remote-tcp P:HOST:PORT` exposes a Yggdrasil TCP
+      port that relays to a host target; `-local-tcp HOST:PORT:[YGG-IPv6]:P`
+      listens on the host and relays to a Yggdrasil target. The three-node
+      live test `tests/interop_cnode_tcp_forward.py` echoes TCP through two
+      C nodes (`yggstack-c -> yggdrasil-c -> yggstack-c`) and validates
+      genconf output.
+- [x] POSIX build layer: the full Ironwood and project test suites pass with
+      GNU make and GCC on 64-bit Linux (`make test`); the platform backends are
+      selected per OS and the C sources build warning-free. macOS/OpenWRT builds
+      and Windows XP runtime verification remain open.
 
 ## Build and test
 
@@ -95,18 +122,35 @@ C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devki
 ```
 
 The top-level `all` target builds the `yggdrasil-c` CLI and test binaries;
-`test` runs the Ironwood suite and all project-level tests. The `ironwood/`
-library can still be built and tested independently with `mingw32-make` /
-`mingw32-make test` in that directory, or `make` / `make test` on POSIX hosts.
+`test` runs the Ironwood suite and all project-level tests. The same `make`
+/ `make test` pair works on POSIX hosts (verified on 64-bit Linux with GCC);
+the Makefiles pick the matching `iw_os_*`/`iw_socket_*`/`iw_random_*` backend
+per OS and request POSIX declarations explicitly under strict `-std=c23`. The
+`ironwood/` library can still be built and tested independently with
+`mingw32-make` / `mingw32-make test` in that directory, or `make` /
+`make test` on POSIX hosts.
 The independent `tools/yggstack_bridge.py` helper manages a standalone YggStack
 process and loopback-only TCP forwards; it is not part of the C runtime and does
 not create TUN/TAP. See `docs/yggstack-bridge.md`; its mock-process tests run via
-`mingw32-make yggstack-bridge-test`.
+`mingw32-make yggstack-bridge-test`. The three-node C-only TCP-forward live
+test runs via `mingw32-make cnode-forward-interop`
+(`tests/interop_cnode_tcp_forward.py`).
 
 ## Gateway runtime
 
-Run `yggdrasil-c.exe --help` for options. By default the SOCKS5 listener binds
-to `127.0.0.1:1080`; override it with `--socks5-bind IPv4:PORT`. The node
+Run `yggstack-c.exe --help` for options (this is the only binary with SOCKS5;
+`yggdrasil-c.exe` is the gateway-free node core). Pass `-socks IPv4:PORT`
+(alias `--socks5-bind`) to bind the SOCKS5 listener and
+`-useconffile FILE` (alias `--config`) to load the node configuration.
+`-genconf` writes a generated NodeConfig (HJSON; add `-json` for JSON) with a
+fresh ephemeral key and exits; both binaries accept it. `-autoconf` runs the
+node with generated identity and defaults. `-remote-tcp P:HOST:PORT` serves
+Yggdrasil TCP port P and relays every accepted connection to HOST:PORT.
+`-local-tcp HOST:PORT:[YGG-IPv6]:P` listens on HOST:PORT and relays every
+accepted connection to the Yggdrasil TCP target `[YGG-IPv6]:P` (target
+brackets are required). Several `-remote-tcp`/`-local-tcp` options may be
+combined; forwards hold a connection open and retry the Yggdrasil connect
+while the route resolves (30 s bound). The node
 configuration is loaded with `--config FILE` and uses the existing
 Yggdrasil-style `PrivateKey`, `PrivateKeyPath`, `Peers`, `InterfacePeers`,
 `Listen`, and `IfMTU` fields. If neither private-key field is set, config

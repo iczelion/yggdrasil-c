@@ -311,7 +311,7 @@ void iw_pf_handle_notify(iw_router *r, const iw_pubkey *from,
                 ni.traffic = NULL;
                 path_store(r, &src, &ni);
                 if (r->cfg->path_notify)
-                    r->cfg->path_notify(src.b);
+                    r->cfg->path_notify(r->cfg->path_notify_context, src.b);
                 if (tr) {
                     iw_pf_handle_traffic(r, tr);
                 } else {
@@ -329,7 +329,7 @@ void iw_pf_handle_notify(iw_router *r, const iw_pubkey *from,
             info->traffic = NULL;
             path_store(r, &src, info);
             if (r->cfg->path_notify)
-                r->cfg->path_notify(src.b);
+                r->cfg->path_notify(r->cfg->path_notify_context, src.b);
             if (tr)
                 iw_pf_handle_traffic(r, tr);
         }

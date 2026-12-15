@@ -1,5 +1,5 @@
 /* Incremental RFC 1928 SOCKS5 greeting and request parser. */
-#include "yggdrasil/socks5.h"
+#include "yggstack/socks5.h"
 
 #include <stdlib.h>
 #include <string.h>

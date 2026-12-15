@@ -11,6 +11,7 @@ void iw_config_defaults(iw_config *c)
     c->peer_max_message_size = 1048576ull;  /* defaultMaxMessageSize */
     c->bloom_transform = NULL;              /* NULL = identity */
     c->path_notify = NULL;                  /* NULL = no-op */
+    c->path_notify_context = NULL;
     c->path_timeout_ms = 60ull * 1000ull;
     c->path_throttle_ms = 1000ull;
 }

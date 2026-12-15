@@ -295,6 +295,20 @@ int iw_packetconn_write_to(iw_packetconn *pc, const uint8_t *buf, size_t len,
     return (int)len;
 }
 
+int iw_packetconn_send_lookup(iw_packetconn *pc, const iw_pubkey *partial_key)
+{
+    if (pc == NULL || partial_key == NULL)
+        return IW_ERR_BAD_ADDRESS;
+    iw_mutex_lock(pc->core.lock);
+    if (pc->closed) {
+        iw_mutex_unlock(pc->core.lock);
+        return IW_ERR_CLOSED;
+    }
+    iw_pf_rumor_send_lookup(pc->core.router, partial_key);
+    iw_mutex_unlock(pc->core.lock);
+    return 0;
+}
+
 /* ---- accessors ---- */
 
 const iw_pubkey *iw_packetconn_local_addr(const iw_packetconn *pc)

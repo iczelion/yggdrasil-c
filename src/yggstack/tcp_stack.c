@@ -1,9 +1,9 @@
 /* yggdrasil-c: cooperative, allocation-bounded TCP over the virtual IPv6 netif.
  * Scope: IPv6 base-header TCP only; one outstanding data segment per flow,
  * cumulative ACKs, a fixed receive window, retransmission, and orderly FIN. */
-#include "yggdrasil/tcp_stack.h"
+#include "yggstack/tcp_stack.h"
 #include "yggdrasil/addr.h"
-#include "yggdrasil/tcp_wire.h"
+#include "yggstack/tcp_wire.h"
 #include "ironwood/iw_crypto.h"
 
 #include <stdlib.h>

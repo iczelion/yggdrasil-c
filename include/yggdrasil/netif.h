@@ -11,6 +11,7 @@ typedef struct ygg_netif ygg_netif;
 
 typedef enum ygg_netif_result {
     YGG_NETIF_OK = 0,
+    YGG_NETIF_QUEUED = 1, /* Accepted and buffered pending a path lookup. */
     YGG_NETIF_ERR_ARGUMENT = -1,
     YGG_NETIF_ERR_PACKET = -2,
     YGG_NETIF_ERR_MTU = -3,
@@ -21,12 +22,19 @@ typedef enum ygg_netif_result {
     YGG_NETIF_ERR_ROUTE = -8,
     YGG_NETIF_ERR_TRANSPORT = -9,
     YGG_NETIF_ERR_SOURCE_KEY = -10,
-    YGG_NETIF_ERR_DELIVERY = -11
+    YGG_NETIF_ERR_DELIVERY = -11,
+    YGG_NETIF_ERR_PENDING_FULL = -12
 } ygg_netif_result;
 
-/* route: 1 found, 0 absent, -1 ambiguous, other negative error.
- * transmit: 0 on success. receive: called synchronously with borrowed packet
- * fields; return 0 on success. */
+#define YGG_NETIF_ROUTE_PENDING 2
+#define YGG_NETIF_PENDING_TIMEOUT_MS 120000u
+#define YGG_NETIF_PENDING_MAX_PACKETS 128u
+#define YGG_NETIF_PENDING_MAX_BYTES (4u * 1024u * 1024u)
+
+/* route: 1 found, 0 absent, -1 ambiguous, YGG_NETIF_ROUTE_PENDING means a
+ * partial-key lookup was accepted and the packet should be buffered; other
+ * values indicate an error. transmit: 0 on success. receive: called
+ * synchronously with borrowed packet fields; return 0 on success. */
 typedef int (*ygg_netif_route_fn)(void *context, const uint8_t destination[16],
                                   uint8_t peer_key_out[32]);
 typedef int (*ygg_netif_transmit_fn)(void *context,
@@ -43,10 +51,14 @@ ygg_netif *ygg_netif_create(const uint8_t local_key[32], uint32_t mtu,
                              void *context);
 void ygg_netif_destroy(ygg_netif *netif);
 
-/* send validates source/MTU, resolves the destination key and emits one raw
- * IPv6 packet. Packets addressed to this node are delivered locally. */
+/* send validates source/MTU and emits one raw IPv6 packet. If route() returns
+ * YGG_NETIF_ROUTE_PENDING, the packet is copied into a bounded queue and
+ * YGG_NETIF_QUEUED is returned. Callers should treat OK and QUEUED as accepted. */
 ygg_netif_result ygg_netif_send(ygg_netif *netif,
                                 const uint8_t *packet, size_t length);
+/* Retry buffered packets after route notifications. Returns the number sent
+ * locally/remotely or expired during this pass. */
+size_t ygg_netif_flush_pending(ygg_netif *netif, uint64_t now_ms);
 
 /* input validates destination and that source equals AddrForKey(from_key),
  * then synchronously delivers to the protocol stack. */

@@ -1,0 +1,65 @@
+/* yggstack-c: embeddable gateway runtime (Yggdrasil core + project netstack).
+ * Mirrors upstream YggStack: the node core plus a userspace IPv6/TCP stack
+ * and SOCKS5 gateway, without TUN/TAP. */
+#ifndef YGGSTACK_H
+#define YGGSTACK_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "yggdrasil/config.h"
+
+typedef struct yggstack yggstack;
+
+typedef enum yggstack_result {
+    YGGSTACK_OK = 0,
+    YGGSTACK_ERR_ARGUMENT = -1,
+    YGGSTACK_ERR_CONFIG = -2,
+    YGGSTACK_ERR_NOMEM = -3,
+    YGGSTACK_ERR_SOCKET = -4,
+    YGGSTACK_ERR_RUNTIME = -5,
+    YGGSTACK_ERR_LIMIT = -6
+} yggstack_result;
+
+typedef struct yggstack_error {
+    char field[96];
+    char message[192];
+} yggstack_error;
+
+/* config is borrowed and must stay valid until yggstack_destroy. */
+yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
+                                yggstack_error *error);
+/* Optional, before start: bind the SOCKS5 gateway (port 0 = ephemeral). */
+yggstack_result yggstack_set_socks(yggstack *stack,
+                                   uint32_t bind_ipv4_host_order,
+                                   uint16_t port);
+
+/* Optional, before start: YggStack-style TCP forwards.
+ * remote-tcp exposes ygg_port on the node address and relays each accepted
+ * connection to host_ipv4_host_order:host_port. local-tcp listens on
+ * listen_ipv4_host_order:listen_port (0 = ephemeral) and relays each accepted
+ * connection to ygg_target:ygg_target_port. */
+yggstack_result yggstack_add_remote_tcp(yggstack *stack, uint16_t ygg_port,
+                                        uint32_t host_ipv4_host_order,
+                                        uint16_t host_port);
+yggstack_result yggstack_add_local_tcp(yggstack *stack,
+                                       uint32_t listen_ipv4_host_order,
+                                       uint16_t listen_port,
+                                       const uint8_t ygg_target[16],
+                                       uint16_t ygg_target_port);
+size_t yggstack_local_tcp_count(const yggstack *stack);
+uint16_t yggstack_local_tcp_port(const yggstack *stack, size_t index);
+
+yggstack_result yggstack_start(yggstack *stack, yggstack_error *error);
+yggstack_result yggstack_run_once(yggstack *stack, uint32_t max_wait_ms);
+void yggstack_request_stop(yggstack *stack); /* async-signal-safe */
+int yggstack_stopping(const yggstack *stack);
+yggstack_result yggstack_stop(yggstack *stack); /* idempotent */
+void yggstack_destroy(yggstack *stack);
+
+const uint8_t *yggstack_address(const yggstack *stack);
+const uint8_t *yggstack_subnet(const yggstack *stack);
+const uint8_t *yggstack_public_key(const yggstack *stack);
+uint16_t yggstack_socks_port(const yggstack *stack);
+
+#endif /* YGGSTACK_H */

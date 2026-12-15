@@ -5,9 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "yggdrasil/event_loop.h"
+#include "yggstack/event_loop.h"
 #include "yggdrasil/netif.h"
-#include "yggdrasil/tcp_stack.h"
+#include "yggstack/tcp_stack.h"
 
 typedef struct ygg_socks5_server ygg_socks5_server;
 

@@ -29,6 +29,11 @@ The runtime implements the TCP/IPv4 link setup path used by yggdrasil-go
   adds this byte on transmit, strips it on receive, and reserves its MTU byte.
   Omitting this Core framing byte was the one-hop data-plane blocker even though
   peer and encrypted-session handshakes succeeded.
+- On an exact IPv6-host route miss, the C runtime extracts the address's partial
+  Ed25519 key and calls `iw_packetconn_send_lookup`. A context-aware `PathNotify`
+  callback adds the authenticated full key to the route table; the netif then
+  flushes its bounded pending IPv6 packet queue. Host addresses require an exact
+  128-bit address match; sharing a `/64` alone does not select a node.
 
 The old `tcp://HOST:PORT#<64-hex-key>` pin syntax is retained only as a C
 runtime extension. It is not a standard Yggdrasil endpoint form. The `password`
@@ -74,14 +79,24 @@ proves that Go Core consumed and validated the request and that C received and
 validated a reply through the encrypted one-hop peer link. It does not exercise
 the full C runtime, TUN, host UDP sockets, or a host UDP application.
 
-`tests/interop_socks5_tcp_yggstack.py` exercises the full C runtime. It starts a
+`tests/interop_socks5_tcp_yggstack.py` exercises the full C gateway
+(`yggstack-c`; the SOCKS5 gateway is not part of the yggdrasil-c core). It starts a
 temporary Go YggStack test peer with a `remote-tcp` mapping to a loopback TCP
 echo server, connects the C node to that peer, negotiates SOCKS5 no-auth, issues
-an IPv6 CONNECT, and verifies that the exact TCP payload returns. The Go node is
-a test fixture only; the script removes its temporary configs (which contain
-generated private keys) and logs on success. This proves a one-hop C SOCKS5/TCP
-echo path, not Windows XP forwarding, multihop routing, public-network reachability,
-or broad Yggdrasil 0.5.x data-plane compatibility.
+an IPv6 CONNECT, and verifies that the exact TCP payload returns. The C node does
+not preload the peer's host route: the harness requires a partial-key lookup and
+matching `PathNotify` to learn the full destination address before the buffered
+packet is sent. The Go node is a test fixture only; success removes its temporary
+configs (which contain generated private keys) and logs. This proves one-hop
+lookup-driven C SOCKS5/TCP echo, not Windows XP forwarding, multihop routing,
+public-network reachability, or broad Yggdrasil 0.5.x compatibility.
+
+`tests/interop_cnode_tcp_forward.py` is a C-only live test with no Go process:
+three C nodes (`yggstack-c -> yggdrasil-c -> yggstack-c`) where `-local-tcp` on
+the first gateway relays a host TCP connection across two Yggdrasil hops to
+`-remote-tcp` on the second gateway and a loopback echo server. It also
+smoke-tests `yggdrasil-c -genconf` / `-genconf -json` output. This proves
+multi-hop TCP forwarding between C nodes, not public-network reachability.
 
 On Windows, build the app and run the live checks. The focused Core round trip
 uses `C:\Users\Admin\tools\go-win7-1.27.5\bin\go.exe` by default;
@@ -89,11 +104,12 @@ override `GO_WIN7` if the SDK is installed elsewhere:
 
 ```text
 cd /d C:\yggdrasil-c
-C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe yggdrasil-c.exe session-interop-probe
+C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe yggdrasil-c.exe yggstack-c.exe session-interop-probe
 python tests\interop_yggdrasil_go.py
 python tests\interop_session_yggdrasil_go.py
 C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe session-interop-go-core-udp
-python tests\interop_socks5_tcp_yggstack.py --yggstack "C:\Users\Admin\tools\yggstack-1.0.7-win7\yggstack.exe"
+python tests\interop_socks5_tcp_yggstack.py
+python tests\interop_cnode_tcp_forward.py --yggstack "C:\Users\Admin\tools\yggstack-1.0.7-win7\yggstack.exe"
 ```
 
 The reference-binary scripts accept `--reference PATH`; use `--keep` where
@@ -107,8 +123,8 @@ temporary Go helper and logs; failures retain artifacts automatically.
   and exercise an actual host application socket. The focused test validates a
   Core-level request/reply only; it does not exercise the OS network stack.
 - Verify sustained route convergence and multi-hop IPv6/TCP/SOCKS5 traffic
-  across the real Yggdrasil network; the current echo test covers only one direct
-  C-to-Go link and a loopback service on the Go test peer.
+  across the real Yggdrasil network; the current echo test covers partial-key
+  lookup over one direct C-to-Go link and a loopback service on that Go peer.
 - Run the requested Windows XP service-forward test after its Yggdrasil IPv6
   address and TCP service port are provided. The local echo test is not XP
   validation.
@@ -124,7 +140,8 @@ temporary Go helper and logs; failures retain artifacts automatically.
 `GroupPassword` now participates in the encrypted session handshake. Matching
 and mismatched values are covered by the live session-interoperability probe.
 The focused 74-byte request / 91-byte reply verifies one IPv6/UDP round trip
-through Go Core and the encrypted C peer session; the SOCKS5 test verifies a
-one-hop C-runtime TCP echo through a temporary Go YggStack peer. TUN/host UDP
-delivery, multihop routing, public-network convergence, Windows XP forwarding,
-and general 0.5.x compatibility remain unverified.
+through Go Core and the encrypted C peer session. The SOCKS5 test verifies one-hop
+partial-key lookup/PathNotify, buffered-packet release, and a TCP echo through a
+temporary Go YggStack peer. TUN/host UDP delivery, multihop routing, public-network
+convergence, Windows XP forwarding, and general 0.5.x compatibility remain
+unverified.

@@ -1,5 +1,5 @@
 /* IPv6 system resolver tests used by SOCKS5 domain request handling. */
-#include "yggdrasil/dns.h"
+#include "yggstack/dns.h"
 #include "ironwood/iw_conn.h"
 
 #include <stdio.h>

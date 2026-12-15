@@ -35,6 +35,10 @@ int iw_packetconn_read_from_ex(iw_packetconn *pc, uint8_t *buf, size_t len,
                                iw_pubkey *from_out, uint64_t timeout_ms);
 int iw_packetconn_write_to(iw_packetconn *pc, const uint8_t *buf, size_t len,
                            const iw_pubkey *dest);
+/* Trigger a path lookup for a full or partial public key without sending data.
+ * The pathfinder may throttle repeated requests. Returns 0 on acceptance, or
+ * an IW_ERR_* value. */
+int iw_packetconn_send_lookup(iw_packetconn *pc, const iw_pubkey *partial_key);
 
 int iw_packetconn_close(iw_packetconn *pc);   /* first call: 0, then CLOSED */
 int iw_packetconn_is_closed(const iw_packetconn *pc);

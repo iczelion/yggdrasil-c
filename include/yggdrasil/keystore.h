@@ -27,7 +27,8 @@ ygg_keystore_result ygg_keystore_add(ygg_keystore *store,
 ygg_keystore_result ygg_keystore_remove(ygg_keystore *store,
                                         const uint8_t key[32]);
 
-/* Exact node-address match wins over subnet match. */
+/* Resolve an exact IPv6 node address only. A /64 match cannot identify a host;
+ * callers should request a partial-key path lookup on a miss. */
 ygg_keystore_result ygg_keystore_lookup(ygg_keystore *store,
                                         const uint8_t destination[16],
                                         uint8_t key_out[32]);

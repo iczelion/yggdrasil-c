@@ -21,7 +21,7 @@ import time
 
 DEFAULT_YGGSTACK = r"C:\Users\Admin\tools\yggstack-1.0.7-win7\yggstack.exe"
 DEFAULT_C_NODE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                              "yggdrasil-c.exe")
+                              "yggstack-c.exe")
 PAYLOAD = b"C-core-through-SOCKS5-to-Go-YggStack"
 
 
@@ -242,9 +242,16 @@ def run(args):
             time.sleep(0.02)
         if bytes(echo_received) != PAYLOAD:
             raise RuntimeError("loopback echo server did not receive the exact test payload")
+        c_text = read_text(c_stdout) + "\n" + read_text(c_stderr)
+        expected_address = ipaddress.IPv6Address(go_address).compressed.lower()
+        route_marker = re.compile(
+            r"PathNotify learned IPv6 route\s+" + re.escape(expected_address) + r"(?:\s|$)",
+            re.IGNORECASE)
+        if route_marker.search(c_text) is None:
+            raise RuntimeError("C runtime did not learn the destination through partial-key PathNotify")
         success = True
-        print("PASS C-SOCKS5-YGGSTACK-TCP-ECHO: greeting=0500; CONNECT REP=0 to %s:%d; exact %d-byte echo verified" %
-              (go_address, args.service_port, len(PAYLOAD)))
+        print("PASS C-SOCKS5-YGGSTACK-TCP-ECHO: greeting=0500; partial-key lookup/PathNotify learned %s; CONNECT REP=0 to port %d; exact %d-byte echo verified" %
+              (expected_address, args.service_port, len(PAYLOAD)))
     finally:
         stop_process(c_process)
         stop_process(go_process)

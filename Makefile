@@ -27,7 +27,9 @@ ifeq ($(OS),Windows_NT)
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop.exe
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server.exe
   YGG_APP := yggdrasil-c.exe
+  YGG_STACK_APP := yggstack-c.exe
 else
+  CFLAGS  += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
   LIBS    += -lpthread
   YGG_ADDR_TEST := test_ygg_addr
   YGG_IP6_TEST  := test_ygg_ip6
@@ -45,9 +47,10 @@ else
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server
   YGG_APP := yggdrasil-c
+  YGG_STACK_APP := yggstack-c
 endif
 
-all: ironwood-build ygg-test-bin $(YGG_APP)
+all: ironwood-build ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 
 ironwood-build:
 	$(MAKE) -C ironwood all
@@ -61,29 +64,44 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
               $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) \
               $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST)
 
-$(YGG_APP): src/main.c src/ygg/config.c src/ygg/hjson.c src/ygg/addr.c \
-            src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
-            src/ygg/tcp_wire.c src/ygg/tcp_stack.c src/ygg/event_loop.c \
-            src/ygg/socks5.c src/ygg/socks5_server.c src/ygg/dns.c \
+$(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
+            src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
             src/ygg/blake2b.c src/ygg/peer_handshake.c \
             src/ygg/sha256.c src/ygg/session_crypto.c \
-            include/yggdrasil/config.h include/yggdrasil/hjson.h \
-            include/yggdrasil/addr.h include/yggdrasil/ip6.h \
-            include/yggdrasil/keystore.h include/yggdrasil/netif.h \
-            include/yggdrasil/tcp_stack.h include/yggdrasil/tcp_wire.h \
-            include/yggdrasil/event_loop.h include/yggdrasil/socks5.h \
-            include/yggdrasil/socks5_server.h include/yggdrasil/dns.h \
-            include/yggdrasil/blake2b.h include/yggdrasil/peer_handshake.h \
-            include/yggdrasil/sha256.h include/yggdrasil/session_crypto.h \
+            include/yggdrasil/node.h include/yggdrasil/config.h \
+            include/yggdrasil/hjson.h include/yggdrasil/addr.h \
+            include/yggdrasil/ip6.h include/yggdrasil/keystore.h \
+            include/yggdrasil/netif.h include/yggdrasil/blake2b.h \
+            include/yggdrasil/peer_handshake.h include/yggdrasil/sha256.h \
+            include/yggdrasil/session_crypto.h \
             ironwood/include/ironwood/iw_packetconn.h \
+            ironwood/include/ironwood/iw_config.h \
             ironwood/include/ironwood/iw_session.h ironwood/libironwood.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c \
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c src/ygg/node.c \
 	    src/ygg/config.c src/ygg/hjson.c src/ygg/addr.c src/ygg/ip6.c \
-	    src/ygg/keystore.c src/ygg/netif.c src/ygg/tcp_wire.c \
-	    src/ygg/tcp_stack.c src/ygg/event_loop.c src/ygg/socks5.c \
-	    src/ygg/socks5_server.c src/ygg/dns.c src/ygg/blake2b.c \
+	    src/ygg/keystore.c src/ygg/netif.c src/ygg/blake2b.c \
 	    src/ygg/peer_handshake.c src/ygg/sha256.c src/ygg/session_crypto.c \
 	    ironwood/libironwood.a $(LIBS)
+
+YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
+               src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c \
+               src/ygg/netif.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
+               src/ygg/sha256.c src/ygg/session_crypto.c
+YGG_STACK_SRC = src/yggstack/yggstack.c src/yggstack/tcp_forward.c \
+                src/yggstack/tcp_wire.c \
+                src/yggstack/tcp_stack.c src/yggstack/event_loop.c \
+                src/yggstack/socks5.c src/yggstack/socks5_server.c \
+                src/yggstack/dns.c
+
+$(YGG_STACK_APP): src/yggstack/main.c $(YGG_STACK_SRC) $(YGG_CORE_SRC) \
+                  include/yggstack/yggstack.h include/yggstack/tcp_forward.h \
+                  include/yggstack/tcp_stack.h \
+                  include/yggstack/tcp_wire.h include/yggstack/event_loop.h \
+                  include/yggstack/socks5.h include/yggstack/socks5_server.h \
+                  include/yggstack/dns.h include/yggdrasil/node.h \
+                  include/yggdrasil/netif.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/yggstack/main.c $(YGG_STACK_SRC) \
+	    $(YGG_CORE_SRC) ironwood/libironwood.a $(LIBS)
 
 $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_addr.c src/ygg/addr.c $(LIBS)
@@ -91,20 +109,20 @@ $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 $(YGG_IP6_TEST): tests/test_ip6.c src/ygg/ip6.c include/yggdrasil/ip6.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_ip6.c src/ygg/ip6.c $(LIBS)
 
-$(YGG_TCP_TEST): tests/test_tcp_wire.c src/ygg/tcp_wire.c src/ygg/ip6.c \
-                 include/yggdrasil/tcp_wire.h include/yggdrasil/ip6.h
+$(YGG_TCP_TEST): tests/test_tcp_wire.c src/yggstack/tcp_wire.c src/ygg/ip6.c \
+                 include/yggstack/tcp_wire.h include/yggdrasil/ip6.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_tcp_wire.c \
-	    src/ygg/tcp_wire.c src/ygg/ip6.c $(LIBS)
+	    src/yggstack/tcp_wire.c src/ygg/ip6.c $(LIBS)
 
 $(YGG_TCP_STACK_TEST): tests/test_tcp_stack.c src/ygg/addr.c src/ygg/ip6.c \
-                        src/ygg/tcp_wire.c src/ygg/tcp_stack.c \
+                        src/yggstack/tcp_wire.c src/yggstack/tcp_stack.c \
                         src/ygg/keystore.c src/ygg/netif.c \
-                        include/yggdrasil/tcp_stack.h include/yggdrasil/tcp_wire.h \
+                        include/yggstack/tcp_stack.h include/yggstack/tcp_wire.h \
                         include/yggdrasil/ip6.h include/yggdrasil/addr.h \
                         include/yggdrasil/keystore.h include/yggdrasil/netif.h \
                         ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_tcp_stack.c \
-	    src/ygg/addr.c src/ygg/ip6.c src/ygg/tcp_wire.c src/ygg/tcp_stack.c \
+	    src/ygg/addr.c src/ygg/ip6.c src/yggstack/tcp_wire.c src/yggstack/tcp_stack.c \
 	    src/ygg/keystore.c src/ygg/netif.c ironwood/libironwood.a $(LIBS)
 
 $(YGG_NET_TEST): tests/test_netif.c src/ygg/addr.c src/ygg/ip6.c \
@@ -128,28 +146,28 @@ $(YGG_CONFIG_TEST): tests/test_config.c tests/fixtures/genconf-0.5.15.hjson \
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_config.c \
 	    src/ygg/config.c src/ygg/hjson.c ironwood/libironwood.a $(LIBS)
 
-$(YGG_SOCKS5_TEST): tests/test_socks5.c src/ygg/socks5.c include/yggdrasil/socks5.h
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_socks5.c src/ygg/socks5.c $(LIBS)
+$(YGG_SOCKS5_TEST): tests/test_socks5.c src/yggstack/socks5.c include/yggstack/socks5.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_socks5.c src/yggstack/socks5.c $(LIBS)
 
-$(YGG_EVENT_LOOP_TEST): tests/test_event_loop.c src/ygg/event_loop.c \
-                        include/yggdrasil/event_loop.h ironwood/libironwood.a
+$(YGG_EVENT_LOOP_TEST): tests/test_event_loop.c src/yggstack/event_loop.c \
+                        include/yggstack/event_loop.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_event_loop.c \
-	    src/ygg/event_loop.c ironwood/libironwood.a $(LIBS)
+	    src/yggstack/event_loop.c ironwood/libironwood.a $(LIBS)
 
-$(YGG_DNS_TEST): tests/test_dns.c src/ygg/dns.c include/yggdrasil/dns.h ironwood/libironwood.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_dns.c src/ygg/dns.c ironwood/libironwood.a $(LIBS)
+$(YGG_DNS_TEST): tests/test_dns.c src/yggstack/dns.c include/yggstack/dns.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_dns.c src/yggstack/dns.c ironwood/libironwood.a $(LIBS)
 
 $(YGG_SOCKS5_SERVER_TEST): tests/test_socks5_server.c src/ygg/addr.c src/ygg/ip6.c \
                                src/ygg/keystore.c src/ygg/netif.c \
-                               src/ygg/tcp_wire.c src/ygg/tcp_stack.c \
-                               src/ygg/socks5.c src/ygg/event_loop.c \
-                               src/ygg/socks5_server.c src/ygg/dns.c \
-                               include/yggdrasil/socks5_server.h \
-                               include/yggdrasil/socks5.h \
-                               include/yggdrasil/dns.h \
-                               include/yggdrasil/event_loop.h \
-                               include/yggdrasil/tcp_stack.h \
-                               include/yggdrasil/tcp_wire.h \
+                               src/yggstack/tcp_wire.c src/yggstack/tcp_stack.c \
+                               src/yggstack/socks5.c src/yggstack/event_loop.c \
+                               src/yggstack/socks5_server.c src/yggstack/dns.c \
+                               include/yggstack/socks5_server.h \
+                               include/yggstack/socks5.h \
+                               include/yggstack/dns.h \
+                               include/yggstack/event_loop.h \
+                               include/yggstack/tcp_stack.h \
+                               include/yggstack/tcp_wire.h \
                                include/yggdrasil/ip6.h include/yggdrasil/addr.h \
                                include/yggdrasil/keystore.h include/yggdrasil/netif.h \
                                ironwood/include/ironwood/iw_conn.h \
@@ -157,8 +175,8 @@ $(YGG_SOCKS5_SERVER_TEST): tests/test_socks5_server.c src/ygg/addr.c src/ygg/ip6
                                ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_socks5_server.c \
 	    src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
-	    src/ygg/tcp_wire.c src/ygg/tcp_stack.c src/ygg/socks5.c \
-	    src/ygg/event_loop.c src/ygg/socks5_server.c src/ygg/dns.c \
+	    src/yggstack/tcp_wire.c src/yggstack/tcp_stack.c src/yggstack/socks5.c \
+	    src/yggstack/event_loop.c src/yggstack/socks5_server.c src/yggstack/dns.c \
 	    ironwood/libironwood.a $(LIBS)
 $(YGG_PEER_HANDSHAKE_TEST): tests/test_peer_handshake.c src/ygg/blake2b.c \
                             src/ygg/peer_handshake.c include/yggdrasil/blake2b.h \
@@ -198,13 +216,18 @@ session-interop-go-core-udp: $(YGG_SESSION_PROBE)
 	$(PYTHON) tests/interop_session_udp_yggdrasil_go.py --go "$(GO_WIN7)" --probe "$(YGG_SESSION_PROBE)"
 
 # Optional live C-runtime SOCKS5 TCP echo using a temporary YggStack test peer.
-socks5-interop-yggstack-tcp: $(YGG_APP)
+socks5-interop-yggstack-tcp: $(YGG_STACK_APP)
 	$(PYTHON) tests/interop_socks5_tcp_yggstack.py
+
+# Three-node C-only live test: yggstack-c -> yggdrasil-c -> yggstack-c with
+# local-tcp/remote-tcp forwards and a TCP echo across two hops.
+cnode-forward-interop: $(YGG_APP) $(YGG_STACK_APP)
+	$(PYTHON) tests/interop_cnode_tcp_forward.py
 
 yggstack-bridge-test:
 	$(PYTHON) -m unittest discover -s tests -p test_yggstack_bridge.py -v
 
-ygg-test: ygg-test-bin $(YGG_APP)
+ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
 	./$(YGG_NET_TEST)
@@ -220,6 +243,7 @@ ygg-test: ygg-test-bin $(YGG_APP)
 	./$(YGG_PEER_HANDSHAKE_TEST)
 	./$(YGG_SESSION_CRYPTO_TEST)
 	./$(YGG_APP) --help
+	./$(YGG_STACK_APP) --help
 
 test: ironwood-test ygg-test
 
@@ -232,7 +256,7 @@ clean:
 	      test_ygg_net test_ygg_net.exe test_ygg_tcp test_ygg_tcp.exe \
 	      test_ygg_tcp_stack test_ygg_tcp_stack.exe test_ygg_hjson test_ygg_hjson.exe test_ygg_keyseed test_ygg_keyseed.exe \
 	      test_ygg_config test_ygg_config.exe test_ygg_socks5 test_ygg_socks5.exe \
-	      yggdrasil-c yggdrasil-c.exe \
+	      yggdrasil-c yggdrasil-c.exe yggstack-c yggstack-c.exe \
 	      test_ygg_event_loop test_ygg_event_loop.exe test_ygg_socks5_server test_ygg_socks5_server.exe test_ygg_dns test_ygg_dns.exe \
 	      test_ygg_peer_handshake test_ygg_peer_handshake.exe \
 	      test_session_crypto test_session_crypto.exe \
@@ -240,4 +264,5 @@ clean:
 
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean \
         session-interop-probe session-interop-go-core-udp \
-        socks5-interop-yggstack-tcp yggstack-bridge-test
+        socks5-interop-yggstack-tcp yggstack-bridge-test \
+        cnode-forward-interop

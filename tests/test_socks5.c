@@ -1,5 +1,5 @@
 /* Incremental SOCKS5 parser/reply tests. */
-#include "yggdrasil/socks5.h"
+#include "yggstack/socks5.h"
 
 #include <stdio.h>
 #include <string.h>
