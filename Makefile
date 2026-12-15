@@ -197,6 +197,9 @@ session-interop-probe: $(YGG_SESSION_PROBE)
 session-interop-go-core-udp: $(YGG_SESSION_PROBE)
 	$(PYTHON) tests/interop_session_udp_yggdrasil_go.py --go "$(GO_WIN7)" --probe "$(YGG_SESSION_PROBE)"
 
+yggstack-bridge-test:
+	$(PYTHON) -m unittest discover -s tests -p test_yggstack_bridge.py -v
+
 ygg-test: ygg-test-bin $(YGG_APP)
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
@@ -232,4 +235,4 @@ clean:
 	      session_interop_probe session_interop_probe.exe
 
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean \
-        session-interop-probe session-interop-go-core-udp
+        session-interop-probe session-interop-go-core-udp yggstack-bridge-test

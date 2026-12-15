@@ -1,0 +1,13 @@
+{
+  "command": "yggstack",
+  "config": "C:/path/to/persistent-yggdrasil.conf",
+  "socks": "127.0.0.1:1080",
+  "nameserver": "[324:71e:281a:9ed3::53]:53",
+  "forwards": [
+    {
+      "listen": "127.0.0.1:22022",
+      "target": "[2001:db8::1]:22"
+    }
+  ],
+  "startup_timeout": 15
+}

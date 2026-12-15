@@ -31,7 +31,8 @@ include/yggdrasil/        address, IPv6/UDP, TCP, SOCKS5 gateway, DNS,
 src/ygg/                  address, IPv6/UDP, TCP, SOCKS5 gateway, DNS,
                           event loop, config
 src/main.c                CLI/runtime joining PacketConn, netif, TCP, and SOCKS5
-tests/                    project-level tests
+tests/                    project-level tests and interoperability harnesses
+tools/                    standalone development helpers (not runtime components)
 src/os/                   platform-specific backends (as needed)
 ```
 
@@ -96,6 +97,10 @@ The top-level `all` target builds the `yggdrasil-c` CLI and test binaries;
 `test` runs the Ironwood suite and all project-level tests. The `ironwood/`
 library can still be built and tested independently with `mingw32-make` /
 `mingw32-make test` in that directory, or `make` / `make test` on POSIX hosts.
+The independent `tools/yggstack_bridge.py` helper manages a standalone YggStack
+process and loopback-only TCP forwards; it is not part of the C runtime and does
+not create TUN/TAP. See `docs/yggstack-bridge.md`; its mock-process tests run via
+`mingw32-make yggstack-bridge-test`.
 
 ## Gateway runtime
 
