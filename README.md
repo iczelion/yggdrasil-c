@@ -73,13 +73,14 @@ src/os/                   platform-specific backends (as needed)
       Yggdrasil Bloom key transformation, and the encrypted session/GroupPassword
       layer are implemented. Live v0.5.15 tests verify signed session init/ack,
       a NodeInfo request/response with empty and matching GroupPasswords, and
-      rejection of a mismatch. A focused one-hop IPv6/UDP test also verifies a
-      74-byte C session-probe packet at Go `Core.ReadFrom` and a 91-byte Go
-      `Core.WriteTo` reply at the C probe, including address, port, payload, and
-      checksum checks. This does not exercise the full C runtime, a TUN, or host
-      UDP sockets; broad data-plane compatibility, route convergence,
-      IPv6/TCP and SOCKS traffic remain unverified. See
-      `docs/peer-transport-compatibility.md` and the live interop scripts in
+      rejection of a mismatch. A focused one-hop IPv6/UDP test verifies a 74-byte
+      C session-probe packet at Go `Core.ReadFrom` and a 91-byte Go `Core.WriteTo`
+      reply at the C probe. `tests/interop_socks5_tcp_yggstack.py` additionally
+      verifies SOCKS5 no-auth, IPv6 CONNECT, and an exact TCP echo through the C
+      runtime and encrypted one-hop peer link, using a temporary Go YggStack node
+      only as the test peer. This does not establish route convergence, multi-hop
+      reachability, broad 0.5.x data-plane compatibility, or Windows XP behavior.
+      See `docs/peer-transport-compatibility.md` and the live interop scripts in
       `tests/`.
 - [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
 
@@ -135,9 +136,11 @@ over the encrypted session. The focused `tests/interop_session_udp_yggdrasil_go.
 test builds a test-only Go v0.5.15 Core responder with the go-win7 SDK: Go's
 `Core.ReadFrom` validates one 74-byte C IPv6/UDP packet, and Go's `Core.WriteTo`
 returns a checksummed 91-byte response that the standalone C session probe
-validates. This proves a one-hop Core/session request-reply path, not the full C
-runtime or delivery through a TUN/host UDP socket, and not general IPv6
-compatibility.
+validates. The optional `tests/interop_socks5_tcp_yggstack.py` live test exercises
+the C runtime itself: it starts a temporary Go YggStack test peer with a
+loopback `remote-tcp` echo mapping, then checks SOCKS5 CONNECT and exact payload
+return. It requires a YggStack executable (`--yggstack PATH` or `YGGSTACK_BIN`)
+and does not run a persistent Go service or create TUN/TAP.
 Inbound peers can
 be restricted with `AllowedPublicKeys`.
 

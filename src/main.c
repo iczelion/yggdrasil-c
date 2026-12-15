@@ -40,6 +40,7 @@
 #define RUNTIME_MAX_WORKERS 128u
 #define RUNTIME_PACKET_CAPACITY (YGG_IP6_HEADER_SIZE + YGG_IP6_MAX_PAYLOAD)
 #define RUNTIME_MAX_ENDPOINTS 128u
+#define RUNTIME_SESSION_PACKET_IPV6 1u
 #define RUNTIME_MAX_PEER_PINS 8u
 #define RUNTIME_DEFAULT_MAX_BACKOFF_MS 4096000u
 #define RUNTIME_MIN_MAX_BACKOFF_MS 5000u
@@ -388,11 +389,26 @@ static int transmit_packet(void *context, const uint8_t peer_key[32],
 {
     runtime *owner = (runtime *)context;
     iw_pubkey destination;
+    uint8_t *framed;
+    size_t framed_length;
     int result;
+
+    /* yggdrasil-go Core.WriteTo prepends typeSessionTraffic (1) to every
+     * IPv6 packet before passing it to the encrypted session layer. */
+    if (peer_key == NULL || packet == NULL || length == 0 ||
+        length >= (size_t)INT_MAX)
+        return -1;
+    framed_length = length + 1u;
+    framed = (uint8_t *)malloc(framed_length);
+    if (framed == NULL)
+        return -1;
+    framed[0] = RUNTIME_SESSION_PACKET_IPV6;
+    memcpy(framed + 1u, packet, length);
     memcpy(destination.b, peer_key, sizeof destination.b);
-    result = iw_sessionconn_write_to(owner->sessions, packet, length,
+    result = iw_sessionconn_write_to(owner->sessions, framed, framed_length,
                                      &destination);
-    return result == (int)length ? 0 : -1;
+    free(framed);
+    return result == (int)framed_length ? 0 : -1;
 }
 
 static int tcp_emit(void *context, const uint8_t *packet, size_t length)
@@ -976,10 +992,11 @@ int main(int argc, char **argv)
         }
     }
     packet_mtu = iw_sessionconn_mtu(owner.sessions);
-    if (packet_mtu < YGG_IP6_HEADER_SIZE) {
+    if (packet_mtu <= YGG_IP6_HEADER_SIZE) {
         fprintf(stderr, "encrypted-session MTU is too small for IPv6\n");
         goto cleanup;
     }
+    packet_mtu--; /* Match yggdrasil-go Core.MTU()'s one-byte type overhead. */
     if (packet_mtu > UINT32_MAX)
         packet_mtu = UINT32_MAX;
     interface_mtu = (uint32_t)packet_mtu;
@@ -1080,7 +1097,7 @@ int main(int argc, char **argv)
             break;
         }
         while (received_count++ < 64u && !stop_requested) {
-            uint8_t packet[RUNTIME_PACKET_CAPACITY];
+            uint8_t packet[RUNTIME_PACKET_CAPACITY + 1u];
             iw_pubkey from;
             int length = iw_sessionconn_read_from_ex(
                 owner.sessions, packet, sizeof packet, &from, 1u);
@@ -1092,10 +1109,10 @@ int main(int argc, char **argv)
             }
             if (length < 0)
                 continue;
-            if (length == 0)
-                continue;
-            (void)ygg_netif_input(owner.netif, from.b, packet,
-                                  (size_t)length);
+            if (length <= 1 || packet[0] != RUNTIME_SESSION_PACKET_IPV6)
+                continue; /* Ignore non-IPv6 session protocol frames. */
+            (void)ygg_netif_input(owner.netif, from.b, packet + 1u,
+                                  (size_t)length - 1u);
         }
     }
 

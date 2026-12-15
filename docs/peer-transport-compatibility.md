@@ -24,6 +24,11 @@ The runtime implements the TCP/IPv4 link setup path used by yggdrasil-go
   NaCl box encryption, traffic key ratcheting, and the GroupPassword-derived
   authentication preimage. The runtime derives and applies the configured
   GroupPassword rather than rejecting non-empty values.
+- Matches Go Core's in-band data framing: IPv6 packets carry the one-byte
+  `typeSessionTraffic` value (`1`) inside the encrypted session. The C runtime
+  adds this byte on transmit, strips it on receive, and reserves its MTU byte.
+  Omitting this Core framing byte was the one-hop data-plane blocker even though
+  peer and encrypted-session handshakes succeeded.
 
 The old `tcp://HOST:PORT#<64-hex-key>` pin syntax is retained only as a C
 runtime extension. It is not a standard Yggdrasil endpoint form. The `password`
@@ -64,13 +69,19 @@ and reversed addresses/ports, and matches the exact reply payload. The harness
 only reports success after the C-side reply checks pass. It does not exercise
 the full C node runtime or its network interface.
 
-This supersedes the earlier `bytes_recvd`-counter-only observation: the test now
+This supersedes the earlier `bytes_recvd`-counter-only observation: the UDP test
 proves that Go Core consumed and validated the request and that C received and
-validated a reply through the encrypted one-hop peer link. It uses no TUN,
-host UDP socket, or real application socket, and does not establish multihop
-routing or general IPv6/data-plane compatibility. These tests therefore still
-do **not** prove UDP socket delivery, broad 0.5.x compatibility, multi-hop
-routing convergence, or SOCKS traffic across the real Yggdrasil network.
+validated a reply through the encrypted one-hop peer link. It does not exercise
+the full C runtime, TUN, host UDP sockets, or a host UDP application.
+
+`tests/interop_socks5_tcp_yggstack.py` exercises the full C runtime. It starts a
+temporary Go YggStack test peer with a `remote-tcp` mapping to a loopback TCP
+echo server, connects the C node to that peer, negotiates SOCKS5 no-auth, issues
+an IPv6 CONNECT, and verifies that the exact TCP payload returns. The Go node is
+a test fixture only; the script removes its temporary configs (which contain
+generated private keys) and logs on success. This proves a one-hop C SOCKS5/TCP
+echo path, not Windows XP forwarding, multihop routing, public-network reachability,
+or broad Yggdrasil 0.5.x data-plane compatibility.
 
 On Windows, build the app and run the live checks. The focused Core round trip
 uses `C:\Users\Admin\tools\go-win7-1.27.5\bin\go.exe` by default;
@@ -82,6 +93,7 @@ C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devki
 python tests\interop_yggdrasil_go.py
 python tests\interop_session_yggdrasil_go.py
 C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe session-interop-go-core-udp
+python tests\interop_socks5_tcp_yggstack.py --yggstack "C:\Users\Admin\tools\yggstack-1.0.7-win7\yggstack.exe"
 ```
 
 The reference-binary scripts accept `--reference PATH`; use `--keep` where
@@ -94,8 +106,12 @@ temporary Go helper and logs; failures retain artifacts automatically.
 - Deliver packets consumed by `Core.ReadFrom` through a TUN/host UDP endpoint
   and exercise an actual host application socket. The focused test validates a
   Core-level request/reply only; it does not exercise the OS network stack.
-- Verify sustained route convergence between real C/Go nodes; then run
-  end-to-end IPv6/TCP and SOCKS5 traffic tests across the real peer link.
+- Verify sustained route convergence and multi-hop IPv6/TCP/SOCKS5 traffic
+  across the real Yggdrasil network; the current echo test covers only one direct
+  C-to-Go link and a loopback service on the Go test peer.
+- Run the requested Windows XP service-forward test after its Yggdrasil IPv6
+  address and TCP service port are provided. The local echo test is not XP
+  validation.
 - Port the peer monitor's response-deadline semantics. The current C reader
   avoids an unconditional three-second receive timeout because that incorrectly
   drops healthy idle Go peers; until per-packet response deadlines are added,
@@ -108,5 +124,7 @@ temporary Go helper and logs; failures retain artifacts automatically.
 `GroupPassword` now participates in the encrypted session handshake. Matching
 and mismatched values are covered by the live session-interoperability probe.
 The focused 74-byte request / 91-byte reply verifies one IPv6/UDP round trip
-through Go Core and the encrypted C peer session. TUN/host-socket delivery,
-multihop routing, and general 0.5.x compatibility remain unverified.
+through Go Core and the encrypted C peer session; the SOCKS5 test verifies a
+one-hop C-runtime TCP echo through a temporary Go YggStack peer. TUN/host UDP
+delivery, multihop routing, public-network convergence, Windows XP forwarding,
+and general 0.5.x compatibility remain unverified.
