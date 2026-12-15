@@ -88,6 +88,7 @@ YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
                src/ygg/netif.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
                src/ygg/sha256.c src/ygg/session_crypto.c
 YGG_STACK_SRC = src/yggstack/yggstack.c src/yggstack/tcp_forward.c \
+                src/yggstack/udp_forward.c \
                 src/yggstack/tcp_wire.c \
                 src/yggstack/tcp_stack.c src/yggstack/event_loop.c \
                 src/yggstack/socks5.c src/yggstack/socks5_server.c \
@@ -95,6 +96,7 @@ YGG_STACK_SRC = src/yggstack/yggstack.c src/yggstack/tcp_forward.c \
 
 $(YGG_STACK_APP): src/yggstack/main.c $(YGG_STACK_SRC) $(YGG_CORE_SRC) \
                   include/yggstack/yggstack.h include/yggstack/tcp_forward.h \
+                  include/yggstack/udp_forward.h \
                   include/yggstack/tcp_stack.h \
                   include/yggstack/tcp_wire.h include/yggstack/event_loop.h \
                   include/yggstack/socks5.h include/yggstack/socks5_server.h \
@@ -154,8 +156,8 @@ $(YGG_EVENT_LOOP_TEST): tests/test_event_loop.c src/yggstack/event_loop.c \
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_event_loop.c \
 	    src/yggstack/event_loop.c ironwood/libironwood.a $(LIBS)
 
-$(YGG_DNS_TEST): tests/test_dns.c src/yggstack/dns.c include/yggstack/dns.h ironwood/libironwood.a
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_dns.c src/yggstack/dns.c ironwood/libironwood.a $(LIBS)
+$(YGG_DNS_TEST): tests/test_dns.c src/yggstack/dns.c src/ygg/addr.c include/yggstack/dns.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_dns.c src/yggstack/dns.c src/ygg/addr.c ironwood/libironwood.a $(LIBS)
 
 $(YGG_SOCKS5_SERVER_TEST): tests/test_socks5_server.c src/ygg/addr.c src/ygg/ip6.c \
                                src/ygg/keystore.c src/ygg/netif.c \
@@ -224,6 +226,11 @@ socks5-interop-yggstack-tcp: $(YGG_STACK_APP)
 cnode-forward-interop: $(YGG_APP) $(YGG_STACK_APP)
 	$(PYTHON) tests/interop_cnode_tcp_forward.py
 
+# UDP forwards, built-in pk.ygg resolution, and -nameserver (DNS over
+# Yggdrasil) live test across the same three-node topology.
+cnode-udp-forward-interop: $(YGG_APP) $(YGG_STACK_APP)
+	$(PYTHON) tests/interop_cnode_udp_forward.py
+
 yggstack-bridge-test:
 	$(PYTHON) -m unittest discover -s tests -p test_yggstack_bridge.py -v
 
@@ -265,4 +272,4 @@ clean:
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean \
         session-interop-probe session-interop-go-core-udp \
         socks5-interop-yggstack-tcp yggstack-bridge-test \
-        cnode-forward-interop
+        cnode-forward-interop cnode-udp-forward-interop

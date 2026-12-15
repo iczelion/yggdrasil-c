@@ -231,6 +231,7 @@ static int session_send_init_packet(iw_sessionconn *sessions,
                                     const iw_pubkey *destination,
                                     const session_init *init, uint8_t type)
 {
+    session_init stamped;
     uint8_t ephemeral_public[32], ephemeral_private[32], remote_box[32];
     uint8_t shared[32], nonce[IW_BOX_NONCE_SIZE] = {0};
     uint8_t signature_message[112 + IW_SESSION_GROUP_AUTH_SIZE];
@@ -243,6 +244,13 @@ static int session_send_init_packet(iw_sessionconn *sessions,
     if (sessions == NULL || destination == NULL || init == NULL ||
         (type != SESSION_TYPE_INIT && type != SESSION_TYPE_ACK))
         return 0;
+    /* Stamp a fresh seq on every send. Re-sent INITs from a session buffer
+     * otherwise carry the frozen creation-time seq and are rejected by the
+     * receiver's init.seq > info->seq gate, which silently kills ACK retries
+     * (and with them the only lookup retries for the return path). */
+    stamped = *init;
+    stamped.seq = session_unix_seconds();
+    init = &stamped;
     if (iw_box_keypair(ephemeral_public, ephemeral_private) != 0 ||
         iw_ed25519_public_to_curve25519(destination, remote_box) != 0 ||
         iw_box_precompute(shared, remote_box, ephemeral_private) != 0)

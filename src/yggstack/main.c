@@ -2,6 +2,7 @@
  * SOCKS5 and TCP forwards live here, not in the yggdrasil-c node core. */
 #include "yggstack/yggstack.h"
 #include "yggstack/tcp_forward.h"
+#include "yggstack/udp_forward.h"
 #include "yggdrasil/addr.h"
 #include "yggdrasil/config.h"
 #include "ironwood/iw_conn.h"
@@ -25,7 +26,17 @@
 
 typedef struct cli_forward {
     ygg_tcp_forward_spec spec;
+    ygg_udp_forward_spec uspec;
+    int udp;
+    size_t manager_index;
 } cli_forward;
+
+typedef struct local_parts {
+    uint32_t listen_ipv4;
+    uint16_t listen_port;
+    uint8_t target[16];
+    uint16_t target_port;
+} local_parts;
 
 static yggstack *g_stack;
 
@@ -50,8 +61,14 @@ static void print_usage(FILE *stream, const char *program)
         "  -socks IPv4:PORT    SOCKS5 listener (alias: --socks5-bind)\n"
         "  -remote-tcp P:HOST:PORT\n"
         "                      expose Yggdrasil TCP port P, relay to HOST:PORT\n"
-        "  -local-tcp HOST:PORT:[YGG-IPv6]:P\n"
-        "                      listen on HOST:PORT, relay to [YGG-IPv6]:P\n"
+        "  -local-tcp HOST:PORT:TARGET:P\n"
+        "                      listen on HOST:PORT, relay to Yggdrasil TARGET:P\n"
+        "  -remote-udp P:HOST:PORT\n"
+        "                      expose Yggdrasil UDP port P, relay to HOST:PORT\n"
+        "  -local-udp HOST:PORT:TARGET:P\n"
+        "                      listen on HOST:PORT, relay to Yggdrasil TARGET:P\n"
+        "  -nameserver [YGG-IPv6]:P\n"
+        "                      DNS server for SOCKS5 hostnames (AAAA over Ygg)\n"
         "Static Peers and Listen accept standard Yggdrasil TCP URIs:\n"
         "  tcp://HOST:PORT[?key=HEX&priority=N&password=TEXT&maxbackoff=4m]\n"
         "The old #<64-hex-key> suffix remains a C-only pin extension.\n",
@@ -121,17 +138,6 @@ static int parse_host_port(const char *text, uint32_t *ipv4_out,
     return parse_port(colon + 1, port_out) && resolve_ipv4(host, ipv4_out);
 }
 
-/* Parse "HOST:PORT" limited to the first `length` bytes. */
-static int parse_host_port_prefix(const char *text, size_t length,
-                                  uint32_t *ipv4_out, uint16_t *port_out)
-{
-    char buffer[320];
-    if (length == 0 || length >= sizeof buffer)
-        return 0;
-    memcpy(buffer, text, length);
-    buffer[length] = '\0';
-    return parse_host_port(buffer, ipv4_out, port_out);
-}
 
 /* -remote-tcp P:HOST:PORT (YggStack syntax). */
 static int parse_remote_tcp(const char *text, ygg_tcp_forward_spec *spec)
@@ -154,38 +160,100 @@ static int parse_remote_tcp(const char *text, ygg_tcp_forward_spec *spec)
                            &spec->host_port);
 }
 
-/* -local-tcp HOST:PORT:[YGG-IPv6]:P (target brackets required). */
-static int parse_local_tcp(const char *text, ygg_tcp_forward_spec *spec)
+/* -local-tcp/-local-udp HOST:PORT:TARGET:PORT. The target is a Yggdrasil
+ * IPv6 literal, bracketed or bare (yggstack 1.0.7 form); the local side may
+ * also be bracketed ([::1]:PORT). Parsing is unambiguous from both ends. */
+static int parse_local_parts(const char *text, local_parts *out)
 {
     const char *last_colon = strrchr(text, ':');
-    const char *close_bracket;
-    const char *open_bracket;
+    const char *before_target;
     char target[46];
-    size_t target_length;
+    char local[320];
+    size_t target_length, local_length;
     if (last_colon == NULL || last_colon == text)
         return 0;
-    close_bracket = last_colon - 1;
-    if (*close_bracket != ']')
+    memset(out, 0, sizeof *out);
+    if (!parse_port(last_colon + 1, &out->target_port) || out->target_port == 0)
         return 0;
-    open_bracket = close_bracket;
-    while (open_bracket > text && *open_bracket != '[')
-        open_bracket--;
-    if (*open_bracket != '[' || open_bracket == text ||
-        *(open_bracket - 1) != ':')
+    before_target = last_colon; /* points at the ':' before the target port */
+    if (before_target > text && *(before_target - 1) == ']') {
+        /* bracketed target: ...:[YGG-IPv6]:PORT */
+        const char *close_bracket = before_target - 1;
+        const char *open_bracket = close_bracket;
+        while (open_bracket > text && *open_bracket != '[')
+            open_bracket--;
+        if (*open_bracket != '[' || open_bracket == text ||
+            *(open_bracket - 1) != ':')
+            return 0;
+        target_length = (size_t)(close_bracket - open_bracket - 1);
+        if (target_length == 0 || target_length >= sizeof target)
+            return 0;
+        memcpy(target, open_bracket + 1, target_length);
+        target[target_length] = '\0';
+        local_length = (size_t)(open_bracket - 1 - text);
+    } else {
+        /* bare target literal; local = HOST:PORT or [V6]:PORT from the left */
+        const char *separator;
+        if (*text == '[') {
+            const char *close_bracket = strchr(text, ']');
+            if (close_bracket == NULL || close_bracket[1] != ':')
+                return 0;
+            separator = close_bracket + 1;
+        } else {
+            separator = strchr(text, ':');
+            if (separator == NULL || separator == text)
+                return 0;
+            separator = strchr(separator + 1, ':');
+            if (separator == NULL)
+                return 0;
+        }
+        if (separator + 1 >= before_target)
+            return 0;
+        local_length = (size_t)(separator - text);
+        target_length = (size_t)(before_target - separator - 1);
+        if (target_length == 0 || target_length >= sizeof target)
+            return 0;
+        memcpy(target, separator + 1, target_length);
+        target[target_length] = '\0';
+    }
+    if (local_length == 0 || local_length >= sizeof local)
         return 0;
-    target_length = (size_t)(close_bracket - open_bracket - 1);
-    if (target_length == 0 || target_length >= sizeof target)
-        return 0;
-    memcpy(target, open_bracket + 1, target_length);
-    target[target_length] = '\0';
-    memset(spec, 0, sizeof *spec);
-    spec->remote = 0;
-    return parse_port(last_colon + 1, &spec->ygg_port) &&
-           spec->ygg_port != 0 &&
-           ygg_addr_parse(target, spec->ygg_target) &&
-           parse_host_port_prefix(text, (size_t)(open_bracket - 1 - text),
-                                  &spec->listen_ipv4_host_order,
-                                  &spec->listen_port);
+    memcpy(local, text, local_length);
+    local[local_length] = '\0';
+    return parse_host_port(local, &out->listen_ipv4, &out->listen_port) &&
+           ygg_addr_parse(target, out->target);
+}
+
+/* [YGG-IPv6]:PORT or bare YGG-IPv6:PORT (yggstack -nameserver form). */
+static int parse_ygg_endpoint(const char *text, uint8_t address[16],
+                              uint16_t *port_out)
+{
+    char target[46];
+    size_t length;
+    if (*text == '[') {
+        const char *close_bracket = strchr(text, ']');
+        if (close_bracket == NULL || close_bracket[1] != ':')
+            return 0;
+        length = (size_t)(close_bracket - text - 1);
+        if (length == 0 || length >= sizeof target)
+            return 0;
+        memcpy(target, text + 1, length);
+        target[length] = '\0';
+        return ygg_addr_parse(target, address) &&
+               parse_port(close_bracket + 2, port_out) && *port_out != 0;
+    }
+    {
+        const char *last_colon = strrchr(text, ':');
+        if (last_colon == NULL || last_colon == text)
+            return 0;
+        length = (size_t)(last_colon - text);
+        if (length == 0 || length >= sizeof target)
+            return 0;
+        memcpy(target, text, length);
+        target[length] = '\0';
+        return ygg_addr_parse(target, address) &&
+               parse_port(last_colon + 1, port_out) && *port_out != 0;
+    }
 }
 
 int main(int argc, char **argv)
@@ -198,6 +266,9 @@ int main(int argc, char **argv)
     int socks_enabled = 0;
     uint32_t socks_ipv4 = 0x7f000001u;
     uint16_t socks_port = 1080u;
+    int nameserver_set = 0;
+    uint8_t nameserver_addr[16];
+    uint16_t nameserver_port = 0;
     cli_forward forwards[CLI_MAX_FORWARDS];
     size_t forward_count = 0;
     char address_text[46];
@@ -243,22 +314,65 @@ int main(int argc, char **argv)
             socks_enabled = 1;
             continue;
         }
-        if (strcmp(argv[i], "-remote-tcp") == 0 && i + 1 < argc) {
-            if (forward_count >= CLI_MAX_FORWARDS ||
-                !parse_remote_tcp(argv[++i], &forwards[forward_count].spec)) {
-                fprintf(stderr, "invalid -remote-tcp value "
-                                "(expected P:HOST:PORT)\n");
+        if (strcmp(argv[i], "-nameserver") == 0 && i + 1 < argc) {
+            if (!parse_ygg_endpoint(argv[++i], nameserver_addr,
+                                    &nameserver_port)) {
+                fprintf(stderr, "invalid -nameserver value "
+                                "(expected [YGG-IPv6]:PORT)\n");
                 return 2;
+            }
+            nameserver_set = 1;
+            continue;
+        }
+        if ((strcmp(argv[i], "-remote-tcp") == 0 ||
+             strcmp(argv[i], "-remote-udp") == 0) && i + 1 < argc) {
+            const char *option = argv[i];
+            ygg_tcp_forward_spec spec;
+            cli_forward *entry;
+            if (forward_count >= CLI_MAX_FORWARDS ||
+                !parse_remote_tcp(argv[++i], &spec)) {
+                fprintf(stderr, "invalid %s value "
+                                "(expected P:HOST:PORT)\n", option);
+                return 2;
+            }
+            entry = &forwards[forward_count];
+            entry->udp = strcmp(option, "-remote-udp") == 0;
+            if (entry->udp) {
+                entry->uspec.remote = 1;
+                entry->uspec.host_ipv4_host_order = spec.host_ipv4_host_order;
+                entry->uspec.host_port = spec.host_port;
+                entry->uspec.ygg_port = spec.ygg_port;
+            } else {
+                entry->spec = spec;
             }
             forward_count++;
             continue;
         }
-        if (strcmp(argv[i], "-local-tcp") == 0 && i + 1 < argc) {
+        if ((strcmp(argv[i], "-local-tcp") == 0 ||
+             strcmp(argv[i], "-local-udp") == 0) && i + 1 < argc) {
+            const char *option = argv[i];
+            local_parts parts;
+            cli_forward *entry;
             if (forward_count >= CLI_MAX_FORWARDS ||
-                !parse_local_tcp(argv[++i], &forwards[forward_count].spec)) {
-                fprintf(stderr, "invalid -local-tcp value "
-                                "(expected HOST:PORT:[YGG-IPv6]:P)\n");
+                !parse_local_parts(argv[++i], &parts)) {
+                fprintf(stderr, "invalid %s value "
+                                "(expected HOST:PORT:TARGET:PORT)\n", option);
                 return 2;
+            }
+            entry = &forwards[forward_count];
+            entry->udp = strcmp(option, "-local-udp") == 0;
+            if (entry->udp) {
+                entry->uspec.remote = 0;
+                entry->uspec.listen_ipv4_host_order = parts.listen_ipv4;
+                entry->uspec.listen_port = parts.listen_port;
+                memcpy(entry->uspec.ygg_target, parts.target, 16);
+                entry->uspec.ygg_port = parts.target_port;
+            } else {
+                entry->spec.remote = 0;
+                entry->spec.listen_ipv4_host_order = parts.listen_ipv4;
+                entry->spec.listen_port = parts.listen_port;
+                memcpy(entry->spec.ygg_target, parts.target, 16);
+                entry->spec.ygg_port = parts.target_port;
             }
             forward_count++;
             continue;
@@ -314,17 +428,40 @@ int main(int argc, char **argv)
     }
     if (socks_enabled)
         (void)yggstack_set_socks(g_stack, socks_ipv4, socks_port);
+    size_t tcp_index = 0, udp_index = 0;
+    if (nameserver_set &&
+        yggstack_set_nameserver(g_stack, nameserver_addr, nameserver_port) !=
+            YGGSTACK_OK) {
+        fprintf(stderr, "could not set DNS nameserver\n");
+        goto cleanup;
+    }
     for (i = 0; i < (int)forward_count; i++) {
-        ygg_tcp_forward_spec *spec = &forwards[i].spec;
-        yggstack_result result = spec->remote ?
-            yggstack_add_remote_tcp(g_stack, spec->ygg_port,
-                                    spec->host_ipv4_host_order,
-                                    spec->host_port) :
-            yggstack_add_local_tcp(g_stack, spec->listen_ipv4_host_order,
-                                   spec->listen_port, spec->ygg_target,
-                                   spec->ygg_port);
+        cli_forward *entry = &forwards[i];
+        yggstack_result result;
+        entry->manager_index = entry->udp ? udp_index++ : tcp_index++;
+        if (entry->udp) {
+            result = entry->uspec.remote ?
+                yggstack_add_remote_udp(g_stack, entry->uspec.ygg_port,
+                                        entry->uspec.host_ipv4_host_order,
+                                        entry->uspec.host_port) :
+                yggstack_add_local_udp(g_stack,
+                                       entry->uspec.listen_ipv4_host_order,
+                                       entry->uspec.listen_port,
+                                       entry->uspec.ygg_target,
+                                       entry->uspec.ygg_port);
+        } else {
+            result = entry->spec.remote ?
+                yggstack_add_remote_tcp(g_stack, entry->spec.ygg_port,
+                                        entry->spec.host_ipv4_host_order,
+                                        entry->spec.host_port) :
+                yggstack_add_local_tcp(g_stack,
+                                       entry->spec.listen_ipv4_host_order,
+                                       entry->spec.listen_port,
+                                       entry->spec.ygg_target,
+                                       entry->spec.ygg_port);
+        }
         if (result != YGGSTACK_OK) {
-            fprintf(stderr, "could not register TCP forward %d\n", i);
+            fprintf(stderr, "could not register forward %d\n", i);
             goto cleanup;
         }
     }
@@ -344,29 +481,64 @@ int main(int argc, char **argv)
             "notice: TCP link handshake, Ironwood routing, encrypted sessions, "
             "and GroupPassword authentication are enabled\n");
     for (i = 0; i < (int)forward_count; i++) {
-        ygg_tcp_forward_spec *spec = &forwards[i].spec;
-        if (spec->remote) {
-            fprintf(stdout,
-                    "remote-tcp serving Yggdrasil TCP port %u -> "
-                    "%u.%u.%u.%u:%u\n",
-                    (unsigned)spec->ygg_port,
-                    (unsigned)((spec->host_ipv4_host_order >> 24) & 255u),
-                    (unsigned)((spec->host_ipv4_host_order >> 16) & 255u),
-                    (unsigned)((spec->host_ipv4_host_order >> 8) & 255u),
-                    (unsigned)(spec->host_ipv4_host_order & 255u),
-                    (unsigned)spec->host_port);
+        cli_forward *entry = &forwards[i];
+        if (entry->udp) {
+            ygg_udp_forward_spec *spec = &entry->uspec;
+            if (spec->remote) {
+                fprintf(stdout,
+                        "remote-udp serving Yggdrasil UDP port %u -> "
+                        "%u.%u.%u.%u:%u\n",
+                        (unsigned)spec->ygg_port,
+                        (unsigned)((spec->host_ipv4_host_order >> 24) & 255u),
+                        (unsigned)((spec->host_ipv4_host_order >> 16) & 255u),
+                        (unsigned)((spec->host_ipv4_host_order >> 8) & 255u),
+                        (unsigned)(spec->host_ipv4_host_order & 255u),
+                        (unsigned)spec->host_port);
+            } else {
+                char target_text[46];
+                ygg_addr_format(spec->ygg_target, target_text);
+                fprintf(stdout,
+                        "local-udp listening at %u.%u.%u.%u:%u -> [%s]:%u\n",
+                        (unsigned)((spec->listen_ipv4_host_order >> 24) & 255u),
+                        (unsigned)((spec->listen_ipv4_host_order >> 16) & 255u),
+                        (unsigned)((spec->listen_ipv4_host_order >> 8) & 255u),
+                        (unsigned)(spec->listen_ipv4_host_order & 255u),
+                        (unsigned)yggstack_local_udp_port(g_stack,
+                                                          entry->manager_index),
+                        target_text, (unsigned)spec->ygg_port);
+            }
         } else {
-            char target_text[46];
-            ygg_addr_format(spec->ygg_target, target_text);
-            fprintf(stdout,
-                    "local-tcp listening at %u.%u.%u.%u:%u -> [%s]:%u\n",
-                    (unsigned)((spec->listen_ipv4_host_order >> 24) & 255u),
-                    (unsigned)((spec->listen_ipv4_host_order >> 16) & 255u),
-                    (unsigned)((spec->listen_ipv4_host_order >> 8) & 255u),
-                    (unsigned)(spec->listen_ipv4_host_order & 255u),
-                    (unsigned)yggstack_local_tcp_port(g_stack, (size_t)i),
-                    target_text, (unsigned)spec->ygg_port);
+            ygg_tcp_forward_spec *spec = &entry->spec;
+            if (spec->remote) {
+                fprintf(stdout,
+                        "remote-tcp serving Yggdrasil TCP port %u -> "
+                        "%u.%u.%u.%u:%u\n",
+                        (unsigned)spec->ygg_port,
+                        (unsigned)((spec->host_ipv4_host_order >> 24) & 255u),
+                        (unsigned)((spec->host_ipv4_host_order >> 16) & 255u),
+                        (unsigned)((spec->host_ipv4_host_order >> 8) & 255u),
+                        (unsigned)(spec->host_ipv4_host_order & 255u),
+                        (unsigned)spec->host_port);
+            } else {
+                char target_text[46];
+                ygg_addr_format(spec->ygg_target, target_text);
+                fprintf(stdout,
+                        "local-tcp listening at %u.%u.%u.%u:%u -> [%s]:%u\n",
+                        (unsigned)((spec->listen_ipv4_host_order >> 24) & 255u),
+                        (unsigned)((spec->listen_ipv4_host_order >> 16) & 255u),
+                        (unsigned)((spec->listen_ipv4_host_order >> 8) & 255u),
+                        (unsigned)(spec->listen_ipv4_host_order & 255u),
+                        (unsigned)yggstack_local_tcp_port(g_stack,
+                                                          entry->manager_index),
+                        target_text, (unsigned)spec->ygg_port);
+            }
         }
+    }
+    if (socks_enabled && !nameserver_set) {
+        fprintf(stderr, "DNS nameserver is not set!\n");
+        fprintf(stderr,
+                "SOCKS server will not be able to resolve hostnames other "
+                "than .pk.ygg !\n");
     }
     if (socks_enabled)
         fprintf(stdout, "SOCKS5 TCP listening at %u.%u.%u.%u:%u\n",

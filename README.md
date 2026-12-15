@@ -106,6 +106,16 @@ tools/                    standalone development helpers (not runtime components
       live test `tests/interop_cnode_tcp_forward.py` echoes TCP through two
       C nodes (`yggstack-c -> yggdrasil-c -> yggstack-c`) and validates
       genconf output.
+- [x] Milestone 3b5: UDP forwards and built-in DNS for `yggstack-c`.
+      `-remote-udp P:HOST:PORT` and `-local-udp HOST:PORT:[YGG-IPv6]:P`
+      relay datagrams through per-client Yggdrasil flows; `-nameserver
+      '[YGG-IPv6]:P'` resolves SOCKS5 domains as AAAA over Yggdrasil UDP
+      (async resolver, no host DNS), and `<64hex>.pk.ygg` resolves offline
+      from the public key. The three-node live test
+      `tests/interop_cnode_udp_forward.py` echoes UDP through two hops and
+      drives both SOCKS5 resolution modes end to end. A session-layer fix
+      re-stamps the INIT `seq` on every send so retransmitted INITs keep
+      triggering ACK/lookup retries instead of being rejected as replays.
 - [x] POSIX build layer: the full Ironwood and project test suites pass with
       GNU make and GCC on 64-bit Linux (`make test`); the platform backends are
       selected per OS and the C sources build warning-free. macOS/OpenWRT builds
@@ -148,7 +158,18 @@ node with generated identity and defaults. `-remote-tcp P:HOST:PORT` serves
 Yggdrasil TCP port P and relays every accepted connection to HOST:PORT.
 `-local-tcp HOST:PORT:[YGG-IPv6]:P` listens on HOST:PORT and relays every
 accepted connection to the Yggdrasil TCP target `[YGG-IPv6]:P` (target
-brackets are required). Several `-remote-tcp`/`-local-tcp` options may be
+brackets are required). `-remote-udp P:HOST:PORT` serves Yggdrasil UDP
+port P and relays every datagram to HOST:PORT (the reply flow address is
+learned from the first datagram per client). `-local-udp
+HOST:PORT:[YGG-IPv6]:P` listens on HOST:PORT and relays datagrams to the
+Yggdrasil UDP target `[YGG-IPv6]:P`; each host client gets a dedicated
+Yggdrasil source port (a flow) that matches the replies. UDP payloads up
+to 65507 bytes flow unfragmented at the userspace layer (1280-byte IPv6
+MTU tunnels may fragment underneath). `-nameserver '[YGG-IPv6]:P'` points
+the SOCKS5 domain resolver at a DNS server reachable over Yggdrasil
+UDP; without it the gateway prints "DNS nameserver is not set!" and can
+resolve only `*.pk.ygg`. Several `-remote-tcp`/`-local-tcp`/`-remote-udp`/
+`-local-udp` options may be
 combined; forwards hold a connection open and retry the Yggdrasil connect
 while the route resolves (30 s bound). The node
 configuration is loaded with `--config FILE` and uses the existing
@@ -157,9 +178,15 @@ Yggdrasil-style `PrivateKey`, `PrivateKeyPath`, `Peers`, `InterfacePeers`,
 initialization generates an ephemeral identity; use `PrivateKeyPath` for a
 persistent node key.
 
-The runtime resolves SOCKS5 domain names with the host's IPv6 resolver; system
-DNS can block while resolving. UDP ASSOCIATE forwards IPv6 and IPv6-resolved
-domain targets. SOCKS UDP fragmentation and IPv4 target datagrams are dropped.
+SOCKS5 domain names are resolved strictly over Yggdrasil: a name of the
+form `<64-hex-public-key>.pk.ygg` maps to its key-derived IPv6 address
+offline, any other name is queried as AAAA through the `-nameserver`
+resolver (asynchronous: lookups never block the node pump; 1 request,
+1 s retransmit, 5 s timeout, 8-entry TTL cache). The host's DNS
+resolver is never consulted, so hosts without a nameserver fail fast
+instead of hanging. UDP ASSOCIATE forwards IPv6 and resolved domain
+targets through `-remote-udp`/`-local-udp` flows. SOCKS UDP fragmentation
+and IPv4 target datagrams are dropped.
 
 Peer endpoints use standard TCP URIs such as `tcp://127.0.0.1:9002`. The
 C runtime accepts the upstream `key`, `priority`, `password`, and `maxbackoff`

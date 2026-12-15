@@ -4,6 +4,7 @@
 #include "yggstack/event_loop.h"
 #include "yggstack/socks5_server.h"
 #include "yggstack/tcp_forward.h"
+#include "yggstack/udp_forward.h"
 #include "yggstack/tcp_stack.h"
 #include "yggdrasil/addr.h"
 #include "yggdrasil/netif.h"
@@ -23,6 +24,10 @@ struct yggstack {
     ygg_event_loop *event_loop;
     ygg_socks5_server *socks5;
     ygg_tcp_forward_mgr *forwards;
+    ygg_udp_forward_mgr *udp_forwards;
+    int nameserver_set;
+    uint8_t nameserver_addr[16];
+    uint16_t nameserver_port;
     uint32_t socks_ipv4;
     uint16_t socks_port;
     int socks_enabled;
@@ -81,9 +86,19 @@ static int receive_adapter(void *context, const ygg_ip6_view *packet,
         return ygg_tcp_stack_input(stack->tcp_stack, packet, iw_now_ms()) ==
                        YGG_TCP_STACK_OK ? 0 : -1;
     }
-    if (packet->next_header == YGG_IP6_NH_UDP && stack->socks5 != NULL) {
-        ygg_socks5_server_udp_input(stack->socks5, packet);
-        return 0;
+    if (packet->next_header == YGG_IP6_NH_UDP) {
+        ygg_udp_view udp;
+        if (ygg_udp_parse(packet->source, packet->destination,
+                          packet->payload, packet->payload_length,
+                          &udp) == YGG_IP6_OK &&
+            stack->udp_forwards != NULL &&
+            ygg_udp_forward_input(stack->udp_forwards, packet, &udp))
+            return 0;
+        if (stack->socks5 != NULL) {
+            ygg_socks5_server_udp_input(stack->socks5, packet);
+            return 0;
+        }
+        return -1;
     }
     return -1;
 }
@@ -146,6 +161,14 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
         yggstack_destroy(stack);
         return YGGSTACK_ERR_NOMEM;
     }
+    stack->udp_forwards = ygg_udp_forward_create(stack->event_loop,
+                                                 stack->netif);
+    if (stack->udp_forwards == NULL) {
+        set_error(error, "udp_forwards",
+                  "could not create UDP forward manager");
+        yggstack_destroy(stack);
+        return YGGSTACK_ERR_NOMEM;
+    }
     *out = stack;
     return YGGSTACK_OK;
 }
@@ -198,6 +221,67 @@ yggstack_result yggstack_add_local_tcp(yggstack *stack,
            YGGSTACK_OK : YGGSTACK_ERR_LIMIT;
 }
 
+yggstack_result yggstack_add_remote_udp(yggstack *stack, uint16_t ygg_port,
+                                        uint32_t host_ipv4_host_order,
+                                        uint16_t host_port)
+{
+    ygg_udp_forward_spec spec;
+    if (stack == NULL || stack->started || ygg_port == 0)
+        return YGGSTACK_ERR_ARGUMENT;
+    memset(&spec, 0, sizeof spec);
+    spec.remote = 1;
+    spec.host_ipv4_host_order = host_ipv4_host_order;
+    spec.host_port = host_port;
+    spec.ygg_port = ygg_port;
+    return ygg_udp_forward_add(stack->udp_forwards, &spec) ?
+           YGGSTACK_OK : YGGSTACK_ERR_LIMIT;
+}
+
+yggstack_result yggstack_add_local_udp(yggstack *stack,
+                                       uint32_t listen_ipv4_host_order,
+                                       uint16_t listen_port,
+                                       const uint8_t ygg_target[16],
+                                       uint16_t ygg_target_port)
+{
+    ygg_udp_forward_spec spec;
+    if (stack == NULL || stack->started || ygg_target == NULL ||
+        ygg_target_port == 0)
+        return YGGSTACK_ERR_ARGUMENT;
+    memset(&spec, 0, sizeof spec);
+    spec.remote = 0;
+    spec.listen_ipv4_host_order = listen_ipv4_host_order;
+    spec.listen_port = listen_port;
+    memcpy(spec.ygg_target, ygg_target, 16);
+    spec.ygg_port = ygg_target_port;
+    return ygg_udp_forward_add(stack->udp_forwards, &spec) ?
+           YGGSTACK_OK : YGGSTACK_ERR_LIMIT;
+}
+
+size_t yggstack_local_udp_count(const yggstack *stack)
+{
+    return stack == NULL || stack->udp_forwards == NULL ?
+           0 : ygg_udp_forward_count(stack->udp_forwards);
+}
+
+uint16_t yggstack_local_udp_port(const yggstack *stack, size_t index)
+{
+    if (stack == NULL || stack->udp_forwards == NULL)
+        return 0;
+    return ygg_udp_forward_local_port(stack->udp_forwards, index);
+}
+
+yggstack_result yggstack_set_nameserver(yggstack *stack,
+                                        const uint8_t address[16],
+                                        uint16_t port)
+{
+    if (stack == NULL || address == NULL || port == 0 || stack->started)
+        return YGGSTACK_ERR_ARGUMENT;
+    memcpy(stack->nameserver_addr, address, 16);
+    stack->nameserver_port = port;
+    stack->nameserver_set = 1;
+    return YGGSTACK_OK;
+}
+
 size_t yggstack_local_tcp_count(const yggstack *stack)
 {
     size_t i, count = 0;
@@ -229,6 +313,11 @@ yggstack_result yggstack_start(yggstack *stack, yggstack_error *error)
         set_error(error, "forwards", "could not bind TCP forward listeners");
         return YGGSTACK_ERR_SOCKET;
     }
+    if (ygg_udp_forward_count(stack->udp_forwards) != 0 &&
+        !ygg_udp_forward_start(stack->udp_forwards)) {
+        set_error(error, "udp_forwards", "could not bind UDP forward listeners");
+        return YGGSTACK_ERR_SOCKET;
+    }
     if (stack->socks_enabled) {
         if (ygg_socks5_server_create(stack->event_loop, stack->tcp_stack,
                                      stack->netif, stack->socks_ipv4,
@@ -237,6 +326,10 @@ yggstack_result yggstack_start(yggstack *stack, yggstack_error *error)
             set_error(error, "socks", "could not bind SOCKS5 listener");
             return YGGSTACK_ERR_SOCKET;
         }
+        if (stack->nameserver_set)
+            ygg_socks5_server_set_nameserver(stack->socks5,
+                                             stack->nameserver_addr,
+                                             stack->nameserver_port);
     }
     stack->started = 1;
     return YGGSTACK_OK;
@@ -289,6 +382,10 @@ yggstack_result yggstack_stop(yggstack *stack)
     if (stack->forwards != NULL) {
         ygg_tcp_forward_destroy(stack->forwards);
         stack->forwards = NULL;
+    }
+    if (stack->udp_forwards != NULL) {
+        ygg_udp_forward_destroy(stack->udp_forwards);
+        stack->udp_forwards = NULL;
     }
     if (stack->event_loop != NULL) {
         ygg_event_loop_destroy(stack->event_loop);

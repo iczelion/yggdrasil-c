@@ -1,0 +1,46 @@
+/* yggstack-c: YggStack-style UDP port forwards over the project IPv6/UDP
+ * stack. remote-udp exposes a Yggdrasil UDP port that relays to a host UDP
+ * target; local-udp listens on a host UDP port and relays to a Yggdrasil
+ * UDP target. Per-client flows are mapped with idle expiry. */
+#ifndef YGGSTACK_UDP_FORWARD_H
+#define YGGSTACK_UDP_FORWARD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "yggdrasil/ip6.h"
+#include "yggdrasil/netif.h"
+#include "yggstack/event_loop.h"
+
+typedef struct ygg_udp_forward_mgr ygg_udp_forward_mgr;
+
+typedef struct ygg_udp_forward_spec {
+    int remote;                      /* 1 = remote-udp, 0 = local-udp */
+    uint32_t listen_ipv4_host_order; /* local-udp: host listener address */
+    uint16_t listen_port;            /* local-udp: host listener port (0 = ephemeral) */
+    uint32_t host_ipv4_host_order;   /* remote-udp: host target address */
+    uint16_t host_port;              /* remote-udp: host target port */
+    uint8_t ygg_target[16];          /* local-udp: Yggdrasil target address */
+    uint16_t ygg_port;               /* remote-udp: listen port / local-udp: target port */
+} ygg_udp_forward_spec;
+
+#define YGG_UDP_FORWARD_MAX 16u
+#define YGG_UDP_FORWARD_MAX_FLOWS 64u
+#define YGG_UDP_FORWARD_FLOW_IDLE_MS 60000u
+
+ygg_udp_forward_mgr *ygg_udp_forward_create(ygg_event_loop *loop,
+                                            ygg_netif *netif);
+int ygg_udp_forward_add(ygg_udp_forward_mgr *mgr,
+                        const ygg_udp_forward_spec *spec);
+int ygg_udp_forward_start(ygg_udp_forward_mgr *mgr);
+/* Feed one received UDP datagram; returns 1 when the forward manager
+ * consumed it (matched an entry or a live flow). */
+int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
+                          const ygg_ip6_view *packet,
+                          const ygg_udp_view *udp);
+size_t ygg_udp_forward_count(const ygg_udp_forward_mgr *mgr);
+uint16_t ygg_udp_forward_local_port(const ygg_udp_forward_mgr *mgr,
+                                    size_t index);
+void ygg_udp_forward_destroy(ygg_udp_forward_mgr *mgr);
+
+#endif /* YGGSTACK_UDP_FORWARD_H */

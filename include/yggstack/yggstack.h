@@ -50,6 +50,26 @@ yggstack_result yggstack_add_local_tcp(yggstack *stack,
 size_t yggstack_local_tcp_count(const yggstack *stack);
 uint16_t yggstack_local_tcp_port(const yggstack *stack, size_t index);
 
+/* Optional, before start: YggStack-style UDP forwards (same shapes as the
+ * TCP ones: remote-udp exposes ygg_port and relays to a host target;
+ * local-udp listens on the host and relays to a Yggdrasil UDP target). */
+yggstack_result yggstack_add_remote_udp(yggstack *stack, uint16_t ygg_port,
+                                        uint32_t host_ipv4_host_order,
+                                        uint16_t host_port);
+yggstack_result yggstack_add_local_udp(yggstack *stack,
+                                       uint32_t listen_ipv4_host_order,
+                                       uint16_t listen_port,
+                                       const uint8_t ygg_target[16],
+                                       uint16_t ygg_target_port);
+size_t yggstack_local_udp_count(const yggstack *stack);
+uint16_t yggstack_local_udp_port(const yggstack *stack, size_t index);
+
+/* Optional, before start: DNS nameserver ([Yggdrasil IPv6]:port) used by
+ * the SOCKS5 gateway to resolve domain names (yggstack -nameserver). */
+yggstack_result yggstack_set_nameserver(yggstack *stack,
+                                        const uint8_t address[16],
+                                        uint16_t port);
+
 yggstack_result yggstack_start(yggstack *stack, yggstack_error *error);
 yggstack_result yggstack_run_once(yggstack *stack, uint32_t max_wait_ms);
 void yggstack_request_stop(yggstack *stack); /* async-signal-safe */

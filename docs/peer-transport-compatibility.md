@@ -137,6 +137,38 @@ temporary Go helper and logs; failures retain artifacts automatically.
 - Expand handshake/URI tests and broaden HJSON conformance beyond the existing
   fixtures.
 
+## UDP forwards and DNS over Yggdrasil (Milestone 3b5)
+
+`yggstack-c` relays datagrams and resolves SOCKS5 names strictly over
+Yggdrasil, matching yggstack 1.0.7 semantics:
+
+- `-remote-udp P:HOST:PORT` serves Yggdrasil UDP port P toward HOST:PORT.
+  The remote flow address is learned from the first datagram of each
+  client; replies are matched by client address and source port.
+- `-local-udp HOST:PORT:[YGG-IPv6]:P` listens on the host and relays to a
+  Yggdrasil UDP target. Each host client receives a dedicated Yggdrasil
+  source port (41000+) so replies demultiplex exactly; the flow is
+  garbage-collected after 60 s of inactivity.
+- `-nameserver '[YGG-IPv6]:P'` provides AAAA resolution for SOCKS5
+  domains over Yggdrasil UDP (source port 53535). Resolution is
+  asynchronous (never blocks the node pump), one outstanding request per
+  name, 1 s retransmit, 5 s timeout, and an 8-entry TTL cache.
+- `<64-hex-public-key>.pk.ygg` resolves offline to the key-derived IPv6
+  address. Host DNS is never consulted; without a nameserver only
+  `*.pk.ygg` resolves and other names fail immediately.
+
+The three-node live test `tests/interop_cnode_udp_forward.py` echoes UDP
+payloads (including an 8192-byte datagram) through two hops and drives
+both SOCKS5 resolution modes end to end (`make cnode-udp-forward-interop`).
+
+A session-layer fix re-stamps the INIT `seq` field on every send.
+Previously, INITs retransmitted from a session buffer carried the frozen
+creation-time seq and were rejected by the receiver's `init.seq >
+info->seq` gate; this silently suppressed ACK retries (and with them the
+only retries of the return-path lookup), leaving one-way sessions that
+never recovered. With per-send seq, each retried INIT elicits a fresh
+ACK and lookup retry until the mesh converges.
+
 `GroupPassword` now participates in the encrypted session handshake. Matching
 and mismatched values are covered by the live session-interoperability probe.
 The focused 74-byte request / 91-byte reply verifies one IPv6/UDP round trip

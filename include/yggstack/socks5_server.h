@@ -38,6 +38,11 @@ ygg_socks5_server_result ygg_socks5_server_create(
     uint32_t bind_ipv4_host_order, uint16_t port,
     ygg_socks5_server **server_out, int *os_error_out);
 void ygg_socks5_server_destroy(ygg_socks5_server *server);
+/* Optional Yggdrasil -nameserver for SOCKS5 domain resolution (AAAA over
+ * the project UDP stack); without it only <64-hex>.pk.ygg names resolve. */
+void ygg_socks5_server_set_nameserver(ygg_socks5_server *server,
+                                      const uint8_t address[16],
+                                      uint16_t port);
 uint16_t ygg_socks5_server_port(const ygg_socks5_server *server);
 size_t ygg_socks5_server_active_sessions(const ygg_socks5_server *server);
 int ygg_socks5_server_last_os_error(const ygg_socks5_server *server);
