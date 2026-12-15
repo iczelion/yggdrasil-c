@@ -82,35 +82,22 @@ static int exchange_nodeinfo(iw_sessionconn *sessions, const iw_pubkey *peer)
     return 0;
 }
 
-static int wait_for_harness(const char *expected)
-{
-    char line[64];
-    if (fgets(line, sizeof line, stdin) == NULL) {
-        fprintf(stderr, "test harness closed the control pipe while waiting for %s\n",
-                expected);
-        return 0;
-    }
-    line[strcspn(line, "\r\n")] = 0;
-    if (strcmp(line, expected) != 0) {
-        fprintf(stderr, "unexpected test-harness command: %s\n", line);
-        return 0;
-    }
-    return 1;
-}
-
 static int exchange_ipv6_udp(iw_sessionconn *sessions, iw_packetconn *pc,
                              const iw_pubkey *peer)
 {
     static const uint8_t udp_payload[] = "yggdrasil-c-ipv6-udp-probe";
+    static const uint8_t expected_reply[] =
+        "go-core-udp-echo:yggdrasil-c-ipv6-udp-probe";
     const uint16_t source_port = 41231u;
     const uint16_t destination_port = 41232u;
     const iw_pubkey *local_key = iw_packetconn_local_addr(pc);
     uint8_t source[16], destination[16];
-    uint8_t udp[128], packet[256];
+    uint8_t udp[128], packet[256], wire_packet[257], response[512];
     size_t udp_length = 0, packet_length = 0;
     ygg_ip6_view ip6;
     ygg_udp_view datagram;
     int written;
+    uint64_t start;
 
     if (local_key == NULL || peer == NULL) {
         fprintf(stderr, "IPv6/UDP probe has no local or remote key\n");
@@ -138,22 +125,57 @@ static int exchange_ipv6_udp(iw_sessionconn *sessions, iw_packetconn *pc,
         return 0;
     }
 
-    printf("SESSION_DATAPLANE_READY bytes=%zu\n", packet_length);
-    (void)fflush(stdout);
-    if (!wait_for_harness("SEND_UDP"))
-        return 0;
-    written = iw_sessionconn_write_to(sessions, packet, packet_length, peer);
-    if (written != (int)packet_length) {
+    /* Go Core's in-band session data frame is type 1 + raw IPv6 packet. */
+    wire_packet[0] = 1u;
+    memcpy(wire_packet + 1u, packet, packet_length);
+    written = iw_sessionconn_write_to(sessions, wire_packet,
+                                      packet_length + 1u, peer);
+    if (written != (int)(packet_length + 1u)) {
         fprintf(stderr, "encrypted IPv6/UDP write failed: %d\n", written);
         return 0;
     }
     printf("SESSION_DATAPLANE_UDP_SENT bytes=%zu\n", packet_length);
     (void)fflush(stdout);
-    if (!wait_for_harness("ACK"))
-        return 0;
-    puts("SESSION_DATAPLANE_UDP_CONFIRMED by Go receive-counter delta");
-    (void)fflush(stdout);
-    return 1;
+
+    start = iw_now_ms();
+    while (iw_now_ms() - start < 12000u) {
+        iw_pubkey from;
+        int n = iw_sessionconn_read_from_ex(sessions, response,
+                                            sizeof response, &from, 100u);
+        if (n == -IW_ERR_TIMEOUT)
+            continue;
+        if (n < 0) {
+            fprintf(stderr, "encrypted IPv6/UDP response read failed: %d\n", n);
+            return 0;
+        }
+        if (n < 2 || !iw_pubkey_equal(&from, peer))
+            continue;
+        if (response[0] != 1u)
+            continue; /* Ignore any queued NodeInfo protocol response. */
+        if (ygg_ip6_parse(response + 1u, (size_t)n - 1u, &ip6) != YGG_IP6_OK ||
+            ip6.next_header != YGG_IP6_NH_UDP)
+            continue;
+        if (ygg_udp_parse(ip6.source, ip6.destination, ip6.payload,
+                          ip6.payload_length, &datagram) != YGG_IP6_OK) {
+            fprintf(stderr, "Go UDP response has an invalid IPv6 checksum\n");
+            return 0;
+        }
+        if (memcmp(ip6.source, destination, sizeof destination) != 0 ||
+            memcmp(ip6.destination, source, sizeof source) != 0 ||
+            datagram.source_port != destination_port ||
+            datagram.destination_port != source_port ||
+            datagram.payload_length != sizeof expected_reply - 1u ||
+            memcmp(datagram.payload, expected_reply,
+                   sizeof expected_reply - 1u) != 0) {
+            fprintf(stderr, "Go returned an unexpected IPv6/UDP response\n");
+            return 0;
+        }
+        printf("SESSION_DATAPLANE_UDP_REPLY_VERIFIED bytes=%d\n", n - 1);
+        (void)fflush(stdout);
+        return 1;
+    }
+    fprintf(stderr, "timed out waiting for Go Core's encrypted IPv6/UDP reply\n");
+    return 0;
 }
 
 static void *run_peer(void *arg)
@@ -200,23 +222,34 @@ int main(int argc,char **argv)
     ygg_session_group_auth auth;
     const uint8_t *auth_preimage;
     size_t auth_length;
-    int ready=0,exit_code=1,udp_mode=0;
+    int ready=0,exit_code=1,udp_mode=0,random_identity=0;
     if(argc==5&&strcmp(argv[4],"--udp")==0)
         udp_mode=1;
     else if(argc!=4){
-        fprintf(stderr,"usage: %s TCP_PORT ED25519_PRIVATE_KEY_HEX GROUP_PASSWORD_OR_DASH [--udp]\n",argv[0]);
+        fprintf(stderr,"usage: %s TCP_PORT ED25519_PRIVATE_KEY_HEX|--random GROUP_PASSWORD_OR_DASH [--udp]\n",argv[0]);
         return 2;
     }
     port=strtoul(argv[1],&end,10);
+    random_identity=strcmp(argv[2],"--random")==0;
     if(end==argv[1]||*end!=0||port==0||port>65535u||
-       !parse_hex(argv[2],secret,sizeof secret)){
-        fprintf(stderr,"invalid port or 64-byte Ed25519 private key\n");
+       (!random_identity&&!parse_hex(argv[2],secret,sizeof secret))){
+        fprintf(stderr,"invalid port or private-key argument\n");
         return 2;
     }
     password=strcmp(argv[3],"-")==0?"":argv[3];
     password_length=strlen(password);
-    if(iw_tcp_init()!=0||iw_crypto_init(&identity,secret)!=0){
-        fprintf(stderr,"crypto or TCP initialization failed\n");
+    if(iw_tcp_init()!=0){
+        fprintf(stderr,"TCP initialization failed\n");
+        return 1;
+    }
+    if(random_identity){
+        if(iw_crypto_keygen(&identity)!=0){
+            fprintf(stderr,"OS key generation failed\n");
+            return 1;
+        }
+        memcpy(secret,identity.privateKey.b,sizeof secret);
+    }else if(iw_crypto_init(&identity,secret)!=0){
+        fprintf(stderr,"crypto initialization failed\n");
         return 1;
     }
     if(iw_tcp_connect(UINT32_C(0x7f000001),(uint16_t)port,&conn)!=0){

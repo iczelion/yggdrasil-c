@@ -51,41 +51,49 @@ and rejection of a mismatched password; it also observes the Go admin API
 reporting the C peer as up while the session is live. These assertions cover
 that NodeInfo protocol exchange.
 
-`tests/interop_session_udp_yggdrasil_go.py` adds one deliberately narrow data
-packet check with a matching non-empty `GroupPassword`: C builds a checksum-valid
-74-byte IPv6/UDP packet using the peers' Yggdrasil addresses and sends it once
-as encrypted session traffic. After the NodeInfo exchange has settled, the
-harness records a stable Go `getSessions.bytes_recvd` baseline and requires an
-exact 74-byte increase. The Go node runs with `IfName: none`; this demonstrates
-arrival/decryption into the Go session receive path, not consumption by
-`Core.ReadFrom`, TUN or a host UDP socket.
+`tests/interop_session_udp_yggdrasil_go.py` is a focused one-hop IPv6/UDP
+Core-level round trip, using a matching non-empty `GroupPassword` and a
+test-only Go v0.5.15 responder built by the installed go-win7 SDK. C creates a
+74-byte checksummed IPv6/UDP packet addressed between the peers' derived
+Yggdrasil addresses and sends it inside Go Core's type-1 in-band data frame.
+Go's `Core.ReadFrom` receives the raw 74-byte IP packet and validates both
+addresses, UDP ports, payload, length, and IPv6 UDP checksum. The responder
+builds a 91-byte IPv6/UDP reply and sends it through `Core.WriteTo`;
+C's standalone session probe decrypts the session frame, validates the checksum
+and reversed addresses/ports, and matches the exact reply payload. The harness
+only reports success after the C-side reply checks pass. It does not exercise
+the full C node runtime or its network interface.
 
-Together, these tests do **not** prove UDP socket delivery or a UDP reply,
-bidirectional application data-plane traffic, broad IPv6 compatibility,
-multi-hop routing convergence, or SOCKS traffic across the real Yggdrasil
-network. They deliberately do not claim full 0.5.x interoperability.
+This supersedes the earlier `bytes_recvd`-counter-only observation: the test now
+proves that Go Core consumed and validated the request and that C received and
+validated a reply through the encrypted one-hop peer link. It uses no TUN,
+host UDP socket, or real application socket, and does not establish multihop
+routing or general IPv6/data-plane compatibility. These tests therefore still
+do **not** prove UDP socket delivery, broad 0.5.x compatibility, multi-hop
+routing convergence, or SOCKS traffic across the real Yggdrasil network.
 
-On Windows with the v0.5.15 reference executable installed at its default
-path, build the app and session probe, then run:
+On Windows, build the app and run the live checks. The focused Core round trip
+uses `C:\Users\Admin\tools\go-win7-1.27.5\bin\go.exe` by default;
+override `GO_WIN7` if the SDK is installed elsewhere:
 
 ```text
 cd /d C:\yggdrasil-c
 C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe yggdrasil-c.exe session-interop-probe
 python tests\interop_yggdrasil_go.py
 python tests\interop_session_yggdrasil_go.py
-python tests\interop_session_udp_yggdrasil_go.py
+C:\w64devkit\bin\mingw32-make.exe SHELL=C:/w64devkit/bin/sh.exe MAKE=C:/w64devkit/bin/mingw32-make.exe AR=C:/w64devkit/bin/ar.exe CC=C:/w64devkit/bin/gcc.exe session-interop-go-core-udp
 ```
 
-Use `--reference PATH` for a different location, or `--keep` to retain test
-logs/configs for debugging. The successful default path removes its temporary
-configs, which contain generated private keys.
+The reference-binary scripts accept `--reference PATH`; use `--keep` where
+offered to retain debugging artifacts. Successful runs remove temporary configs
+(which contain generated private keys). The Core UDP test's `--keep` retains its
+temporary Go helper and logs; failures retain artifacts automatically.
 
 ## Remaining work / known limits
 
-- Verify that Go consumes IPv6 packets from `Core.ReadFrom` and delivers them
-  to a TUN/host UDP endpoint, and verify a UDP response in the reverse direction.
-  The current live UDP check proves only one C-to-Go packet reached the encrypted
-  session receive path.
+- Deliver packets consumed by `Core.ReadFrom` through a TUN/host UDP endpoint
+  and exercise an actual host application socket. The focused test validates a
+  Core-level request/reply only; it does not exercise the OS network stack.
 - Verify sustained route convergence between real C/Go nodes; then run
   end-to-end IPv6/TCP and SOCKS5 traffic tests across the real peer link.
 - Port the peer monitor's response-deadline semantics. The current C reader
@@ -99,5 +107,6 @@ configs, which contain generated private keys.
 
 `GroupPassword` now participates in the encrypted session handshake. Matching
 and mismatched values are covered by the live session-interoperability probe.
-Beyond the single 74-byte C-to-Go UDP packet reaching the session receive path,
-end-to-end encrypted IPv6/data-plane traffic remains unverified.
+The focused 74-byte request / 91-byte reply verifies one IPv6/UDP round trip
+through Go Core and the encrypted C peer session. TUN/host-socket delivery,
+multihop routing, and general 0.5.x compatibility remain unverified.

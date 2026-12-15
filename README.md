@@ -72,12 +72,12 @@ src/os/                   platform-specific backends (as needed)
       Yggdrasil Bloom key transformation, and the encrypted session/GroupPassword
       layer are implemented. Live v0.5.15 tests verify signed session init/ack,
       a NodeInfo request/response with empty and matching GroupPasswords, and
-      rejection of a mismatch. A separate live check sends one checksum-valid
-      IPv6/UDP packet C-to-Go and requires the Go per-session `bytes_recvd`
-      counter to increase by exactly that packet's length. This only confirms
-      arrival at the Go session receive path; TUN/host-UDP delivery, replies,
-      general data-plane compatibility, broad route convergence, IPv6/TCP and
-      SOCKS traffic remain unverified. See
+      rejection of a mismatch. A focused one-hop IPv6/UDP test also verifies a
+      74-byte C session-probe packet at Go `Core.ReadFrom` and a 91-byte Go
+      `Core.WriteTo` reply at the C probe, including address, port, payload, and
+      checksum checks. This does not exercise the full C runtime, a TUN, or host
+      UDP sockets; broad data-plane compatibility, route convergence,
+      IPv6/TCP and SOCKS traffic remain unverified. See
       `docs/peer-transport-compatibility.md` and the live interop scripts in
       `tests/`.
 - [ ] POSIX/OpenWRT builds and later Windows XP runtime verification.
@@ -126,9 +126,13 @@ metadata handshake; it is distinct from `GroupPassword`. `GroupPassword` is
 used by the encrypted Ironwood session layer; matching and mismatched password
 behavior has been checked against yggdrasil-go 0.5.15. The live session test
 also verifies a NodeInfo protocol request and its exact Go-generated response
-over the encrypted session. A separate test checks one valid IPv6/UDP packet
-C-to-Go by its exact per-session `bytes_recvd` delta; this does not verify TUN or
-host UDP socket delivery, replies, or general IPv6 data-plane compatibility.
+over the encrypted session. The focused `tests/interop_session_udp_yggdrasil_go.py`
+test builds a test-only Go v0.5.15 Core responder with the go-win7 SDK: Go's
+`Core.ReadFrom` validates one 74-byte C IPv6/UDP packet, and Go's `Core.WriteTo`
+returns a checksummed 91-byte response that the standalone C session probe
+validates. This proves a one-hop Core/session request-reply path, not the full C
+runtime or delivery through a TUN/host UDP socket, and not general IPv6
+compatibility.
 Inbound peers can
 be restricted with `AllowedPublicKeys`.
 
@@ -147,12 +151,10 @@ successful cases, the C probe sends a valid NodeInfo request and checks the
 exact Go-generated response, confirming that Go handled the encrypted request
 and C decrypted the reverse payload.
 
-`tests/interop_session_udp_yggdrasil_go.py` sends one checksum-valid, 74-byte
-IPv6/UDP packet from C to Go over a direct peer link. After the NodeInfo exchange
-settles, the test requires Go's `getSessions.bytes_recvd` counter to advance by
-exactly 74 bytes. This confirms arrival of that one packet at Go's encrypted
-session receive path. Go runs with `IfName: none`; the test does not establish
-that `Core.ReadFrom`, a TUN interface, or a host UDP socket consumed the packet,
-nor does it test a UDP reply, multihop routing, or general data-plane delivery.
-Full Milestone 4 remains open. See
+`tests/interop_session_udp_yggdrasil_go.py` is a focused one-hop request/reply
+test: the Go Core responder validates one 74-byte checksummed IPv6/UDP packet via
+`Core.ReadFrom`, then returns a 91-byte reply via `Core.WriteTo` for C to verify.
+The test supersedes an earlier receive-counter-only check. It does not use a
+TUN/host UDP socket and does not establish multihop routing or general data-plane
+compatibility. Full Milestone 4 remains open. See
 `docs/peer-transport-compatibility.md` for the precise boundary and commands.

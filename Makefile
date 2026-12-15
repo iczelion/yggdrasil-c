@@ -1,6 +1,8 @@
 # yggdrasil-c top-level build.  The routing library retains its own Makefile.
 CC      ?= cc
 CFLAGS  ?= -std=c23 -O2 -Wall -Wextra
+PYTHON  ?= python
+GO_WIN7 ?= C:/Users/Admin/tools/go-win7-1.27.5/bin/go.exe
 CFLAGS  += -Iinclude -Iironwood/include
 LDFLAGS ?=
 LIBS    :=
@@ -190,6 +192,11 @@ $(YGG_SESSION_PROBE): tests/session_interop_probe.c src/ygg/addr.c \
 
 session-interop-probe: $(YGG_SESSION_PROBE)
 
+# Focused live test: Go Core.ReadFrom validates one C IPv6/UDP packet, then
+# Core.WriteTo returns a reply which the C session probe checks.
+session-interop-go-core-udp: $(YGG_SESSION_PROBE)
+	$(PYTHON) tests/interop_session_udp_yggdrasil_go.py --go "$(GO_WIN7)" --probe "$(YGG_SESSION_PROBE)"
+
 ygg-test: ygg-test-bin $(YGG_APP)
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
@@ -224,4 +231,5 @@ clean:
 	      test_session_crypto test_session_crypto.exe \
 	      session_interop_probe session_interop_probe.exe
 
-.PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean session-interop-probe
+.PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean \
+        session-interop-probe session-interop-go-core-udp
