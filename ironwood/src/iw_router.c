@@ -1160,7 +1160,7 @@ void iw_router_tick(iw_router *r, uint64_t now_ms)
             iw_rnode *n;
             if (!info)
                 break;
-            free(iw_pkey_map_del(r->infos, &t.key));
+            (void)iw_pkey_map_del(r->infos, &t.key);
             free(info);
             while ((n = (iw_rnode *)iw_pkey_map_next(r->nodes, &it, &k)) != NULL)
                 iw_pkey_map_del(n->sent, &t.key);
