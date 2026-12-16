@@ -128,10 +128,12 @@ temporary Go helper and logs; failures retain artifacts automatically.
 - Run the requested Windows XP service-forward test after its Yggdrasil IPv6
   address and TCP service port are provided. The local echo test is not XP
   validation.
-- Port the peer monitor's response-deadline semantics. The current C reader
-  avoids an unconditional three-second receive timeout because that incorrectly
-  drops healthy idle Go peers; until per-packet response deadlines are added,
-  a silent half-open TCP connection may remain registered.
+- Peer monitor response-deadline semantics are ported from Go
+  (network/peers.go peerMonitor): non-keepalive sends arm a per-peer response
+  deadline (peer_timeout_ms, default 3 s), any inbound frame clears it, real
+  inbound traffic schedules a delayed keepalive reply (peer_keepalive_ms,
+  default 1 s), and an expired deadline closes the conn so silent half-open
+  peers are torn down. Covered by ironwood/tests/test_peer_monitor.c.
 - Add TLS and other configured link carriers, IPv6 transport, multicast
   discovery, and actual per-interface binding for `InterfacePeers`.
 - Expand handshake/URI tests and broaden HJSON conformance beyond the existing

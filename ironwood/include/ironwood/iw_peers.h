@@ -27,6 +27,8 @@ struct iw_net_peer {
     iw_queue *mailbox;         /* frames to write (iw_msg data = frame) */
     iw_thread *writer;
     uint64_t last_write_ms;    /* writer: last successful conn write */
+    uint64_t resp_deadline_ms; /* monitor: response deadline (0 = off) */
+    uint64_t keepalive_due_ms; /* monitor: delayed keepalive (0 = none) */
     uint64_t srst_ms;          /* sigReq send time (for RTT) */
     uint64_t rx_bytes;         /* wire bytes read (link-level counters) */
     uint64_t tx_bytes;         /* wire bytes written */
@@ -49,9 +51,10 @@ iw_net_peer *iw_peers_add(iw_peers *ps, const iw_pubkey *key,
 void iw_peers_remove(iw_peers *ps, iw_net_peer *np);
 /* Close every conn (PacketConn.Close); caller holds the core lock. */
 void iw_peers_close_all(iw_peers *ps);
-/* Push keepalive frames for peers idle >= keepalive_ms; caller holds the
- * core lock. */
-void iw_peers_keepalive(iw_peers *ps, uint64_t now_ms, uint64_t keepalive_ms);
+/* Peer monitor tick (Go peerMonitor, network/peers.go): send delayed
+ * keepalives whose timer fired and close conns whose response deadline
+ * expired. Caller holds the core lock. */
+void iw_peers_monitor_tick(iw_peers *ps, uint64_t now_ms);
 
 /* Global-list iteration for debug snapshots; caller holds the core lock. */
 iw_net_peer *iw_peers_first(iw_peers *ps);

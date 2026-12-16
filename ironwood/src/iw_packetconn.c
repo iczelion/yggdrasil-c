@@ -70,8 +70,7 @@ static void *pc_maint(void *arg)
             break;
         }
         iw_router_tick(pc->core.router, iw_now_ms());
-        iw_peers_keepalive(pc->core.peers, iw_now_ms(),
-                           pc->core.config.peer_keepalive_ms);
+        iw_peers_monitor_tick(pc->core.peers, iw_now_ms());
         iw_mutex_unlock(pc->core.lock);
     }
     return NULL;

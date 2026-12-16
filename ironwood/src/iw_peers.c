@@ -86,6 +86,42 @@ static const iw_peer_ops net_ops = {
     n_sig_req, n_sig_res, n_announce, n_bloom, n_queued
 };
 
+/* ---- peer monitor (Go peerMonitor: network/peers.go) ---- */
+
+static uint8_t frame_type(const uint8_t *f, size_t n)
+{
+    size_t i = 0;
+    while (i < n && (f[i] & 0x80))
+        i++;
+    if (i < n)
+        i++;
+    return i < n ? f[i] : 0xff;
+}
+
+/* Called with the core lock held: non-keepalive traffic arms a
+ * response deadline; any send cancels a pending keepalive reply. */
+static void np_monitor_sent(iw_net_peer *np, uint8_t wtype, uint64_t now)
+{
+    iw_core *c = np->ps->core;
+    np->keepalive_due_ms = 0;
+    if (wtype == IW_WT_DUMMY || wtype == IW_WT_KEEPALIVE)
+        return;
+    if (np->resp_deadline_ms == 0)
+        np->resp_deadline_ms = now + c->config.peer_timeout_ms;
+}
+
+/* Called with the core lock held: any packet clears the response
+ * deadline; non-keepalive traffic schedules a delayed keepalive. */
+static void np_monitor_recv(iw_net_peer *np, uint8_t wtype, uint64_t now)
+{
+    iw_core *c = np->ps->core;
+    np->resp_deadline_ms = 0;
+    if (wtype == IW_WT_DUMMY || wtype == IW_WT_KEEPALIVE)
+        return;
+    if (np->keepalive_due_ms == 0)
+        np->keepalive_due_ms = now + c->config.peer_keepalive_ms;
+}
+
 /* ---- writer thread ---- */
 
 static void np_drain_outq(iw_net_peer *np)
@@ -113,6 +149,11 @@ static void np_drain_outq(iw_net_peer *np)
             }
             np->last_write_ms = iw_now_ms();
             np->tx_bytes += flen;
+            {
+                iw_mutex_lock(np->ps->core->lock);
+                np_monitor_sent(np, wtype, iw_now_ms());
+                iw_mutex_unlock(np->ps->core->lock);
+            }
             free(f);
         }
         free(data);
@@ -133,6 +174,12 @@ static void *np_writer(void *arg)
             }
             np->last_write_ms = iw_now_ms();
             np->tx_bytes += m->len;
+            {
+                uint8_t wt = frame_type((const uint8_t *)m->data, m->len);
+                iw_mutex_lock(np->ps->core->lock);
+                np_monitor_sent(np, wt, iw_now_ms());
+                iw_mutex_unlock(np->ps->core->lock);
+            }
         }
         iw_msg_free(m);
         np_drain_outq(np);
@@ -192,6 +239,7 @@ static int np_handle_packet(iw_net_peer *np, const uint8_t *bs, size_t len)
     blen = len - 1;
 
     iw_mutex_lock(c->lock);
+    np_monitor_recv(np, t, iw_now_ms());
     switch (t) {
     case IW_WT_DUMMY:
     case IW_WT_KEEPALIVE:
@@ -499,20 +547,29 @@ void iw_peers_close_all(iw_peers *ps)
         np->conn->ops->close(np->conn);
 }
 
-void iw_peers_keepalive(iw_peers *ps, uint64_t now_ms, uint64_t keepalive_ms)
+void iw_peers_monitor_tick(iw_peers *ps, uint64_t now_ms)
 {
     iw_net_peer *np;
-    for (np = ps->all; np; np = np->next_all) {
-        if (now_ms - np->last_write_ms >= keepalive_ms) {
+    for (np = ps->all; np;) {
+        iw_net_peer *next = np->next_all;
+        if (np->keepalive_due_ms && now_ms >= np->keepalive_due_ms) {
             uint8_t kb[8];
             size_t n = iw_frame_encode(IW_WT_KEEPALIVE, NULL, 0, kb);
             uint8_t *copy = (uint8_t *)malloc(n);
+            np->keepalive_due_ms = 0;
             if (copy) {
                 memcpy(copy, kb, n);
-                iw_queue_push(np->mailbox, iw_msg_new(0, copy, n, free));
+                if (!iw_queue_is_closed(np->mailbox))
+                    iw_queue_push(np->mailbox, iw_msg_new(0, copy, n, free));
+                else
+                    free(copy);
             }
-            np->last_write_ms = now_ms; /* one keepalive per interval */
         }
+        if (np->resp_deadline_ms && now_ms >= np->resp_deadline_ms) {
+            np->resp_deadline_ms = 0;
+            np->conn->ops->close(np->conn); /* wake the reader: teardown */
+        }
+        np = next;
     }
 }
 

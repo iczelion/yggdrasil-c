@@ -49,7 +49,7 @@ OBJS = \
 	$(OS_SRC:.c=.o) \
 	$(SOCKET_SRC:.c=.o)
 
-all: libironwood.a test_iw test_plat test_wire test_net test_router test_core
+all: libironwood.a test_iw test_plat test_wire test_net test_router test_core test_pmon
 
 libironwood.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
@@ -72,13 +72,17 @@ test_router: tests/test_router.c libironwood.a
 test_core: tests/test_core.c libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_core.c libironwood.a $(LIBS)
 
-test: test_iw test_plat test_wire test_net test_router test_core
+test_pmon: tests/test_peer_monitor.c libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_peer_monitor.c libironwood.a $(LIBS)
+
+test: test_iw test_plat test_wire test_net test_router test_core test_pmon
 	./test_iw
 	./test_plat
 	./test_wire
 	./test_net
 	./test_router
 	./test_core
+	./test_pmon
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -96,6 +100,7 @@ clean:
 	rm -f $(OBJS) libironwood.a \
 	      test_iw test_iw.exe test_plat test_plat.exe \
 	      test_wire test_wire.exe test_net test_net.exe \
-	      test_router test_router.exe test_core test_core.exe
+	      test_router test_router.exe test_core test_core.exe \
+      test_pmon test_pmon.exe
 
 .PHONY: all test clean
