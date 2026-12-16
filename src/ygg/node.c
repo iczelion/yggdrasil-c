@@ -491,12 +491,94 @@ static void link_forget(ygg_node *owner, link_record *rec)
 
 /* ---- NodeInfo ---- */
 
+/* Go core/nodeinfo.go injects build metadata unless NodeInfoPrivacy is set. */
+static const char *node_build_arch(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    return "amd64";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "386";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return "arm64";
+#elif defined(__arm__) || defined(_M_ARM)
+    return "arm";
+#else
+    return "unknown";
+#endif
+}
+
+static const char *node_build_platform(void)
+{
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "darwin";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#else
+    return "unknown";
+#endif
+}
+
+typedef struct nodeinfo_part {
+    const char *name;
+    const ygg_hjson_value *value; /* NULL for injected build metadata */
+    const char *literal;          /* injected string value */
+} nodeinfo_part;
+
+static int nodeinfo_part_cmp(const void *a, const void *b)
+{
+    return strcmp(((const nodeinfo_part *)a)->name,
+                  ((const nodeinfo_part *)b)->name);
+}
+
 static int nodeinfo_build(ygg_node *node)
 {
     ygg_json_writer w;
-    int rc;
+    int rc = 0;
     ygg_json_writer_init(&w, 0);
-    if (node->config->node_info != NULL)
+    if (node->config->node_info != NULL &&
+        node->config->node_info->type == YGG_HJSON_OBJECT) {
+        const ygg_hjson_value *obj = node->config->node_info;
+        nodeinfo_part parts[64];
+        size_t count = 0, i;
+        if (!node->config->node_info_privacy && count + 4 <= 64) {
+            parts[count].name = "buildarch";
+            parts[count].value = NULL;
+            parts[count].literal = node_build_arch();
+            count++;
+            parts[count].name = "buildname";
+            parts[count].value = NULL;
+            parts[count].literal = "yggdrasil";
+            count++;
+            parts[count].name = "buildplatform";
+            parts[count].value = NULL;
+            parts[count].literal = node_build_platform();
+            count++;
+            parts[count].name = "buildversion";
+            parts[count].value = NULL;
+            parts[count].literal = "0.5.15";
+            count++;
+        }
+        for (i = 0; i < obj->as.object.count && count < 64; i++) {
+            parts[count].name = obj->as.object.items[i].key;
+            parts[count].value = obj->as.object.items[i].value;
+            parts[count].literal = NULL;
+            count++;
+        }
+        qsort(parts, count, sizeof parts[0], nodeinfo_part_cmp);
+        ygg_json_obj_begin(&w);
+        for (i = 0; i < count; i++) {
+            ygg_json_key(&w, parts[i].name);
+            if (parts[i].value != NULL)
+                rc = ygg_hjson_to_json(parts[i].value, &w);
+            else
+                ygg_json_str(&w, parts[i].literal);
+        }
+        ygg_json_obj_end(&w);
+    } else if (node->config->node_info != NULL)
         rc = ygg_hjson_to_json(node->config->node_info, &w);
     else {
         ygg_json_writer_raw(&w, "null", 4);
