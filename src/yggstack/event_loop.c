@@ -110,17 +110,29 @@ static int native_select(ygg_event_loop *loop,
     (void)max_fd;
     result = select(0, read_set, write_set, except_set, timeout);
     if (result == SOCKET_ERROR) {
+        struct timeval nap;
         loop->last_os_error = WSAGetLastError();
-        if (loop->last_os_error == WSAEINTR)
+        if (loop->last_os_error == WSAEINTR ||
+            loop->last_os_error == WSAENETDOWN ||
+            loop->last_os_error == WSAENETRESET) {
+            nap.tv_sec = 0;
+            nap.tv_usec = 100000;
+            (void)select(0, NULL, NULL, NULL, &nap);
             return 0;
+        }
         return -1;
     }
 #else
     int result = select(max_fd + 1, read_set, write_set, except_set, timeout);
     if (result < 0) {
         loop->last_os_error = errno;
-        if (errno == EINTR)
+        if (errno == EINTR || errno == ENETDOWN || errno == ENETRESET) {
+            struct timeval nap;
+            nap.tv_sec = 0;
+            nap.tv_usec = 100000;
+            (void)select(0, NULL, NULL, NULL, &nap);
             return 0;
+        }
         return -1;
     }
 #endif

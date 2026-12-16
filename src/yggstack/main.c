@@ -45,7 +45,10 @@ static ygg_admin_server *g_admin;
 
 static void request_stop(int signal_number)
 {
-    (void)signal_number;
+    fprintf(stderr,
+            "yggstack-c: signal %d received, requesting graceful stop\n",
+            (int)signal_number);
+    (void)fflush(stderr);
     if (g_stack != NULL)
         yggstack_request_stop(g_stack);
 }
