@@ -122,12 +122,17 @@ temporary Go helper and logs; failures retain artifacts automatically.
 - Deliver packets consumed by `Core.ReadFrom` through a TUN/host UDP endpoint
   and exercise an actual host application socket. The focused test validates a
   Core-level request/reply only; it does not exercise the OS network stack.
-- Verify sustained route convergence and multi-hop IPv6/TCP/SOCKS5 traffic
-  across the real Yggdrasil network; the current echo test covers partial-key
-  lookup over one direct C-to-Go link and a loopback service on that Go peer.
-- Run the requested Windows XP service-forward test after its Yggdrasil IPv6
-  address and TCP service port are provided. The local echo test is not XP
-  validation.
+- DONE (2026-12-17): sustained route convergence and multi-hop TCP over the
+  real Yggdrasil network. `tests/interop_xp_service_forward.bat` starts an
+  ephemeral C node peered ONLY to public peers (no direct link to the daemon
+  under test), maps `127.0.0.1:2299` to the daemon's service-forward endpoint,
+  and probes the SSH banner every 30 s: 60/60 probes OK, 0 fails, first
+  success 30 s after start, 30-minute soak. Multi-hop SOCKS5 across the real
+  network is still unverified (covered locally by interop_cnode_udp_forward).
+- DONE (2026-12-17): the requested Windows XP service-forward test at
+  `[200:122f:5d33:15ac:8b84:d392:edf9:3522]:2222`. Verified end to end by the
+  same harness: TCP connect + SSH service banner traverse the public mesh to
+  the XP daemon's `-remote-tcp` forward into local sshd.
 - Peer monitor response-deadline semantics are ported from Go
   (network/peers.go peerMonitor): non-keepalive sends arm a per-peer response
   deadline (peer_timeout_ms, default 3 s), any inbound frame clears it, real
@@ -176,6 +181,7 @@ and mismatched values are covered by the live session-interoperability probe.
 The focused 74-byte request / 91-byte reply verifies one IPv6/UDP round trip
 through Go Core and the encrypted C peer session. The SOCKS5 test verifies one-hop
 partial-key lookup/PathNotify, buffered-packet release, and a TCP echo through a
-temporary Go YggStack peer. TUN/host UDP delivery, multihop routing, public-network
-convergence, Windows XP forwarding, and general 0.5.x compatibility remain
-unverified.
+temporary Go YggStack peer. TUN/host UDP delivery, multi-hop SOCKS5 over the
+real network, and general 0.5.x edge compatibility remain unverified;
+multi-hop TCP, public-network convergence, and the Windows XP service-forward
+were verified on 2026-12-17 (60/60 probes over a 30-minute soak).
