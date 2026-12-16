@@ -52,6 +52,18 @@ else
   YGG_STACK_APP := yggstack-c
 endif
 
+# release: size-optimized stripped binaries in dist/ (the dev ironwood
+# build is restored afterwards). Usage: mingw32-make release
+RELEASE_CFLAGS  = -std=c23 -Os -Wall -Wextra -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -DNDEBUG
+RELEASE_LDFLAGS = -Wl,--gc-sections -s
+
+release:
+	CFLAGS='$(RELEASE_CFLAGS)' LDFLAGS='$(RELEASE_LDFLAGS)' $(MAKE) -C ironwood clean libironwood.a
+	mkdir -p dist
+	CFLAGS='$(RELEASE_CFLAGS)' LDFLAGS='$(RELEASE_LDFLAGS)' $(MAKE) YGG_APP=dist/$(YGG_APP) YGG_STACK_APP=dist/$(YGG_STACK_APP) dist/$(YGG_APP) dist/$(YGG_STACK_APP)
+	$(MAKE) -C ironwood clean all
+	@echo "release binaries in dist/: $(YGG_APP) $(YGG_STACK_APP) - dev ironwood restored"
+
 all: ironwood-build ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 
 ironwood-build:
