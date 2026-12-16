@@ -193,6 +193,47 @@ iw_msg *iw_queue_try_pop(iw_queue *q)
     return m;
 }
 
+iw_msg *iw_queue_pop_timeout(iw_queue *q, uint64_t timeout_ms)
+{
+    uint64_t start = GetTickCount();
+    uint64_t budget = timeout_ms;
+    for (;;) {
+        iw_msg *m;
+        uint64_t elapsed, now;
+        DWORD wait_ms;
+        EnterCriticalSection(&q->lock);
+        m = q->head;
+        if (m) {
+            q->head = m->next;
+            if (!q->head)
+                q->tail = NULL;
+            q->len--;
+            LeaveCriticalSection(&q->lock);
+            m->next = NULL;
+            return m;
+        }
+        if (q->closed) {
+            LeaveCriticalSection(&q->lock);
+            return NULL;
+        }
+        now = GetTickCount();
+        elapsed = (uint64_t)(DWORD)(now - start); /* wrap-safe */
+        if (elapsed >= budget) {
+            LeaveCriticalSection(&q->lock);
+            return NULL;
+        }
+        wait_ms = (DWORD)(budget - elapsed);
+        q->waiters++;
+        LeaveCriticalSection(&q->lock);
+
+        WaitForSingleObject(q->wake, wait_ms);
+
+        EnterCriticalSection(&q->lock);
+        q->waiters--;
+        LeaveCriticalSection(&q->lock);
+    }
+}
+
 void iw_queue_close(iw_queue *q)
 {
     int n, i;

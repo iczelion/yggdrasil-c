@@ -1,6 +1,7 @@
 /* ironwood-c: PacketConn (network/packetconn.go). Lock order:
  * close_lock -> core.lock -> {recv_lock, outq locks}; never the reverse. */
 #include "ironwood/iw_packetconn.h"
+#include <stdio.h>
 #include "ironwood/iw_peers.h"
 #include "ironwood/iw_router.h"
 #include "ironwood/iw_platform.h"

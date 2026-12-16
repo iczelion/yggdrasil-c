@@ -2,6 +2,7 @@
  * The SOCKS5/forward gateway is yggstack-c; this binary owns the peer
  * transport, sessions, and routing. */
 #include "yggdrasil/node.h"
+#include "yggdrasil/admin.h"
 #include "yggdrasil/addr.h"
 
 #include <signal.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 
 static ygg_node *g_node;
+static ygg_admin_server *g_admin;
 
 static void request_stop(int signal_number)
 {
@@ -125,6 +127,12 @@ int main(int argc, char **argv)
                 node_error.field, node_error.message);
         goto cleanup;
     }
+    if (ygg_admin_server_start(g_node, config.admin_listen, &g_admin) != 0) {
+        fprintf(stderr, "AdminListen is configured but the admin socket "
+                        "could not start\n");
+        exit_code = 1;
+        goto cleanup;
+    }
 
     ygg_addr_format(ygg_node_address(g_node), address_text);
     iw_pubkey_to_addr(ygg_node_public_key(g_node), &public_key_address);
@@ -162,6 +170,8 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    ygg_admin_server_stop(g_admin);
+    g_admin = NULL;
     if (g_node != NULL) {
         ygg_node_destroy(g_node);
         g_node = NULL;

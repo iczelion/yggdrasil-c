@@ -42,6 +42,7 @@ struct iw_peer {
     uint64_t order;             /* connection order (tie-break) */
     /* router-side per-peer state (maps keyed by *peer in Go) */
     uint64_t lag_ns;            /* IW_ROUTER_UNKNOWN_LAG until first response */
+    uint64_t last_rtt_ns;       /* last sig RTT (DebugPeerInfo.Latency) */
     int responded;
 };
 

@@ -2,6 +2,7 @@
 #include "ironwood/iw_router.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #define bl_self(r) ((r)->crypto->publicKey)

@@ -33,5 +33,13 @@ int iw_tcp_accept(iw_tcp_listener *l, iw_conn **out);      /* blocking */
 uint16_t iw_tcp_listener_port(const iw_tcp_listener *l);
 void iw_tcp_listener_close(iw_tcp_listener *l);
 int iw_tcp_connect(uint32_t ip_host_order, uint16_t port, iw_conn **out);
+/* Remote address of an accepted/connected TCP conn (host-order IPv4).
+ * 0 ok, -1 error. */
+int iw_tcp_conn_peer_addr(iw_conn *c, uint32_t *ip_host_order,
+                          uint16_t *port);
+#ifndef _WIN32
+/* Wrap an existing stream socket (e.g. a unix-socket accept). 0 ok. */
+int iw_socket_wrap_fd(int fd, iw_conn **out);
+#endif
 
 #endif /* IRONWOOD_IW_CONN_H */

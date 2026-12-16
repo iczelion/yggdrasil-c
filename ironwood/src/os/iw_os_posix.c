@@ -160,6 +160,35 @@ iw_msg *iw_queue_try_pop(iw_queue *q)
     return m;
 }
 
+iw_msg *iw_queue_pop_timeout(iw_queue *q, uint64_t timeout_ms)
+{
+    iw_msg *m;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += (time_t)(timeout_ms / 1000u);
+    deadline.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&q->lock);
+    while (!q->head && !q->closed) {
+        if (pthread_cond_timedwait(&q->cv, &q->lock, &deadline) != 0)
+            break; /* timed out */
+    }
+    m = q->head;
+    if (m) {
+        q->head = m->next;
+        if (!q->head)
+            q->tail = NULL;
+        q->len--;
+    }
+    pthread_mutex_unlock(&q->lock);
+    if (m)
+        m->next = NULL;
+    return m;
+}
+
 void iw_queue_close(iw_queue *q)
 {
     if (!q)

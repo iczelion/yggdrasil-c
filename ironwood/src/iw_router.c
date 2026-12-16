@@ -984,6 +984,7 @@ void iw_router_handle_response(iw_router *r, iw_peer *p, const iw_sig_res *res,
     if (!rq)
         rq = &zero;
     if (rq->seq == res->req.seq && rq->nonce == res->req.nonce) {
+        p->last_rtt_ns = rtt_ns;
         if (!iw_pkey_map_get(r->ress, &p->key)) {
             iw_sig_res *store = (iw_sig_res *)malloc(sizeof *store);
             if (store) {

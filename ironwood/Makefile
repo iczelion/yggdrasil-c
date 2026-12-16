@@ -40,6 +40,7 @@ OBJS = \
 	src/iw_router.o \
 	src/iw_pathfinder.o \
 	src/iw_blooms.o \
+	src/iw_debug.o \
 	src/iw_conn.o \
 	src/iw_peers.o \
 	src/iw_packetconn.o \

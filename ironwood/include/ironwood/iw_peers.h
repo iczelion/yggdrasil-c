@@ -28,6 +28,12 @@ struct iw_net_peer {
     iw_thread *writer;
     uint64_t last_write_ms;    /* writer: last successful conn write */
     uint64_t srst_ms;          /* sigReq send time (for RTT) */
+    uint64_t rx_bytes;         /* wire bytes read (link-level counters) */
+    uint64_t tx_bytes;         /* wire bytes written */
+    /* lazy 1s rate window for debug snapshots */
+    uint64_t rate_window_ms;
+    uint64_t rate_base_rx, rate_base_tx;
+    uint64_t rate_rx, rate_tx; /* bytes/s estimates */
     iw_net_peer *next_key;     /* per-key list (peers->by_key holds head) */
     iw_net_peer *next_all;     /* global list (peers->all) */
 };
@@ -46,6 +52,10 @@ void iw_peers_close_all(iw_peers *ps);
 /* Push keepalive frames for peers idle >= keepalive_ms; caller holds the
  * core lock. */
 void iw_peers_keepalive(iw_peers *ps, uint64_t now_ms, uint64_t keepalive_ms);
+
+/* Global-list iteration for debug snapshots; caller holds the core lock. */
+iw_net_peer *iw_peers_first(iw_peers *ps);
+iw_net_peer *iw_peers_next(iw_net_peer *np);
 
 /* Reader loop (Go peer.handler): blocks until the conn dies. Adds the
  * peer to the router on entry; stops the writer and removes it on exit. */

@@ -71,6 +71,10 @@ yggstack_result yggstack_set_nameserver(yggstack *stack,
                                         uint16_t port);
 
 yggstack_result yggstack_start(yggstack *stack, yggstack_error *error);
+
+/* Embedded node access (admin API, diagnostics). */
+struct ygg_node;
+struct ygg_node *yggstack_get_node(yggstack *stack);
 yggstack_result yggstack_run_once(yggstack *stack, uint32_t max_wait_ms);
 void yggstack_request_stop(yggstack *stack); /* async-signal-safe */
 int yggstack_stopping(const yggstack *stack);

@@ -2,6 +2,7 @@
  * This wraps the raw Ironwood PacketConn; all session traffic is routed over
  * the existing network PacketConn as end-to-end encrypted payloads. */
 #include "ironwood/iw_session.h"
+#include "ironwood/iw_debug.h"
 #include "ironwood/iw_crypto.h"
 #include "ironwood/iw_platform.h"
 #include "ironwood/iw_wire.h"
@@ -55,6 +56,9 @@ typedef struct session_info {
     uint64_t next_send_nonce;
     uint64_t next_recv_nonce;
     uint64_t last_active_ms;
+    uint64_t created_ms;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
     uint64_t rotated_ms;
     int has_rotated;
 } session_info;
@@ -366,6 +370,7 @@ static session_info *session_info_new(iw_sessionconn *sessions,
         return NULL;
     }
     info->last_active_ms = iw_now_ms();
+    info->created_ms = info->last_active_ms;
     (void)sessions;
     return info;
 }
@@ -427,6 +432,7 @@ static int session_send_traffic_locked(iw_sessionconn *sessions,
         (int)(header_len + cipher_len))
         goto done;
     info->last_active_ms = iw_now_ms();
+    info->tx_bytes += message_len;
     result = 1;
 done:
     if (plain != NULL) {
@@ -735,9 +741,11 @@ static void session_handle_traffic(iw_sessionconn *sessions,
 
     /* Go's Core.ReadFrom discards zero-length frames. Do likewise here so
      * empty packets cannot bypass the bounded receive-queue byte accounting. */
-    if (plain_len > SESSION_BOX_KEY_SIZE)
+    if (plain_len > SESSION_BOX_KEY_SIZE) {
+        info->rx_bytes += plain_len - SESSION_BOX_KEY_SIZE;
         (void)session_enqueue_rx(sessions, from, plain + SESSION_BOX_KEY_SIZE,
                                  plain_len - SESSION_BOX_KEY_SIZE);
+    }
     if (mode == 1) {
         info->recv_nonce = nonce_value;
     } else if (mode == 2) {
@@ -803,6 +811,13 @@ static void session_expire(iw_sessionconn *sessions, uint64_t now_ms)
     while (*buffer_link != NULL) {
         session_buffer *buffer = *buffer_link;
         if (now_ms < buffer->expires_ms) {
+            /* Retransmit the buffered INIT once per tick. First-contact
+             * traffic is buffered until the peer ACKs; without a retransmit a
+             * single write is lost whenever the path lookup races tree
+             * formation, and the caller waits forever. Go re-sends the init
+             * for pending buffers the same way. */
+            (void)session_send_init_packet(sessions, &buffer->ed_key,
+                                           &buffer->init, SESSION_TYPE_INIT);
             buffer_link = &buffer->next_buffer;
         } else {
             *buffer_link = buffer->next_buffer;
@@ -1073,4 +1088,22 @@ const iw_pubkey *iw_sessionconn_local_addr(const iw_sessionconn *sessions)
     if (sessions == NULL || sessions->network == NULL)
         return NULL;
     return iw_packetconn_local_addr(sessions->network);
+}
+
+void iw_debug_enum_sessions(iw_sessionconn *sessions,
+                            iw_debug_session_fn fn, void *ctx)
+{
+    session_info *info;
+    if (sessions == NULL || fn == NULL)
+        return;
+    iw_mutex_lock(sessions->state_lock);
+    for (info = sessions->sessions; info != NULL; info = info->next_info) {
+        iw_debug_session_ent ent;
+        ent.key = info->ed_key;
+        ent.rx_bytes = info->rx_bytes;
+        ent.tx_bytes = info->tx_bytes;
+        ent.uptime_ms = iw_now_ms() - info->created_ms;
+        fn(ctx, &ent);
+    }
+    iw_mutex_unlock(sessions->state_lock);
 }

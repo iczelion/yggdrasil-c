@@ -23,6 +23,7 @@ ifeq ($(OS),Windows_NT)
   YGG_DNS_TEST := test_ygg_dns.exe
   YGG_PEER_HANDSHAKE_TEST := test_ygg_peer_handshake.exe
   YGG_SESSION_CRYPTO_TEST := test_session_crypto.exe
+  YGG_ADMIN_TEST := test_ygg_admin.exe
   YGG_SESSION_PROBE := session_interop_probe.exe
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop.exe
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server.exe
@@ -43,6 +44,7 @@ else
   YGG_DNS_TEST := test_ygg_dns
   YGG_PEER_HANDSHAKE_TEST := test_ygg_peer_handshake
   YGG_SESSION_CRYPTO_TEST := test_session_crypto
+  YGG_ADMIN_TEST := test_ygg_admin
   YGG_SESSION_PROBE := session_interop_probe
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server
@@ -62,14 +64,17 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
               $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) \
               $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
               $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) \
-              $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST)
+              $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST) \
+              $(YGG_ADMIN_TEST)
 
 $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
+            src/ygg/json.c src/ygg/admin.c \
             src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
             src/ygg/blake2b.c src/ygg/peer_handshake.c \
             src/ygg/sha256.c src/ygg/session_crypto.c \
             include/yggdrasil/node.h include/yggdrasil/config.h \
-            include/yggdrasil/hjson.h include/yggdrasil/addr.h \
+            include/yggdrasil/hjson.h include/yggdrasil/json.h \
+            include/yggdrasil/admin.h include/yggdrasil/addr.h \
             include/yggdrasil/ip6.h include/yggdrasil/keystore.h \
             include/yggdrasil/netif.h include/yggdrasil/blake2b.h \
             include/yggdrasil/peer_handshake.h include/yggdrasil/sha256.h \
@@ -78,12 +83,14 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             ironwood/include/ironwood/iw_config.h \
             ironwood/include/ironwood/iw_session.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c src/ygg/node.c \
-	    src/ygg/config.c src/ygg/hjson.c src/ygg/addr.c src/ygg/ip6.c \
+	    src/ygg/config.c src/ygg/hjson.c src/ygg/json.c src/ygg/admin.c \
+	    src/ygg/addr.c src/ygg/ip6.c \
 	    src/ygg/keystore.c src/ygg/netif.c src/ygg/blake2b.c \
 	    src/ygg/peer_handshake.c src/ygg/sha256.c src/ygg/session_crypto.c \
 	    ironwood/libironwood.a $(LIBS)
 
 YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
+               src/ygg/json.c src/ygg/admin.c \
                src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c \
                src/ygg/netif.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
                src/ygg/sha256.c src/ygg/session_crypto.c
@@ -249,8 +256,15 @@ ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_SOCKS5_SERVER_TEST)
 	./$(YGG_PEER_HANDSHAKE_TEST)
 	./$(YGG_SESSION_CRYPTO_TEST)
+	./$(YGG_ADMIN_TEST)
 	./$(YGG_APP) --help
 	./$(YGG_STACK_APP) --help
+
+$(YGG_ADMIN_TEST): tests/test_admin.c $(YGG_CORE_SRC) \
+                    include/yggdrasil/admin.h include/yggdrasil/json.h \
+                    ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_admin.c $(YGG_CORE_SRC) \
+	    ironwood/libironwood.a $(LIBS)
 
 test: ironwood-test ygg-test
 
@@ -267,6 +281,7 @@ clean:
 	      test_ygg_event_loop test_ygg_event_loop.exe test_ygg_socks5_server test_ygg_socks5_server.exe test_ygg_dns test_ygg_dns.exe \
 	      test_ygg_peer_handshake test_ygg_peer_handshake.exe \
 	      test_session_crypto test_session_crypto.exe \
+	      test_ygg_admin test_ygg_admin.exe \
 	      session_interop_probe session_interop_probe.exe
 
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean \

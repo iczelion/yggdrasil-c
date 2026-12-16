@@ -112,6 +112,7 @@ static void np_drain_outq(iw_net_peer *np)
                 break; /* conn dead; the reader will tear down */
             }
             np->last_write_ms = iw_now_ms();
+            np->tx_bytes += flen;
             free(f);
         }
         free(data);
@@ -131,6 +132,7 @@ static void *np_writer(void *arg)
                 break; /* conn dead */
             }
             np->last_write_ms = iw_now_ms();
+            np->tx_bytes += m->len;
         }
         iw_msg_free(m);
         np_drain_outq(np);
@@ -152,17 +154,21 @@ static int read_full(iw_conn *c, void *buf, size_t len)
     return 0;
 }
 
-static int read_uvarint(iw_conn *c, uint64_t *out)
+static int read_uvarint_ex(iw_conn *c, uint64_t *out, size_t *used)
 {
     uint64_t x = 0;
     unsigned s = 0;
+    size_t n = 0;
     for (;;) {
         uint8_t b;
         if (c->ops->read(c, &b, 1) != 1)
             return -1;
+        n++;
         x |= (uint64_t)(b & 0x7f) << s;
         if (!(b & 0x80)) {
             *out = x;
+            if (used)
+                *used = n;
             return 0;
         }
         s += 7;
@@ -315,9 +321,10 @@ int iw_net_peer_run(iw_net_peer *np)
 
     for (;;) {
         uint64_t sz;
+        size_t prefix = 0;
         uint8_t *bs;
 
-        if (read_uvarint(np->conn, &sz))
+        if (read_uvarint_ex(np->conn, &sz, &prefix))
             break; /* EOF / timeout / reset: normal teardown */
         if (sz > c->config.peer_max_message_size) {
             err = IW_ERR_OVERSIZED_MESSAGE;
@@ -336,6 +343,7 @@ int iw_net_peer_run(iw_net_peer *np)
             free(bs);
             break;
         }
+        np->rx_bytes += prefix + sz;
         err = np_handle_packet(np, bs, (size_t)sz);
         free(bs);
         if (err)
@@ -506,4 +514,14 @@ void iw_peers_keepalive(iw_peers *ps, uint64_t now_ms, uint64_t keepalive_ms)
             np->last_write_ms = now_ms; /* one keepalive per interval */
         }
     }
+}
+
+iw_net_peer *iw_peers_first(iw_peers *ps)
+{
+    return ps != NULL ? ps->all : NULL;
+}
+
+iw_net_peer *iw_peers_next(iw_net_peer *np)
+{
+    return np != NULL ? np->next_all : NULL;
 }

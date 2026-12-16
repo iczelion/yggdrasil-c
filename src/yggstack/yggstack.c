@@ -299,6 +299,11 @@ uint16_t yggstack_local_tcp_port(const yggstack *stack, size_t index)
     return ygg_tcp_forward_local_port(stack->forwards, index);
 }
 
+struct ygg_node *yggstack_get_node(yggstack *stack)
+{
+    return stack != NULL ? stack->node : NULL;
+}
+
 yggstack_result yggstack_start(yggstack *stack, yggstack_error *error)
 {
     ygg_node_error node_error;

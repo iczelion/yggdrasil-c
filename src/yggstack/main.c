@@ -5,6 +5,8 @@
 #include "yggstack/udp_forward.h"
 #include "yggdrasil/addr.h"
 #include "yggdrasil/config.h"
+#include "yggdrasil/admin.h"
+#include "yggdrasil/node.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_types.h"
 
@@ -39,6 +41,7 @@ typedef struct local_parts {
 } local_parts;
 
 static yggstack *g_stack;
+static ygg_admin_server *g_admin;
 
 static void request_stop(int signal_number)
 {
@@ -470,6 +473,13 @@ int main(int argc, char **argv)
                 stack_error.field, stack_error.message);
         goto cleanup;
     }
+    if (ygg_admin_server_start(yggstack_get_node(g_stack), config.admin_listen,
+                               &g_admin) != 0) {
+        fprintf(stderr, "AdminListen is configured but the admin socket "
+                        "could not start\n");
+        exit_code = 1;
+        goto cleanup;
+    }
 
     ygg_addr_format(yggstack_address(g_stack), address_text);
     iw_pubkey_to_addr((const iw_pubkey *)yggstack_public_key(g_stack),
@@ -565,6 +575,8 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    ygg_admin_server_stop(g_admin);
+    g_admin = NULL;
     if (g_stack != NULL) {
         yggstack_destroy(g_stack);
         g_stack = NULL;

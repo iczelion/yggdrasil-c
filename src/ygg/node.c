@@ -5,6 +5,7 @@
 #include "yggdrasil/addr.h"
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/peer_handshake.h"
+#include "yggdrasil/json.h"
 #include "yggdrasil/session_crypto.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_packetconn.h"
@@ -74,6 +75,40 @@ typedef struct dial_worker_context {
     peer_endpoint endpoint;
 } dial_worker_context;
 
+/* Session-protocol packet framing (yggdrasil-go in-band session protocol). */
+#define NODE_SESSION_PACKET_PROTO 2u
+#define NODE_PROTO_NODEINFO_REQUEST 1u
+#define NODE_PROTO_NODEINFO_RESPONSE 2u
+
+typedef struct link_record {
+    struct link_record *next;
+    ygg_node *owner;
+    char uri[256];
+    char sintf[64];
+    peer_endpoint endpoint;
+    int has_endpoint;
+    int inbound;
+    int configured;   /* outbound persistent link: lives until remove */
+    int want;         /* dial worker keeps trying while set */
+    int removed;      /* unlinked from getPeers; freed at node stop */
+    /* guarded by owner->links_lock */
+    iw_conn *conn;
+    uint64_t up_since_ms;
+    int up;
+    char last_error[192];
+    uint64_t last_error_ms;
+} link_record;
+
+typedef struct ni_waiter {
+    struct ni_waiter *next;
+    iw_pubkey key;
+    char *buf;
+    size_t cap;
+    size_t len;
+    int got;
+    iw_queue *signal;
+} ni_waiter;
+
 struct ygg_node {
     const ygg_config *config;
     iw_packetconn *packetconn;
@@ -93,6 +128,16 @@ struct ygg_node {
     ygg_node_path_notify_fn path_notify;
     void *path_notify_context;
     uint8_t *read_scratch;
+    /* session protocol pump + receive queue */
+    iw_thread *proto_thread;
+    iw_queue *rx_queue;
+    /* link registry (admin getPeers / addPeer / removePeer) */
+    link_record *links;
+    iw_mutex *links_lock;
+    /* nodeinfo */
+    char *nodeinfo_json;
+    ni_waiter *ni_waiters;
+    iw_mutex *ni_lock;
 };
 
 static void set_error(ygg_node_error *error, const char *field,
@@ -379,6 +424,216 @@ static void close_connection(iw_conn *connection)
     connection->ops->destroy(connection);
 }
 
+/* ---- link registry (admin getPeers / addPeer / removePeer) ---- */
+
+static void link_set_error(link_record *rec, const char *message)
+{
+    if (rec == NULL)
+        return;
+    iw_mutex_lock(rec->owner->links_lock);
+    snprintf(rec->last_error, sizeof rec->last_error, "%s", message);
+    rec->last_error_ms = iw_now_ms();
+    iw_mutex_unlock(rec->owner->links_lock);
+}
+
+static void link_set_up(link_record *rec, iw_conn *connection)
+{
+    iw_mutex_lock(rec->owner->links_lock);
+    rec->conn = connection;
+    rec->up = 1;
+    rec->up_since_ms = iw_now_ms();
+    rec->last_error[0] = '\0';
+    rec->last_error_ms = 0;
+    iw_mutex_unlock(rec->owner->links_lock);
+}
+
+static void link_set_down(link_record *rec)
+{
+    iw_mutex_lock(rec->owner->links_lock);
+    rec->conn = NULL;
+    rec->up = 0;
+    iw_mutex_unlock(rec->owner->links_lock);
+}
+
+static link_record *link_add(ygg_node *owner, const char *uri, const char *sintf,
+                             int inbound, int configured)
+{
+    link_record *rec = (link_record *)calloc(1, sizeof *rec);
+    if (rec == NULL)
+        return NULL;
+    rec->owner = owner;
+    snprintf(rec->uri, sizeof rec->uri, "%s", uri != NULL ? uri : "");
+    if (sintf != NULL)
+        snprintf(rec->sintf, sizeof rec->sintf, "%s", sintf);
+    rec->inbound = inbound;
+    rec->configured = configured;
+    rec->want = configured && !inbound;
+    iw_mutex_lock(owner->links_lock);
+    rec->next = owner->links;
+    owner->links = rec;
+    iw_mutex_unlock(owner->links_lock);
+    return rec;
+}
+
+static void link_forget(ygg_node *owner, link_record *rec)
+{
+    link_record **it;
+    iw_mutex_lock(owner->links_lock);
+    for (it = &owner->links; *it != NULL; it = &(*it)->next) {
+        if (*it == rec) {
+            *it = rec->next;
+            break;
+        }
+    }
+    iw_mutex_unlock(owner->links_lock);
+    free(rec);
+}
+
+/* ---- NodeInfo ---- */
+
+static int nodeinfo_build(ygg_node *node)
+{
+    ygg_json_writer w;
+    int rc;
+    ygg_json_writer_init(&w, 0);
+    if (node->config->node_info != NULL)
+        rc = ygg_hjson_to_json(node->config->node_info, &w);
+    else {
+        ygg_json_writer_raw(&w, "null", 4);
+        rc = 0;
+    }
+    if (rc != 0 || w.err) {
+        ygg_json_writer_free(&w);
+        return -1;
+    }
+    free(node->nodeinfo_json);
+    node->nodeinfo_json = w.buf; /* transfer ownership */
+    return 0;
+}
+
+static void ni_deliver(ygg_node *node, const iw_pubkey *from,
+                       const char *body, size_t len)
+{
+    ni_waiter *w;
+    iw_mutex_lock(node->ni_lock);
+    for (w = node->ni_waiters; w != NULL; w = w->next) {
+        if (!w->got && iw_pubkey_equal(&w->key, from)) {
+            size_t n = len < w->cap ? len : w->cap;
+            memcpy(w->buf, body, n);
+            w->len = n;
+            w->got = 1;
+            iw_queue_push(w->signal, iw_msg_new(0, NULL, 0, NULL));
+            break;
+        }
+    }
+    iw_mutex_unlock(node->ni_lock);
+}
+
+static void *proto_pump_worker(void *argument)
+{
+    ygg_node *node = (ygg_node *)argument;
+    uint8_t buf[NODE_PACKET_CAPACITY];
+    while (!node->stopping && !iw_sessionconn_is_closed(node->sessions)) {
+        iw_pubkey from;
+        int n = iw_sessionconn_read_from_ex(node->sessions, buf, sizeof buf,
+                                            &from, 200u);
+        if (n == -IW_ERR_TIMEOUT)
+            continue;
+        if (n < 0)
+            break;
+        if (n >= 1 && buf[0] == NODE_SESSION_PACKET_IPV6) {
+            /* frame copy: type(1) + payload + source key(32) */
+            uint8_t *copy = (uint8_t *)malloc((size_t)n + 32u);
+            if (copy != NULL) {
+                memcpy(copy, buf, (size_t)n);
+                memcpy(copy + n, from.b, 32);
+                iw_queue_push(node->rx_queue,
+                              iw_msg_new(0, copy, (size_t)n + 32u, free));
+            }
+        } else if (n >= 2 && buf[0] == NODE_SESSION_PACKET_PROTO) {
+            if (buf[1] == NODE_PROTO_NODEINFO_REQUEST) {
+                const char *json = node->nodeinfo_json != NULL ?
+                                   node->nodeinfo_json : "null";
+                size_t jl = strlen(json);
+                uint8_t *resp = (uint8_t *)malloc(2u + jl);
+                if (resp != NULL) {
+                    resp[0] = NODE_SESSION_PACKET_PROTO;
+                    resp[1] = NODE_PROTO_NODEINFO_RESPONSE;
+                    memcpy(resp + 2u, json, jl);
+                    (void)iw_sessionconn_write_to(node->sessions, resp,
+                                                   2u + jl, &from);
+                    free(resp);
+                }
+            } else if (buf[1] == NODE_PROTO_NODEINFO_RESPONSE) {
+                ni_deliver(node, &from, (const char *)buf + 2, (size_t)n - 2u);
+            }
+        }
+    }
+    return NULL;
+}
+
+int ygg_node_nodeinfo_local(ygg_node *node, char *buf, size_t cap)
+{
+    size_t len;
+    if (node == NULL || buf == NULL || cap == 0 ||
+        node->nodeinfo_json == NULL)
+        return -1;
+    len = strlen(node->nodeinfo_json);
+    if (len + 1u > cap)
+        return -1;
+    memcpy(buf, node->nodeinfo_json, len + 1u);
+    return (int)len;
+}
+
+int ygg_node_nodeinfo_request(ygg_node *node, const uint8_t key[32],
+                              char *buf, size_t cap, uint64_t timeout_ms)
+{
+    ni_waiter waiter;
+    uint8_t request[2];
+    int result = -1;
+    if (node == NULL || key == NULL || buf == NULL || cap == 0)
+        return -1;
+    memset(&waiter, 0, sizeof waiter);
+    memcpy(waiter.key.b, key, sizeof waiter.key.b);
+    waiter.buf = buf;
+    waiter.cap = cap;
+    waiter.signal = iw_queue_create();
+    if (waiter.signal == NULL)
+        return -1;
+    iw_mutex_lock(node->ni_lock);
+    waiter.next = node->ni_waiters;
+    node->ni_waiters = &waiter;
+    iw_mutex_unlock(node->ni_lock);
+    request[0] = NODE_SESSION_PACKET_PROTO;
+    request[1] = NODE_PROTO_NODEINFO_REQUEST;
+    if (iw_sessionconn_write_to(node->sessions, request, sizeof request,
+                                &waiter.key) != (int)sizeof request) {
+        result = -1;
+    } else {
+        iw_msg *m = iw_queue_pop_timeout(waiter.signal, timeout_ms);
+        if (m != NULL) {
+            iw_msg_free(m);
+            result = waiter.got ? 0 : 1;
+        } else {
+            result = 1; /* timed out waiting for response */
+        }
+    }
+    iw_mutex_lock(node->ni_lock);
+    {
+        ni_waiter **it;
+        for (it = &node->ni_waiters; *it != NULL; it = &(*it)->next) {
+            if (*it == &waiter) {
+                *it = waiter.next;
+                break;
+            }
+        }
+    }
+    iw_mutex_unlock(node->ni_lock);
+    iw_queue_close(waiter.signal);
+    iw_queue_destroy(waiter.signal);
+    return result;
+}
+
 static int start_worker(ygg_node *owner, void *(*function)(void *),
                         void *argument, worker_kind kind)
 {
@@ -474,6 +729,7 @@ static void *peer_worker(void *argument)
     char key_hex[65];
     iw_addr key_address;
     int result;
+    link_record *rec;
     free(context);
     if (!complete_peer_handshake(owner, connection, &endpoint, 1,
                                  &peer_key, &priority)) {
@@ -482,8 +738,26 @@ static void *peer_worker(void *argument)
     }
     iw_pubkey_to_addr(&peer_key, &key_address);
     iw_addr_hex(&key_address, key_hex);
+    /* Register the accepted link (uri = tcp://<remote-addr>, like Go). */
+    {
+        char uri[256];
+        uint32_t ip = 0;
+        uint16_t port = 0;
+        uri[0] = '\0';
+        if (iw_tcp_conn_peer_addr(connection, &ip, &port) == 0)
+            snprintf(uri, sizeof uri, "tcp://%u.%u.%u.%u:%u",
+                     (unsigned)((ip >> 24) & 255u),
+                     (unsigned)((ip >> 16) & 255u),
+                     (unsigned)((ip >> 8) & 255u),
+                     (unsigned)(ip & 255u), (unsigned)port);
+        rec = link_add(owner, uri, NULL, 1, 0);
+        if (rec != NULL)
+            link_set_up(rec, connection);
+    }
     result = iw_packetconn_handle_conn(owner->packetconn, &peer_key,
                                        connection, priority);
+    if (rec != NULL)
+        link_forget(owner, rec);
     if (!owner->stopping)
         fprintf(stderr, "inbound Ironwood peer session ended key=%s (%d)\n",
                 key_hex, result);
@@ -519,36 +793,58 @@ static void wait_before_retry(ygg_node *owner, uint32_t milliseconds)
     }
 }
 
-static void *dial_peer_worker(void *argument)
+static void link_format_hostport(const peer_endpoint *endpoint, char *out,
+                                 size_t cap)
 {
-    dial_worker_context *context = (dial_worker_context *)argument;
-    ygg_node *owner = context->owner;
-    peer_endpoint endpoint = context->endpoint;
+    snprintf(out, cap, "%u.%u.%u.%u:%u",
+             (unsigned)((endpoint->ipv4_host_order >> 24) & 255u),
+             (unsigned)((endpoint->ipv4_host_order >> 16) & 255u),
+             (unsigned)((endpoint->ipv4_host_order >> 8) & 255u),
+             (unsigned)(endpoint->ipv4_host_order & 255u),
+             (unsigned)endpoint->port);
+}
+
+static void *dial_record_worker(void *argument)
+{
+    link_record *rec = (link_record *)argument;
+    ygg_node *owner = rec->owner;
+    peer_endpoint endpoint = rec->endpoint;
     uint32_t backoff_ms = 2000u;
-    free(context);
-    while (!owner->stopping && !iw_packetconn_is_closed(owner->packetconn)) {
+    char hostport[64];
+    char message[192];
+    link_format_hostport(&endpoint, hostport, sizeof hostport);
+    while (!owner->stopping && rec->want &&
+           !iw_packetconn_is_closed(owner->packetconn)) {
         iw_conn *connection = NULL;
         iw_pubkey peer_key;
         uint8_t priority = 0;
         int session_result;
+        if (!rec->has_endpoint) {
+            /* URI accepted but not dialable: keep the record, retry slowly. */
+            wait_before_retry(owner, 20000u);
+            continue;
+        }
         if (iw_tcp_connect(endpoint.ipv4_host_order, endpoint.port,
                            &connection) != 0) {
-            fprintf(stderr, "peer TCP connect failed: %u.%u.%u.%u:%u\n",
-                    (unsigned)((endpoint.ipv4_host_order >> 24) & 255u),
-                    (unsigned)((endpoint.ipv4_host_order >> 16) & 255u),
-                    (unsigned)((endpoint.ipv4_host_order >> 8) & 255u),
-                    (unsigned)(endpoint.ipv4_host_order & 255u),
-                    (unsigned)endpoint.port);
+            snprintf(message, sizeof message,
+                     "dial tcp %s: connect failed", hostport);
+            link_set_error(rec, message);
+            fprintf(stderr, "peer TCP connect failed: %s\n", hostport);
         } else if (owner->stopping) {
             close_connection(connection);
             break;
         } else if (!complete_peer_handshake(owner, connection, &endpoint, 0,
                                             &peer_key, &priority)) {
+            snprintf(message, sizeof message,
+                     "dial tcp %s: link handshake failed", hostport);
+            link_set_error(rec, message);
             close_connection(connection);
         } else {
+            link_set_up(rec, connection);
             session_result = iw_packetconn_handle_conn(owner->packetconn,
                                                        &peer_key, connection,
                                                        priority);
+            link_set_down(rec);
             if (owner->stopping ||
                 iw_packetconn_is_closed(owner->packetconn))
                 break;
@@ -653,6 +949,14 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
         return YGG_NODE_ERR_NOMEM;
     }
     owner->config = config;
+    owner->links_lock = iw_mutex_create();
+    owner->ni_lock = iw_mutex_create();
+    owner->rx_queue = iw_queue_create();
+    if (owner->links_lock == NULL || owner->ni_lock == NULL ||
+        owner->rx_queue == NULL) {
+        set_error(error, "node", "could not create node service locks");
+        goto fail;
+    }
     for (i = 0; i < config->allowed_public_keys.count; i++) {
         iw_pubkey allowed;
         if (!parse_public_key(config->allowed_public_keys.items[i], &allowed)) {
@@ -712,6 +1016,38 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                     goto fail;
                 }
                 peer_index++;
+            }
+        }
+    }
+    {
+        /* Mirror every configured peer into the admin link registry. */
+        size_t peer_index = 0;
+        for (i = 0; i < config->peers.count; i++, peer_index++) {
+            link_record *rec = link_add(owner, config->peers.items[i], NULL,
+                                        0, 1);
+            if (rec == NULL) {
+                set_error(error, "Peers", "out of memory for link registry");
+                goto fail;
+            }
+            rec->endpoint = owner->peers[peer_index];
+            rec->has_endpoint = 1;
+        }
+        for (i = 0; i < config->interface_peers_count; i++) {
+            size_t j;
+            const ygg_config_string_list *list =
+                &config->interface_peers[i].peers;
+            for (j = 0; j < list->count; j++, peer_index++) {
+                link_record *rec = link_add(owner, list->items[j],
+                                            config->interface_peers[i]
+                                                .interface_name,
+                                            0, 1);
+                if (rec == NULL) {
+                    set_error(error, "InterfacePeers",
+                              "out of memory for link registry");
+                    goto fail;
+                }
+                rec->endpoint = owner->peers[peer_index];
+                rec->has_endpoint = 1;
             }
         }
     }
@@ -833,6 +1169,10 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
         set_error(error, "node", "could not create worker lock");
         goto fail;
     }
+    if (nodeinfo_build(owner) != 0) {
+        set_error(error, "NodeInfo", "could not serialize NodeInfo");
+        goto fail;
+    }
     *node_out = owner;
     return YGG_NODE_OK;
 
@@ -872,20 +1212,21 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
             return YGG_NODE_ERR_RUNTIME;
         }
     }
-    for (i = 0; i < node->peer_count; i++) {
-        dial_worker_context *context =
-            (dial_worker_context *)calloc(1, sizeof *context);
-        if (context == NULL) {
-            set_error(error, "Peers", "out of memory starting peer dialer");
-            return YGG_NODE_ERR_NOMEM;
+    {
+        link_record *rec;
+        for (rec = node->links; rec != NULL; rec = rec->next) {
+            if (!rec->configured || rec->inbound)
+                continue;
+            if (!start_worker(node, dial_record_worker, rec, WORKER_DIAL)) {
+                set_error(error, "Peers", "could not start peer dialer");
+                return YGG_NODE_ERR_RUNTIME;
+            }
         }
-        context->owner = node;
-        context->endpoint = node->peers[i];
-        if (!start_worker(node, dial_peer_worker, context, WORKER_DIAL)) {
-            free(context);
-            set_error(error, "Peers", "could not start peer dialer");
-            return YGG_NODE_ERR_RUNTIME;
-        }
+    }
+    node->proto_thread = iw_thread_create(proto_pump_worker, node);
+    if (node->proto_thread == NULL) {
+        set_error(error, "node", "could not start session protocol pump");
+        return YGG_NODE_ERR_RUNTIME;
     }
     return YGG_NODE_OK;
 }
@@ -921,6 +1262,12 @@ ygg_node_result ygg_node_stop(ygg_node *node)
         iw_sessionconn_close(node->sessions);
     if (node->packetconn != NULL)
         (void)iw_packetconn_close(node->packetconn);
+    if (node->rx_queue != NULL)
+        iw_queue_close(node->rx_queue);
+    if (node->proto_thread != NULL) {
+        iw_thread_join(node->proto_thread);
+        node->proto_thread = NULL;
+    }
     join_workers(node, WORKER_DIAL);
     join_workers(node, WORKER_PEER);
     if (node->sessions != NULL) {
@@ -939,6 +1286,25 @@ ygg_node_result ygg_node_stop(ygg_node *node)
         iw_mutex_destroy(node->worker_lock);
         node->worker_lock = NULL;
     }
+    if (node->rx_queue != NULL) {
+        iw_queue_destroy(node->rx_queue);
+        node->rx_queue = NULL;
+    }
+    while (node->links != NULL) {
+        link_record *rec = node->links;
+        node->links = rec->next;
+        free(rec);
+    }
+    if (node->links_lock != NULL) {
+        iw_mutex_destroy(node->links_lock);
+        node->links_lock = NULL;
+    }
+    if (node->ni_lock != NULL) {
+        iw_mutex_destroy(node->ni_lock);
+        node->ni_lock = NULL;
+    }
+    free(node->nodeinfo_json);
+    node->nodeinfo_json = NULL;
     free(node->listeners);
     node->listeners = NULL;
     free(node->peers);
@@ -1024,28 +1390,149 @@ int ygg_node_read_packet(ygg_node *node, uint8_t *packet, size_t capacity,
                          uint8_t from_key_out[32], uint64_t timeout_ms)
 {
     uint64_t wait = timeout_ms;
-    if (node == NULL || node->sessions == NULL || packet == NULL ||
+    if (node == NULL || node->rx_queue == NULL || packet == NULL ||
         from_key_out == NULL)
         return -2;
+    if (node->sessions == NULL && node->packetconn == NULL)
+        return -1;
     for (;;) {
-        iw_pubkey from;
-        int length = iw_sessionconn_read_from_ex(node->sessions,
-                        node->read_scratch, NODE_PACKET_CAPACITY, &from, wait);
-        if (length == -IW_ERR_TIMEOUT)
-            return 0;
-        if (length == -IW_ERR_CLOSED)
-            return -1;
-        if (length < 0)
-            return -2;
-        if (length >= 1 &&
-            node->read_scratch[0] == NODE_SESSION_PACKET_IPV6) {
-            size_t payload = (size_t)length - 1u;
-            if (payload > capacity)
-                payload = capacity;
-            memcpy(packet, node->read_scratch + 1u, payload);
-            memcpy(from_key_out, from.b, 32);
-            return (int)payload;
+        iw_msg *m = (wait == 0 && iw_queue_len(node->rx_queue) == 0) ?
+                    iw_queue_try_pop(node->rx_queue) :
+                    iw_queue_pop_timeout(node->rx_queue, wait);
+        if (m == NULL) {
+            if (node->stopping || iw_queue_is_closed(node->rx_queue))
+                return -1;
+            return 0; /* timeout */
         }
-        wait = 0; /* Skip non-IPv6 frames without blocking again. */
+        if (m->data != NULL && m->len >= 1) {
+            uint8_t *frame = (uint8_t *)m->data;
+            if (frame[0] == NODE_SESSION_PACKET_IPV6 &&
+                m->len >= 33u) {
+                size_t payload = m->len - 33u;
+                if (payload > capacity)
+                    payload = capacity;
+                memcpy(packet, frame + 1u, payload);
+                memcpy(from_key_out, frame + m->len - 32u, 32);
+                iw_msg_free(m);
+                return (int)payload;
+            }
+        }
+        iw_msg_free(m);
+        wait = 0; /* skip non-IPv6 frames without blocking again */
     }
+}
+
+/* ---- admin/state access (Admin API) ---- */
+
+struct iw_packetconn *ygg_node_packetconn(ygg_node *node)
+{
+    return node != NULL ? node->packetconn : NULL;
+}
+
+struct iw_sessionconn *ygg_node_sessions(ygg_node *node)
+{
+    return node != NULL ? node->sessions : NULL;
+}
+
+ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
+                                  const char *sintf, ygg_node_error *error)
+{
+    link_record *rec;
+    peer_endpoint parsed;
+    int has_endpoint;
+    if (node == NULL || uri == NULL) {
+        set_error(error, "uri", "invalid arguments");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    iw_mutex_lock(node->links_lock);
+    for (rec = node->links; rec != NULL; rec = rec->next) {
+        if (rec->configured && !rec->inbound && !rec->removed &&
+            strcmp(rec->uri, uri) == 0 &&
+            strcmp(rec->sintf, sintf != NULL ? sintf : "") == 0) {
+            iw_mutex_unlock(node->links_lock);
+            return YGG_NODE_OK; /* already peered: idempotent */
+        }
+    }
+    iw_mutex_unlock(node->links_lock);
+    has_endpoint = parse_peer_uri(uri, 0, &parsed);
+    rec = link_add(node, uri, sintf, 0, 1);
+    if (rec == NULL) {
+        set_error(error, "uri", "out of memory for peer link");
+        return YGG_NODE_ERR_NOMEM;
+    }
+    if (has_endpoint) {
+        rec->endpoint = parsed;
+        rec->has_endpoint = 1;
+    } else {
+        snprintf(rec->last_error, sizeof rec->last_error,
+                 "dial tcp %s: unsupported peering URI", uri);
+        rec->last_error_ms = iw_now_ms();
+    }
+    if (node->packetconn != NULL &&
+        !iw_packetconn_is_closed(node->packetconn)) {
+        if (!start_worker(node, dial_record_worker, rec, WORKER_DIAL)) {
+            set_error(error, "uri", "could not start peer dialer");
+            return YGG_NODE_ERR_RUNTIME;
+        }
+    }
+    return YGG_NODE_OK;
+}
+
+ygg_node_result ygg_node_remove_peer(ygg_node *node, const char *uri,
+                                     const char *sintf, ygg_node_error *error)
+{
+    link_record *rec;
+    const char *want_sintf = sintf != NULL ? sintf : "";
+    if (node == NULL || uri == NULL) {
+        set_error(error, "uri", "invalid arguments");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    iw_mutex_lock(node->links_lock);
+    for (rec = node->links; rec != NULL; rec = rec->next) {
+        if (rec->configured && !rec->inbound && !rec->removed &&
+            strcmp(rec->uri, uri) == 0 &&
+            strcmp(rec->sintf, want_sintf) == 0)
+            break;
+    }
+    if (rec == NULL) {
+        iw_mutex_unlock(node->links_lock);
+        set_error(error, "uri", "peer is not configured");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    rec->want = 0;
+    rec->removed = 1;
+    if (rec->conn != NULL)
+        rec->conn->ops->close(rec->conn);
+    iw_mutex_unlock(node->links_lock);
+    /* The record stays allocated until node stop so the dial worker can
+     * wind down safely; getPeers no longer reports it. */
+    return YGG_NODE_OK;
+}
+
+void ygg_node_enum_links(ygg_node *node,
+                         void (*fn)(void *ctx, const ygg_link_info *info),
+                         void *ctx)
+{
+    link_record *rec;
+    if (node == NULL || fn == NULL)
+        return;
+    iw_mutex_lock(node->links_lock);
+    for (rec = node->links; rec != NULL; rec = rec->next) {
+        ygg_link_info info;
+        if (rec->removed)
+            continue;
+        memset(&info, 0, sizeof info);
+        snprintf(info.uri, sizeof info.uri, "%s", rec->uri);
+        snprintf(info.interface_name, sizeof info.interface_name, "%s",
+                 rec->sintf);
+        info.inbound = rec->inbound;
+        info.up = rec->up;
+        info.up_since_ms = rec->up_since_ms;
+        info.conn = rec->conn;
+        snprintf(info.last_error, sizeof info.last_error, "%s",
+                 rec->last_error);
+        info.last_error_ms = rec->last_error_ms;
+        fn(ctx, &info);
+    }
+    iw_mutex_unlock(node->links_lock);
 }

@@ -63,4 +63,48 @@ int ygg_node_send_packet(ygg_node *node, const uint8_t *packet, size_t length,
 int ygg_node_read_packet(ygg_node *node, uint8_t *packet, size_t capacity,
                          uint8_t from_key_out[32], uint64_t timeout_ms);
 
+/* ---- admin/state access (Admin API) ---- */
+
+struct iw_packetconn;
+struct iw_sessionconn;
+struct iw_packetconn *ygg_node_packetconn(ygg_node *node);
+struct iw_sessionconn *ygg_node_sessions(ygg_node *node);
+
+/* Configured NodeInfo serialized as compact JSON with sorted object keys
+ * (Go map marshal). Returns the length written (excluding NUL) or -1.
+ * A null/absent NodeInfo serializes as "null", matching Go. */
+int ygg_node_nodeinfo_local(ygg_node *node, char *buf, size_t cap);
+
+/* Request NodeInfo from a remote node over the session protocol (admin
+ * getNodeInfo). 0 = ok (buf holds the raw response payload), 1 = timeout,
+ * -1 = error. */
+int ygg_node_nodeinfo_request(ygg_node *node, const uint8_t key[32],
+                              char *buf, size_t cap, uint64_t timeout_ms);
+
+/* Runtime peer management (admin addPeer/removePeer). uri is the peering
+ * URI text ("tcp://HOST:PORT[?options]"). error.message receives protocol
+ * diagnostics on failure. */
+ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
+                                  const char *sintf, ygg_node_error *error);
+ygg_node_result ygg_node_remove_peer(ygg_node *node, const char *uri,
+                                     const char *sintf, ygg_node_error *error);
+
+/* Link registry snapshot for getPeers: one entry per configured/added
+ * outbound link (up or down) plus live inbound connections. The conn token
+ * merges with ironwood peer info (iw_debug_peer.conn). */
+typedef struct ygg_link_info {
+    char uri[256];
+    char interface_name[64];
+    int inbound;
+    int up;
+    uint64_t up_since_ms;
+    const void *conn;
+    char last_error[192];
+    uint64_t last_error_ms; /* 0 = no error */
+} ygg_link_info;
+
+void ygg_node_enum_links(ygg_node *node,
+                         void (*fn)(void *ctx, const ygg_link_info *info),
+                         void *ctx);
+
 #endif /* YGGDRASIL_NODE_H */

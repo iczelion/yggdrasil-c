@@ -84,6 +84,23 @@ static const iw_conn_ops sock_ops = {
     sock_read, sock_write, sock_close, sock_destroy, sock_set_recv_timeout
 };
 
+int iw_tcp_conn_peer_addr(iw_conn *c, uint32_t *ip_host_order, uint16_t *port)
+{
+    sock_conn *sc;
+    struct sockaddr_in a;
+    int alen = (int)sizeof a;
+    if (c == NULL || c->impl == NULL)
+        return -1;
+    sc = (sock_conn *)c->impl;
+    if (getpeername(sc->s, (struct sockaddr *)&a, &alen) != 0)
+        return -1;
+    if (ip_host_order)
+        *ip_host_order = ntohl(a.sin_addr.s_addr);
+    if (port)
+        *port = ntohs(a.sin_port);
+    return 0;
+}
+
 static iw_conn *sock_wrap(SOCKET s)
 {
     sock_conn *sc = (sock_conn *)calloc(1, sizeof *sc);

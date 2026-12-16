@@ -44,6 +44,8 @@ iw_queue *iw_queue_create(void);
 void iw_queue_destroy(iw_queue *q);  /* frees pending messages, then the queue */
 void iw_queue_push(iw_queue *q, iw_msg *m);
 iw_msg *iw_queue_pop(iw_queue *q);   /* NULL when closed and empty */
+/* NULL on timeout or closed-and-empty. */
+iw_msg *iw_queue_pop_timeout(iw_queue *q, uint64_t timeout_ms);
 iw_msg *iw_queue_try_pop(iw_queue *q);
 void iw_queue_close(iw_queue *q);
 int iw_queue_is_closed(iw_queue *q);
