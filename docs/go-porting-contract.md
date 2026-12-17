@@ -75,7 +75,7 @@ Close. `WriteTo(p, addr)` — `addr` = ключ назначения; доста
 `LocalAddr()`/`PrivateKey()`/`IsClosed()`.
 
 **Опции (И-1.2.2)** — именованные функции + дефолты:
-`WithRouterRefresh(d)` (60 s), `WithRouterTimeout(d)` (2 min), `WithPeerKeepAliveDelay(d)` (1 s),
+`WithRouterRefresh(d)` (4 min), `WithRouterTimeout(d)` (5 min), `WithPeerKeepAliveDelay(d)` (1 s),
 `WithPeerTimeout(d)` (3 s), `WithPeerMaxMessageSize(n)` (1 MiB + overhead),
 `WithBloomTransform(f)` (f: ключ→ключ для Bloom; в yggdrasil = `address.bloom_xform`),
 `WithPathNotify(f)`, `WithPathTimeout(d)`, `WithPathThrottle(d)`.
