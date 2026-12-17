@@ -6,6 +6,7 @@
  * source address (tcp:// scheme; the C link transport is plain TCP). */
 #include "yggdrasil/multicast.h"
 #include "yggdrasil/blake2b.h"
+#include "yggdrasil/tls13.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_platform.h"
 
@@ -257,6 +258,7 @@ typedef struct mc_iface_state {
 
 struct ygg_multicast {
     ygg_node *node;
+    ygg_tls_config *tls_cfg;
     iw_mutex *lock;
     volatile int running;
     int wake_pipe; /* not used; recv uses socket timeouts */
@@ -576,11 +578,16 @@ static void *mc_accept_worker(void *argument)
                 connection->ops->close(connection);
             break;
         }
-        if (!ygg_node_accept_conn(m->node, connection, state->priority,
-                                  state->password, state->password_length)) {
-            if (connection != NULL)
-                connection->ops->close(connection);
+        if (m->tls_cfg != NULL) {
+            /* Go-compatible multicast listener: TLS server per connection
+             * (ygg_tls_start consumes the raw conn on every path). */
+            ygg_tls *tls = NULL;
+            if (ygg_tls_start(connection, m->tls_cfg, 0, NULL, &tls) != 0)
+                continue;
+            connection = ygg_tls_io(tls);
         }
+        (void)ygg_node_accept_conn(m->node, connection, state->priority,
+                                   state->password, state->password_length);
     }
     return NULL;
 }
@@ -803,7 +810,7 @@ static void mc_handle_beacon(ygg_multicast *m, const uint8_t *data,
             return;
         }
         *close_bracket = '\0';
-        (void)snprintf(uri, sizeof uri, "tcp://%s]:%u?key=%s&priority=%u"
+        (void)snprintf(uri, sizeof uri, "tls://%s]:%u?key=%s&priority=%u"
                                         "&password=%.*s",
                        host_part, (unsigned)beacon.port, key_hex,
                        (unsigned)state->priority,
@@ -857,6 +864,8 @@ ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,
     if (m == NULL)
         return YGG_NODE_ERR_NOMEM;
     m->node = node;
+    m->tls_cfg = ygg_tls_config_new(
+        (const iw_privkey *)config->private_key);
     m->udp = MC_BAD_SOCK;
     m->lock = iw_mutex_create();
     for (i = 0; i < config->multicast_interfaces_count &&
@@ -942,6 +951,8 @@ void ygg_multicast_destroy(ygg_multicast *m)
     if (m == NULL)
         return;
     ygg_multicast_stop(m);
+    ygg_tls_config_free(m->tls_cfg);
+    m->tls_cfg = NULL;
     for (i = 0; i < m->config_count; i++)
         free(m->configs[i].pattern);
     if (m->lock != NULL)

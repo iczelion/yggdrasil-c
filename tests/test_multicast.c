@@ -129,6 +129,34 @@ static void test_beacon_hash(void)
     check(ygg_blake2b512(other, pubkey, 32, NULL, 0) == 0,
           "blake2b unkeyed pubkey");
     check(memcmp(out, other, 64) == 0, "empty password = unkeyed hash");
+    /* Go golden vectors (multicast.go): blake2b.New512([]byte(password))
+     * then hasher.Write(pubkey) then hasher.Sum(nil), pubkey = 0x00..0x1f. */
+    {
+        static const char kempty[] =
+            "5c52920a7263e39d57920ca0cb752ac6d79a04fef8a7a216a1ecb7115c"
+            "e06d89fd7d735bd6f4272555dba22c2d1c96e6352322c62c5630fde0f4"
+            "777a76c3de2c";
+        static const char ksecret[] =
+            "af475c3b6d03e3797c6b30dba451c58572647ae9f72c1589dbc81bac8d"
+            "dfb853b479e2cea199cde323c59659a4df01d91e33d9db7ee7243275b6"
+            "f049ac299212";
+        static const char hexdigits[] = "0123456789abcdef";
+        char got[129];
+        size_t k;
+        ygg_multicast_beacon_hash(out, pubkey, "", 0);
+        for (k = 0; k < 64; k++) {
+            got[2 * k] = hexdigits[out[k] >> 4];
+            got[2 * k + 1] = hexdigits[out[k] & 15];
+        }
+        got[128] = 0;
+        check(strcmp(got, kempty) == 0, "empty password matches Go vector");
+        ygg_multicast_beacon_hash(out, pubkey, "secret", 6);
+        for (k = 0; k < 64; k++) {
+            got[2 * k] = hexdigits[out[k] >> 4];
+            got[2 * k + 1] = hexdigits[out[k] & 15];
+        }
+        check(strcmp(got, ksecret) == 0, "password hash matches Go vector");
+    }
 }
 
 static void test_matcher(void)

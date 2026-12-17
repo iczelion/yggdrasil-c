@@ -7,6 +7,7 @@
 #include "yggdrasil/config.h"
 #include "yggdrasil/admin.h"
 #include "yggdrasil/node.h"
+#include "yggdrasil/multicast.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_types.h"
 
@@ -42,6 +43,7 @@ typedef struct local_parts {
 
 static yggstack *g_stack;
 static ygg_admin_server *g_admin;
+static ygg_multicast *g_multicast;
 
 static void request_stop(int signal_number)
 {
@@ -483,6 +485,20 @@ int main(int argc, char **argv)
         exit_code = 1;
         goto cleanup;
     }
+    if (config.multicast_interfaces_count > 0) {
+        ygg_node_error mcast_error;
+        if (ygg_multicast_start(yggstack_get_node(g_stack), &config,
+                                &g_multicast, &mcast_error) != YGG_NODE_OK) {
+            fprintf(stderr, "multicast error %s: %s\n",
+                    mcast_error.field, mcast_error.message);
+            g_multicast = NULL;
+        } else {
+            fprintf(stderr,
+                    "multicast discovery active (tls:// autoping, "
+                    "%u interface rule(s))\n",
+                    (unsigned int)config.multicast_interfaces_count);
+        }
+    }
 
     ygg_addr_format(yggstack_address(g_stack), address_text);
     iw_pubkey_to_addr((const iw_pubkey *)yggstack_public_key(g_stack),
@@ -578,6 +594,8 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    ygg_multicast_destroy(g_multicast);
+    g_multicast = NULL;
     ygg_admin_server_stop(g_admin);
     g_admin = NULL;
     if (g_stack != NULL) {
