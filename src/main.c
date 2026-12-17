@@ -5,6 +5,7 @@
 #include "yggdrasil/admin.h"
 #include "yggdrasil/addr.h"
 #include "yggdrasil/hostudp.h"
+#include "yggdrasil/multicast.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 static ygg_node *g_node;
 static ygg_admin_server *g_admin;
 static ygg_hostudp *g_hostudp;
+static ygg_multicast *g_multicast;
 static char g_hostudp_host[64];
 static unsigned int g_hostudp_port;
 
@@ -178,6 +180,14 @@ int main(int argc, char **argv)
                         "datagram; empty datagram attaches the host app)\n",
                 g_hostudp_host, (unsigned int)ygg_hostudp_port(g_hostudp));
     }
+    if (config.multicast_interfaces_count > 0) {
+        if (ygg_multicast_start(g_node, &config, &g_multicast,
+                                &node_error) != YGG_NODE_OK) {
+            fprintf(stderr, "multicast error %s: %s\n",
+                    node_error.field, node_error.message);
+            g_multicast = NULL;
+        }
+    }
 
     ygg_addr_format(ygg_node_address(g_node), address_text);
     iw_pubkey_to_addr(ygg_node_public_key(g_node), &public_key_address);
@@ -225,6 +235,8 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    ygg_multicast_destroy(g_multicast);
+    g_multicast = NULL;
     ygg_hostudp_destroy(g_hostudp);
     g_hostudp = NULL;
     ygg_admin_server_stop(g_admin);

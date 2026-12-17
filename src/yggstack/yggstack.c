@@ -10,6 +10,7 @@
 #include "yggdrasil/netif.h"
 #include "yggdrasil/node.h"
 #include "yggdrasil/ip6.h"
+#include "yggdrasil/multicast.h"
 #include "ironwood/iw_platform.h"
 
 #include <stdio.h>
@@ -19,6 +20,7 @@
 struct yggstack {
     const ygg_config *config;
     ygg_node *node;
+    ygg_multicast *multicast;
     ygg_netif *netif;
     ygg_tcp_stack *tcp_stack;
     ygg_event_loop *event_loop;
@@ -313,6 +315,14 @@ yggstack_result yggstack_start(yggstack *stack, yggstack_error *error)
         set_error(error, node_error.field, node_error.message);
         return YGGSTACK_ERR_RUNTIME;
     }
+    if (stack->config->multicast_interfaces_count > 0) {
+        if (ygg_multicast_start(stack->node, stack->config, &stack->multicast,
+                                &node_error) != YGG_NODE_OK) {
+            fprintf(stderr, "multicast error %s: %s\n", node_error.field,
+                    node_error.message);
+            stack->multicast = NULL;
+        }
+    }
     if (ygg_tcp_forward_count(stack->forwards) != 0 &&
         !ygg_tcp_forward_start(stack->forwards)) {
         set_error(error, "forwards", "could not bind TCP forward listeners");
@@ -396,6 +406,8 @@ yggstack_result yggstack_stop(yggstack *stack)
         ygg_event_loop_destroy(stack->event_loop);
         stack->event_loop = NULL;
     }
+    ygg_multicast_destroy(stack->multicast);
+    stack->multicast = NULL;
     if (stack->node != NULL)
         (void)ygg_node_stop(stack->node);
     if (stack->tcp_stack != NULL) {

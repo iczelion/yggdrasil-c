@@ -83,9 +83,20 @@ ironwood / yggstack-go 1.0.7). Сверка выполнена 2026-12-17 по �
   (200::/7), AddrForKey/GetKey(partial)/IsValid; `netif.c` + `keystore.c` —
   keystore-таблица, pending-очередь до lookup, MTU. Tests: `test_addr.c`,
   `test_netif.c`, `test_ip6.c`.
-- [ ] **B11. multicast** (Я-2.8): отсутствует (проба `ff02` — 0 совпадений);
-  `cmd_get_multicast` в admin — заглушка с пустым массивом. Формат
-  объявления и группа `[ff02::114]:9001` — см. контракт §2.8 (гэп 5).
+- [x] **B11. multicast** (Я-2.8): `src/ygg/multicast.c` — группа
+  `[ff02::114]:9001`, бикон = u16 major(0)|u16 minor(5)|pubkey[32]|u16
+  port|u16 hashLen|hash, hash = BLAKE2b-512(key=password, msg=pubkey),
+  фильтр версий/self, скан интерфейсов (regex-подмножество `^ $ . * + ?
+  [..]`), announce-темп как в Go (1–2 c, интервал до 15 c), автодозвон
+  `tcp://[fe80::x%if]:port?key=…&priority=…&password=…`; admin
+  `getmulticastinterfaces` — реальный список (name/address/beacon/listen/
+  password). Транспорт расширен до IPv6 TCP (`iw_tcp_*6`, `parse_host_port`
+  принимает `[v6%zone]:PORT`, `resolve_scope` — имя/номер интерфейса).
+  Tests: `test_multicast` (49 проверок: кодек, KAT BLAKE2b-512, матчер);
+  живой прогон на XP: два узла нашли друг друга, `getPeers` показал
+  `up:true` + Ygg-адрес + cost (Ironwood-сессия поднялась). Замечание:
+  тестируемые узлы конкурируют с админ-сокетом демона на 9001
+  (SO_REUSEADDR) — для проверок брать свободный порт.
 - [~] **B12. tun** (Я-2.9): настоящего TUN нет (wintun/tap-win — 0
   совпадений); вместо него host-UDP endpoint (`hostudp.c`, гэп 1 закрыт:
   `tests/interop_xp_host_udp_echo.bat` 30/30). Для XP это принятое
@@ -134,5 +145,5 @@ ironwood / yggstack-go 1.0.7). Сверка выполнена 2026-12-17 по �
   (2/53 в одном прогоне, стабильно 51/51 одиночно). Наблюдать.
 
 ---
-Итого сверки: **[x] 22, [~] 5, [ ] 8**. Следующие пункты для работы:
-B7/B11 (гэп 5: транспорты и multicast), C6 (гэп 2 остаток), D1–D3 (гэп 6).
+Итого сверки: **[x] 23, [~] 5, [ ] 7**. Следующие пункты для работы:
+B7 (гэп 5: TLS/QUIC/WS-носители), C6 (гэп 2 остаток), D1–D3 (гэп 6).

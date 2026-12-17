@@ -34,9 +34,24 @@ uint16_t iw_tcp_listener_port(const iw_tcp_listener *l);
 void iw_tcp_listener_close(iw_tcp_listener *l);
 int iw_tcp_connect(uint32_t ip_host_order, uint16_t port, iw_conn **out);
 /* Remote address of an accepted/connected TCP conn (host-order IPv4).
- * 0 ok, -1 error. */
+ * 0 ok, -1 error (including non-IPv4 peers). */
 int iw_tcp_conn_peer_addr(iw_conn *c, uint32_t *ip_host_order,
                           uint16_t *port);
+
+/* IPv6-aware TCP (link-local peers for multicast discovery). addr16 is the
+ * network-order IPv6 address; scope_id is the interface index for
+ * link-local addresses (0 otherwise). */
+int iw_tcp_listen6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
+                   iw_tcp_listener **out);
+int iw_tcp_connect6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
+                    iw_conn **out);
+/* Remote address of a TCP conn of either family. *is_v6 is set to 1 for
+ * IPv6 (addr16 = 16 network-order bytes, scope_id = peer zone) or 0 for
+ * IPv4 (addr16[0..3] = the four octets a.b.c.d, scope_id = 0).
+ * 0 ok, -1 error. */
+int iw_tcp_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                           uint32_t *scope_id, uint16_t *port);
+
 #ifndef _WIN32
 /* Wrap an existing stream socket (e.g. a unix-socket accept). 0 ok. */
 int iw_socket_wrap_fd(int fd, iw_conn **out);

@@ -5,6 +5,7 @@
 #include "yggdrasil/json.h"
 #include "yggdrasil/addr.h"
 #include "yggdrasil/hjson.h"
+#include "yggdrasil/multicast.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_core.h"
 #include "ironwood/iw_debug.h"
@@ -718,13 +719,28 @@ static int cmd_get_tun(ygg_admin_server *srv, const ygg_json_val *args,
 static int cmd_get_multicast(ygg_admin_server *srv, const ygg_json_val *args,
                              ygg_json_writer *res, char *err, size_t errcap)
 {
+    /* Go multicast.admin: [{name, address, beacon, listen, password}]
+     * sorted by name; address is the listener addr or "-". */
+    ygg_multicast_ifstate states[32];
+    size_t count, i;
     (void)srv;
     (void)args;
     (void)err;
     (void)errcap;
+    count = ygg_multicast_snapshot(ygg_multicast_active(), states,
+                                   sizeof states / sizeof states[0]);
     ygg_json_obj_begin(res);
     ygg_json_key(res, "multicast_interfaces");
     ygg_json_arr_begin(res);
+    for (i = 0; i < count; i++) {
+        ygg_json_obj_begin(res);
+        ygg_json_kv_str(res, "name", states[i].name);
+        ygg_json_kv_str(res, "address", states[i].address);
+        ygg_json_kv_bool(res, "beacon", states[i].beacon);
+        ygg_json_kv_bool(res, "listen", states[i].listen);
+        ygg_json_kv_bool(res, "password", states[i].password);
+        ygg_json_obj_end(res);
+    }
     ygg_json_arr_end(res);
     ygg_json_obj_end(res);
     return 0;

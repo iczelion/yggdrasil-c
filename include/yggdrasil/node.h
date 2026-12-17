@@ -67,6 +67,7 @@ int ygg_node_read_packet(ygg_node *node, uint8_t *packet, size_t capacity,
 
 struct iw_packetconn;
 struct iw_sessionconn;
+struct iw_conn;
 struct iw_packetconn *ygg_node_packetconn(ygg_node *node);
 struct iw_sessionconn *ygg_node_sessions(ygg_node *node);
 
@@ -81,9 +82,17 @@ int ygg_node_nodeinfo_local(ygg_node *node, char *buf, size_t cap);
 int ygg_node_nodeinfo_request(ygg_node *node, const uint8_t key[32],
                               char *buf, size_t cap, uint64_t timeout_ms);
 
+/* Hand an accepted TCP connection to the node (link handshake + Ironwood
+ * session). Used by dynamic listeners such as multicast discovery.
+ * priority/password configure the link like a ListenLocal URI. Returns 1
+ * when a peer worker owns the connection, 0 when rejected (caller closes). */
+int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
+                         uint8_t priority, const uint8_t *password,
+                         size_t password_length);
+
 /* Runtime peer management (admin addPeer/removePeer). uri is the peering
- * URI text ("tcp://HOST:PORT[?options]"). error.message receives protocol
- * diagnostics on failure. */
+ * URI text ("tcp://HOST:PORT[?options]", also "[v6addr%zone]:PORT").
+ * error.message receives protocol diagnostics on failure. */
 ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
                                   const char *sintf, ygg_node_error *error);
 ygg_node_result ygg_node_remove_peer(ygg_node *node, const char *uri,

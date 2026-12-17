@@ -1,0 +1,1030 @@
+/* yggdrasil-c: multicast peer discovery over [ff02::114]:9001.
+ * Port of yggdrasil-go v0.5.15 src/multicast (advertisement.go +
+ * multicast.go). Beacon wire format, BLAKE2b-512 keyed hash, version
+ * gates, interface selection and announce pacing follow the Go source;
+ * discovered peers are added with ygg_node_add_peer using the beacon
+ * source address (tcp:// scheme; the C link transport is plain TCP). */
+#include "yggdrasil/multicast.h"
+#include "yggdrasil/blake2b.h"
+#include "ironwood/iw_conn.h"
+#include "ironwood/iw_platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+typedef SOCKET mc_sock;
+#define MC_BAD_SOCK INVALID_SOCKET
+#else
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+typedef int mc_sock;
+#define MC_BAD_SOCK (-1)
+#endif
+
+#define MC_GROUP_PORT 9001u
+#define MC_MAX_IFACES 32u
+#define MC_MAX_CONFIGS 16u
+#define MC_RECV_BUFFER 2048u
+#define MC_ACCEPT_BACKLOG 8u
+#define MC_PASSWORD_MAX 128u
+
+static const uint8_t mc_group_addr[16] = {
+    0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x14
+};
+
+/* ---- beacon codec (advertisement.go) ---- */
+
+static unsigned int mc_get16(const uint8_t *p)
+{
+    return ((unsigned int)p[0] << 8) | (unsigned int)p[1];
+}
+
+static void mc_put16(uint8_t *p, unsigned int x)
+{
+    p[0] = (uint8_t)((x >> 8) & 255u);
+    p[1] = (uint8_t)(x & 255u);
+}
+
+int ygg_multicast_beacon_decode(const uint8_t *data, size_t length,
+                                ygg_multicast_beacon *out)
+{
+    unsigned int hash_length;
+    if (data == NULL || out == NULL ||
+        length < YGG_MULTICAST_BEACON_MIN)
+        return -1;
+    hash_length = mc_get16(data + 38);
+    if (hash_length > sizeof out->hash ||
+        length < YGG_MULTICAST_BEACON_MIN + hash_length)
+        return -1;
+    out->major = mc_get16(data);
+    out->minor = mc_get16(data + 2);
+    memcpy(out->public_key, data + 4, 32);
+    out->port = mc_get16(data + 36);
+    out->hash_length = hash_length;
+    memcpy(out->hash, data + 40, hash_length);
+    return 0;
+}
+
+size_t ygg_multicast_beacon_encode(const ygg_multicast_beacon *beacon,
+                                   uint8_t *out, size_t cap)
+{
+    size_t total;
+    if (beacon == NULL || out == NULL ||
+        beacon->hash_length > sizeof beacon->hash)
+        return 0;
+    total = YGG_MULTICAST_BEACON_MIN + beacon->hash_length;
+    if (cap < total)
+        return 0;
+    mc_put16(out, beacon->major);
+    mc_put16(out + 2, beacon->minor);
+    memcpy(out + 4, beacon->public_key, 32);
+    mc_put16(out + 36, beacon->port);
+    mc_put16(out + 38, beacon->hash_length);
+    memcpy(out + 40, beacon->hash, beacon->hash_length);
+    return total;
+}
+
+void ygg_multicast_beacon_hash(uint8_t out[64], const uint8_t public_key[32],
+                               const void *password, size_t password_length)
+{
+    memset(out, 0, 64);
+    if (password_length > YGG_BLAKE2B_MAX_KEY_SIZE) {
+        /* Go blake2b.New512 errors on keys above 64 bytes; the entry is
+         * then skipped. Keep a deterministic fallback here. */
+        return;
+    }
+    (void)ygg_blake2b512(out, public_key, 32,
+                         (const uint8_t *)password, password_length);
+}
+
+/* ---- regex-subset matcher (Go regexp subset) ---- */
+
+static const char *mc_atom_end(const char *pat)
+{
+    if (*pat == '\\')
+        return pat + (pat[1] != '\0' ? 2 : 1);
+    if (*pat == '[') {
+        const char *p = pat + 1;
+        if (*p == '^')
+            p++;
+        if (*p == ']')
+            p++;
+        while (*p != '\0' && *p != ']')
+            p++;
+        return *p == ']' ? p + 1 : p;
+    }
+    return pat + 1;
+}
+
+static int mc_atom_matches(const char *pat, char c)
+{
+    if (*pat == '.')
+        return 1;
+    if (*pat == '\\')
+        return pat[1] != '\0' && c == pat[1];
+    if (*pat == '[') {
+        const char *p = pat + 1;
+        int negated = 0, hit = 0;
+        if (*p == '^') {
+            negated = 1;
+            p++;
+        }
+        if (*p == ']') {
+            if (c == ']')
+                hit = 1;
+            p++;
+        }
+        while (*p != '\0' && *p != ']') {
+            char a = *p;
+            if (p[1] == '-' && p[2] != '\0' && p[2] != ']') {
+                if (c >= a && c <= p[2])
+                    hit = 1;
+                p += 3;
+            } else {
+                if (c == a)
+                    hit = 1;
+                p++;
+            }
+        }
+        return negated ? !hit : hit;
+    }
+    return c == *pat;
+}
+
+static int mc_match_here(const char *pat, const char *text)
+{
+    if (*pat == '\0')
+        return 1;
+    if (pat[0] == '$' && pat[1] == '\0')
+        return *text == '\0';
+    {
+        const char *end = mc_atom_end(pat);
+        char op = *end;
+        if (op == '*' || op == '+' || op == '?') {
+            const char *rest = end + 1;
+            size_t n = 0;
+            while (text[n] != '\0' && mc_atom_matches(pat, text[n]))
+                n++;
+            if (op == '+') {
+                size_t i;
+                if (n == 0)
+                    return 0;
+                for (i = n; i > 1; i--) {
+                    if (mc_match_here(rest, text + i))
+                        return 1;
+                }
+                return mc_match_here(rest, text + 1);
+            }
+            if (op == '?') {
+                if (n >= 1 && mc_match_here(rest, text + 1))
+                    return 1;
+                return mc_match_here(rest, text);
+            }
+            {
+                size_t i = n;
+                for (;;) {
+                    if (mc_match_here(rest, text + i))
+                        return 1;
+                    if (i == 0)
+                        break;
+                    i--;
+                }
+                return 0;
+            }
+        }
+        if (*text != '\0' && mc_atom_matches(pat, *text))
+            return mc_match_here(end, text + 1);
+        return 0;
+    }
+}
+
+int ygg_multicast_match(const char *pattern, const char *text)
+{
+    if (pattern == NULL || text == NULL)
+        return 0;
+    if (*pattern == '^')
+        return mc_match_here(pattern + 1, text);
+    do {
+        if (mc_match_here(pattern, text))
+            return 1;
+    } while (*text++ != '\0');
+    return 0;
+}
+
+/* ---- configuration copy ---- */
+
+typedef struct mc_config_entry {
+    char *pattern;
+    int beacon;
+    int listen;
+    uint16_t port;
+    uint8_t priority;
+    uint8_t password[MC_PASSWORD_MAX];
+    size_t password_length;
+} mc_config_entry;
+
+typedef struct mc_iface_state {
+    struct ygg_multicast *owner;
+    int active;
+    uint32_t ifindex;
+    char name[64];
+    char alt_name[64];
+    uint8_t link_local[16];
+    int beacon;
+    int listen;
+    uint16_t config_port;
+    uint8_t priority;
+    uint8_t password[MC_PASSWORD_MAX];
+    size_t password_length;
+    uint8_t hash[64];
+    iw_tcp_listener *listener;
+    uint16_t listener_port;
+    iw_thread *accept_thread;
+    volatile int accept_stop;
+    uint64_t last_send_ms;
+    uint64_t interval_ms;
+} mc_iface_state;
+
+struct ygg_multicast {
+    ygg_node *node;
+    iw_mutex *lock;
+    volatile int running;
+    int wake_pipe; /* not used; recv uses socket timeouts */
+    mc_sock udp;
+    mc_config_entry configs[MC_MAX_CONFIGS];
+    size_t config_count;
+    mc_iface_state ifaces[MC_MAX_IFACES];
+    size_t iface_count;
+    iw_thread *announce_thread;
+    iw_thread *recv_thread;
+};
+
+static ygg_multicast *g_mc_active = NULL;
+
+ygg_multicast *ygg_multicast_active(void)
+{
+    return g_mc_active;
+}
+
+/* ---- platform: UDP socket ---- */
+
+static int mc_udp_open(mc_sock *out)
+{
+    mc_sock s;
+    int one = 1;
+    struct sockaddr_in6 a;
+#ifdef _WIN32
+    if (iw_tcp_init() != 0)
+        return -1;
+    s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET)
+        return -1;
+#else
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (s < 0)
+        return -1;
+#endif
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_port = htons((unsigned short)MC_GROUP_PORT);
+    if (bind(s, (const struct sockaddr *)&a, sizeof a) != 0) {
+#ifdef _WIN32
+        closesocket(s);
+#else
+        close(s);
+#endif
+        return -1;
+    }
+    *out = s;
+    return 0;
+}
+
+static void mc_udp_close(mc_sock s)
+{
+    if (s == MC_BAD_SOCK)
+        return;
+#ifdef _WIN32
+    closesocket(s);
+#else
+    close(s);
+#endif
+}
+
+static void mc_udp_join(mc_sock s, uint32_t ifindex)
+{
+    struct ipv6_mreq mreq;
+    memset(&mreq, 0, sizeof mreq);
+    memcpy(&mreq.ipv6mr_multiaddr, mc_group_addr, 16);
+    mreq.ipv6mr_interface = ifindex;
+    (void)setsockopt(s, IPPROTO_IPV6, IPV6_JOIN_GROUP,
+                     (const char *)&mreq, sizeof mreq);
+}
+
+static int mc_udp_send(mc_sock s, uint32_t ifindex, const uint8_t *data,
+                       size_t length)
+{
+    struct sockaddr_in6 dest;
+    int n;
+    memset(&dest, 0, sizeof dest);
+    dest.sin6_family = AF_INET6;
+    dest.sin6_port = htons((unsigned short)MC_GROUP_PORT);
+    dest.sin6_scope_id = ifindex;
+    memcpy(&dest.sin6_addr, mc_group_addr, 16);
+    n = (int)sendto(s, (const char *)data, (int)length, 0,
+                    (const struct sockaddr *)&dest, sizeof dest);
+    return n == (int)length ? 0 : -1;
+}
+
+/* Timeout recv: 0 ok (sets source address/scope), 1 timeout, -1 error. */
+static int mc_udp_recv(mc_sock s, uint8_t *buf, size_t cap, size_t *length_out,
+                       uint8_t src_addr[16], uint32_t *src_scope)
+{
+    struct sockaddr_in6 src;
+    socklen_t srclen = sizeof src;
+    int n;
+#ifndef _WIN32
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 300000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#else
+    DWORD timeout = 300;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout,
+               sizeof timeout);
+#endif
+    memset(&src, 0, sizeof src);
+    n = (int)recvfrom(s, (char *)buf, (int)cap, 0,
+                      (struct sockaddr *)&src, &srclen);
+    if (n < 0)
+        return 1; /* timeout or transient error: caller re-checks state */
+    memcpy(src_addr, &src.sin6_addr, 16);
+    *src_scope = src.sin6_scope_id;
+    *length_out = (size_t)n;
+    return 0;
+}
+
+/* ---- platform: interface enumeration ---- */
+
+typedef struct mc_iface_probe {
+    uint32_t ifindex;
+    char name[64];
+    char alt_name[64];
+    uint8_t link_local[16];
+    int up;
+    int multicast;
+    int point_to_point;
+} mc_iface_probe;
+
+#ifdef _WIN32
+
+static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
+{
+    ULONG size = 15000;
+    PIP_ADAPTER_ADDRESSES addrs = NULL;
+    PIP_ADAPTER_ADDRESSES cur;
+    size_t count = 0;
+    DWORD ret;
+    for (;;) {
+        addrs = (PIP_ADAPTER_ADDRESSES)malloc(size);
+        if (addrs == NULL)
+            return -1;
+        ret = GetAdaptersAddresses(AF_UNSPEC,
+                                   GAA_FLAG_SKIP_ANYCAST |
+                                   GAA_FLAG_SKIP_MULTICAST |
+                                   GAA_FLAG_SKIP_DNS_SERVER,
+                                   NULL, addrs, &size);
+        if (ret != ERROR_BUFFER_OVERFLOW)
+            break;
+        free(addrs);
+        addrs = NULL;
+    }
+    if (ret != NO_ERROR) {
+        free(addrs);
+        return -1;
+    }
+    for (cur = addrs; cur != NULL && count < cap; cur = cur->Next) {
+        PIP_ADAPTER_UNICAST_ADDRESS uni;
+        mc_iface_probe *probe;
+        int found = 0;
+        if (cur->IfType == IF_TYPE_PPP || cur->IfType == IF_TYPE_SLIP ||
+            cur->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+            cur->IfType == IF_TYPE_TUNNEL)
+            continue;
+        if (cur->OperStatus != IfOperStatusUp)
+            continue;
+        probe = &out[count];
+        memset(probe, 0, sizeof *probe);
+        probe->ifindex = (uint32_t)cur->Ipv6IfIndex != 0
+                             ? (uint32_t)cur->Ipv6IfIndex
+                             : (uint32_t)cur->IfIndex;
+        probe->up = 1;
+        probe->multicast = 1;
+        probe->point_to_point = 0;
+        if (cur->FriendlyName != NULL)
+            (void)WideCharToMultiByte(CP_ACP, 0, cur->FriendlyName, -1,
+                                      probe->name, (int)sizeof probe->name,
+                                      NULL, NULL);
+        if (cur->AdapterName != NULL)
+            (void)snprintf(probe->alt_name, sizeof probe->alt_name, "%s",
+                           (const char *)cur->AdapterName);
+        for (uni = cur->FirstUnicastAddress; uni != NULL; uni = uni->Next) {
+            const struct sockaddr_in6 *sa;
+            if (uni->Address.lpSockaddr == NULL ||
+                uni->Address.lpSockaddr->sa_family != AF_INET6)
+                continue;
+            sa = (const struct sockaddr_in6 *)uni->Address.lpSockaddr;
+            if (IN6_IS_ADDR_LINKLOCAL(&sa->sin6_addr)) {
+                memcpy(probe->link_local, &sa->sin6_addr, 16);
+                found = 1;
+                break;
+            }
+        }
+        if (found)
+            count++;
+    }
+    free(addrs);
+    *count_out = count;
+    return 0;
+}
+
+#else /* POSIX */
+
+static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
+{
+    struct ifaddrs *list = NULL, *cur;
+    size_t count = 0;
+    if (getifaddrs(&list) != 0)
+        return -1;
+    for (cur = list; cur != NULL && count < cap; cur = cur->ifa_next) {
+        const struct sockaddr_in6 *sa;
+        mc_iface_probe *probe = NULL;
+        size_t i;
+        if (cur->ifa_addr == NULL ||
+            cur->ifa_addr->sa_family != AF_INET6)
+            continue;
+        sa = (const struct sockaddr_in6 *)cur->ifa_addr;
+        if (!IN6_IS_ADDR_LINKLOCAL(&sa->sin6_addr))
+            continue;
+        if ((cur->ifa_flags & IFF_UP) == 0 ||
+            (cur->ifa_flags & IFF_MULTICAST) == 0 ||
+            (cur->ifa_flags & IFF_LOOPBACK) != 0 ||
+            (cur->ifa_flags & IFF_POINTOPOINT) != 0)
+            continue;
+        for (i = 0; i < count; i++) {
+            if (strcmp(out[i].name, cur->ifa_name) == 0) {
+                probe = &out[i];
+                break;
+            }
+        }
+        if (probe == NULL) {
+            probe = &out[count];
+            memset(probe, 0, sizeof *probe);
+            probe->ifindex = (uint32_t)if_nametoindex(cur->ifa_name);
+            (void)snprintf(probe->name, sizeof probe->name, "%s",
+                           cur->ifa_name);
+            (void)snprintf(probe->alt_name, sizeof probe->alt_name, "%s",
+                           cur->ifa_name);
+            probe->up = 1;
+            probe->multicast = 1;
+            count++;
+        }
+        memcpy(probe->link_local, &sa->sin6_addr, 16);
+    }
+    freeifaddrs(list);
+    *count_out = count;
+    return 0;
+}
+
+#endif
+
+/* ---- internal helpers ---- */
+
+static void mc_hex_encode(const uint8_t *in, size_t length, char *out)
+{
+    static const char digits[] = "0123456789abcdef";
+    size_t i;
+    for (i = 0; i < length; i++) {
+        out[i * 2] = digits[(in[i] >> 4) & 15];
+        out[i * 2 + 1] = digits[in[i] & 15];
+    }
+    out[length * 2] = '\0';
+}
+
+static void mc_format_addr6(const uint8_t addr[16], uint32_t scope,
+                            char *out, size_t cap)
+{
+    struct sockaddr_in6 sa;
+    char host[64];
+    char service[16];
+    int ret;
+    memset(&sa, 0, sizeof sa);
+    sa.sin6_family = AF_INET6;
+    sa.sin6_scope_id = scope;
+    memcpy(&sa.sin6_addr, addr, 16);
+    ret = getnameinfo((const struct sockaddr *)&sa, (socklen_t)sizeof sa, host,
+                      (socklen_t)sizeof host, service, (socklen_t)sizeof service,
+                      NI_NUMERICHOST | NI_NUMERICSERV);
+    if (ret != 0) {
+        (void)snprintf(out, cap, "-");
+        return;
+    }
+    (void)snprintf(out, cap, "[%s]:%s", host, service);
+}
+
+static void mc_stop_listener(mc_iface_state *state)
+{
+    if (state->accept_thread != NULL) {
+        state->accept_stop = 1;
+        if (state->listener != NULL)
+            iw_tcp_listener_close(state->listener);
+        (void)iw_thread_join(state->accept_thread);
+        state->accept_thread = NULL;
+        state->listener = NULL;
+    } else if (state->listener != NULL) {
+        iw_tcp_listener_close(state->listener);
+        state->listener = NULL;
+    }
+    state->listener_port = 0;
+}
+
+static void *mc_accept_worker(void *argument)
+{
+    mc_iface_state *state = (mc_iface_state *)argument;
+    ygg_multicast *m = state->owner;
+    while (m != NULL && m->running && !state->accept_stop) {
+        iw_conn *connection = NULL;
+        if (state->listener == NULL ||
+            iw_tcp_accept(state->listener, &connection) != 0) {
+            if (state->accept_stop || m == NULL || !m->running)
+                break;
+            iw_sleep_ms(50);
+            continue;
+        }
+        if (m == NULL || !m->running || state->accept_stop) {
+            if (connection != NULL)
+                connection->ops->close(connection);
+            break;
+        }
+        if (!ygg_node_accept_conn(m->node, connection, state->priority,
+                                  state->password, state->password_length)) {
+            if (connection != NULL)
+                connection->ops->close(connection);
+        }
+    }
+    return NULL;
+}
+
+static void mc_ensure_listener(ygg_multicast *m, mc_iface_state *state)
+{
+    (void)m;
+    if (!state->beacon || state->listener != NULL)
+        return;
+    if (iw_tcp_listen6(state->link_local, state->ifindex, state->config_port,
+                       &state->listener) != 0) {
+        fprintf(stderr, "multicast: no TCP listener on %s\n", state->name);
+        return;
+    }
+    state->listener_port = iw_tcp_listener_port(state->listener);
+    state->accept_stop = 0;
+    state->accept_thread = iw_thread_create(mc_accept_worker, state);
+    if (state->accept_thread == NULL) {
+        iw_tcp_listener_close(state->listener);
+        state->listener = NULL;
+        state->listener_port = 0;
+    }
+}
+
+static int mc_config_matches(const mc_config_entry *entry, const char *name,
+                             const char *alt_name)
+{
+    if (ygg_multicast_match(entry->pattern, name))
+        return 1;
+    if (alt_name != NULL && alt_name[0] != '\0' &&
+        ygg_multicast_match(entry->pattern, alt_name))
+        return 1;
+    return 0;
+}
+
+/* Rebuild the active interface set (Go _updateInterfaces). */
+static void mc_rescan(ygg_multicast *m)
+{
+    mc_iface_probe probes[MC_MAX_IFACES];
+    size_t probe_count = 0;
+    size_t i, j;
+    int seen[MC_MAX_IFACES];
+    if (mc_enum_ifaces(probes, MC_MAX_IFACES, &probe_count) != 0)
+        return;
+    for (i = 0; i < m->iface_count; i++)
+        seen[i] = 0;
+    for (i = 0; i < probe_count; i++) {
+        const mc_config_entry *match = NULL;
+        mc_iface_state *state = NULL;
+        for (j = 0; j < m->config_count; j++) {
+            if (!m->configs[j].beacon && !m->configs[j].listen)
+                continue;
+            if (mc_config_matches(&m->configs[j], probes[i].name,
+                                  probes[i].alt_name)) {
+                match = &m->configs[j];
+                break;
+            }
+        }
+        if (match == NULL)
+            continue;
+        for (j = 0; j < m->iface_count; j++) {
+            if (m->ifaces[j].active && m->ifaces[j].ifindex == probes[i].ifindex) {
+                state = &m->ifaces[j];
+                break;
+            }
+        }
+        if (state == NULL) {
+            for (j = 0; j < m->iface_count; j++) {
+                if (!m->ifaces[j].active) {
+                    state = &m->ifaces[j];
+                    memset(state, 0, sizeof *state);
+                    state->owner = m;
+                    state->active = 1;
+                    state->ifindex = probes[i].ifindex;
+                    break;
+                }
+            }
+        }
+        if (state == NULL) {
+            if (m->iface_count >= MC_MAX_IFACES)
+                continue;
+            state = &m->ifaces[m->iface_count++];
+            memset(state, 0, sizeof *state);
+            state->owner = m;
+            state->active = 1;
+            state->ifindex = probes[i].ifindex;
+        }
+        (void)snprintf(state->name, sizeof state->name, "%s", probes[i].name);
+        (void)snprintf(state->alt_name, sizeof state->alt_name, "%s",
+                       probes[i].alt_name);
+        memcpy(state->link_local, probes[i].link_local, 16);
+        state->beacon = match->beacon;
+        state->listen = match->listen;
+        state->config_port = match->port;
+        state->priority = match->priority;
+        memcpy(state->password, match->password, match->password_length);
+        state->password_length = match->password_length;
+        ygg_multicast_beacon_hash(state->hash,
+                                  (const uint8_t *)ygg_node_public_key(m->node)->b,
+                                  state->password, state->password_length);
+        for (j = 0; j < m->iface_count; j++) {
+            if (&m->ifaces[j] == state) {
+                seen[j] = 1;
+                break;
+            }
+        }
+    }
+    /* stop listeners for interfaces that disappeared */
+    for (i = 0; i < m->iface_count; i++) {
+        if (m->ifaces[i].active && !seen[i]) {
+            mc_stop_listener(&m->ifaces[i]);
+            m->ifaces[i].active = 0;
+        }
+    }
+    for (i = 0; i < m->iface_count; i++) {
+        if (m->ifaces[i].active && m->ifaces[i].listen)
+            mc_udp_join(m->udp, m->ifaces[i].ifindex);
+    }
+}
+
+static void mc_send_beacon(ygg_multicast *m, mc_iface_state *state)
+{
+    ygg_multicast_beacon beacon;
+    uint8_t buffer[YGG_MULTICAST_BEACON_MIN + 64];
+    size_t length;
+    if (m->node == NULL)
+        return;
+    memset(&beacon, 0, sizeof beacon);
+    beacon.major = YGG_MULTICAST_VERSION_MAJOR;
+    beacon.minor = YGG_MULTICAST_VERSION_MINOR;
+    memcpy(beacon.public_key, ygg_node_public_key(m->node)->b, 32);
+    beacon.port = state->listener_port;
+    beacon.hash_length = 64;
+    memcpy(beacon.hash, state->hash, 64);
+    length = ygg_multicast_beacon_encode(&beacon, buffer, sizeof buffer);
+    if (length == 0)
+        return;
+    (void)mc_udp_send(m->udp, state->ifindex, buffer, length);
+    state->last_send_ms = iw_now_ms();
+    if (state->interval_ms < 15000u)
+        state->interval_ms += 1000u;
+}
+
+static void *mc_announce_worker(void *argument)
+{
+    ygg_multicast *m = (ygg_multicast *)argument;
+    while (m->running) {
+        size_t i;
+        uint64_t now;
+        iw_mutex_lock(m->lock);
+        mc_rescan(m);
+        now = iw_now_ms();
+        for (i = 0; i < m->iface_count; i++) {
+            mc_iface_state *state = &m->ifaces[i];
+            if (!state->active || !state->beacon)
+                continue;
+            mc_ensure_listener(m, state);
+            if (state->listener == NULL)
+                continue;
+            if (state->interval_ms != 0 &&
+                now - state->last_send_ms < state->interval_ms)
+                continue;
+            mc_send_beacon(m, state);
+        }
+        iw_mutex_unlock(m->lock);
+        iw_sleep_ms(1000u + (unsigned int)(rand() % 1049));
+    }
+    return NULL;
+}
+
+static void mc_handle_beacon(ygg_multicast *m, const uint8_t *data,
+                             size_t length, const uint8_t src_addr[16],
+                             uint32_t src_scope)
+{
+    ygg_multicast_beacon beacon;
+    uint8_t expected[64];
+    char key_hex[65];
+    char uri[256];
+    size_t i;
+    mc_iface_state *state = NULL;
+    char addr_text[80];
+    ygg_node_error error;
+    if (ygg_multicast_beacon_decode(data, length, &beacon) != 0)
+        return;
+    if (beacon.major != YGG_MULTICAST_VERSION_MAJOR ||
+        beacon.minor != YGG_MULTICAST_VERSION_MINOR)
+        return;
+    if (beacon.port == 0 || beacon.hash_length != 64)
+        return;
+    if (m->node == NULL ||
+        memcmp(beacon.public_key, ygg_node_public_key(m->node)->b, 32) == 0)
+        return;
+    iw_mutex_lock(m->lock);
+    for (i = 0; i < m->iface_count; i++) {
+        if (m->ifaces[i].active && m->ifaces[i].ifindex == src_scope) {
+            state = &m->ifaces[i];
+            break;
+        }
+    }
+    if (state == NULL || !state->listen) {
+        iw_mutex_unlock(m->lock);
+        return;
+    }
+    ygg_multicast_beacon_hash(expected, beacon.public_key, state->password,
+                              state->password_length);
+    if (memcmp(expected, beacon.hash, 64) != 0) {
+        iw_mutex_unlock(m->lock);
+        return;
+    }
+    mc_format_addr6(src_addr, src_scope, addr_text, sizeof addr_text);
+    mc_hex_encode(beacon.public_key, 32, key_hex);
+    /* address_text is "[host%zone]:port"; rebuild with the beacon port */
+    {
+        char host_part[80];
+        char *close_bracket;
+        (void)snprintf(host_part, sizeof host_part, "%s", addr_text);
+        close_bracket = strchr(host_part, ']');
+        if (close_bracket == NULL) {
+            iw_mutex_unlock(m->lock);
+            return;
+        }
+        *close_bracket = '\0';
+        (void)snprintf(uri, sizeof uri, "tcp://%s]:%u?key=%s&priority=%u"
+                                        "&password=%.*s",
+                       host_part, (unsigned)beacon.port, key_hex,
+                       (unsigned)state->priority,
+                       (int)state->password_length,
+                       (const char *)state->password);
+    }
+    if (ygg_node_add_peer(m->node, uri, state->name, &error) != YGG_NODE_OK)
+        fprintf(stderr, "multicast: add peer %s: %s\n", uri, error.message);
+    iw_mutex_unlock(m->lock);
+}
+
+static void *mc_recv_worker(void *argument)
+{
+    ygg_multicast *m = (ygg_multicast *)argument;
+    uint8_t buffer[MC_RECV_BUFFER];
+    while (m->running) {
+        uint8_t src_addr[16];
+        uint32_t src_scope = 0;
+        size_t length = 0;
+        if (mc_udp_recv(m->udp, buffer, sizeof buffer, &length, src_addr,
+                        &src_scope) != 0)
+            continue;
+        if (length == 0)
+            continue;
+        mc_handle_beacon(m, buffer, length, src_addr, src_scope);
+    }
+    return NULL;
+}
+
+/* ---- lifecycle ---- */
+
+ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,
+                                    ygg_multicast **out, ygg_node_error *error)
+{
+    ygg_multicast *m;
+    size_t i;
+    if (out != NULL)
+        *out = NULL;
+    if (node == NULL || config == NULL || out == NULL) {
+        if (error != NULL) {
+            (void)snprintf(error->field, sizeof error->field, "%s",
+                           "MulticastInterfaces");
+            (void)snprintf(error->message, sizeof error->message, "%s",
+                           "invalid arguments");
+        }
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    if (config->multicast_interfaces_count == 0)
+        return YGG_NODE_OK;
+    m = (ygg_multicast *)calloc(1, sizeof *m);
+    if (m == NULL)
+        return YGG_NODE_ERR_NOMEM;
+    m->node = node;
+    m->udp = MC_BAD_SOCK;
+    m->lock = iw_mutex_create();
+    for (i = 0; i < config->multicast_interfaces_count &&
+                i < MC_MAX_CONFIGS; i++) {
+        const ygg_config_multicast_interface *src =
+            &config->multicast_interfaces[i];
+        mc_config_entry *dst = &m->configs[m->config_count];
+        size_t password_length = 0;
+        if (src->password != NULL)
+            password_length = strlen(src->password);
+        if (password_length > MC_PASSWORD_MAX)
+            password_length = MC_PASSWORD_MAX;
+        dst->pattern = (char *)malloc((src->regex != NULL ? strlen(src->regex)
+                                                          : 0) + 1);
+        if (dst->pattern == NULL) {
+            ygg_multicast_destroy(m);
+            return YGG_NODE_ERR_NOMEM;
+        }
+        (void)snprintf(dst->pattern,
+                       (src->regex != NULL ? strlen(src->regex) : 0) + 1, "%s",
+                       src->regex != NULL ? src->regex : "");
+        dst->beacon = src->beacon != 0;
+        dst->listen = src->listen != 0;
+        dst->port = src->port;
+        dst->priority = src->priority > 255u ? 255u : (uint8_t)src->priority;
+        memcpy(dst->password, src->password != NULL ? src->password : "",
+               password_length);
+        dst->password_length = password_length;
+        m->config_count++;
+    }
+    if (mc_udp_open(&m->udp) != 0) {
+        if (error != NULL) {
+            (void)snprintf(error->field, sizeof error->field, "%s",
+                           "MulticastInterfaces");
+            (void)snprintf(error->message, sizeof error->message, "%s",
+                           "could not open [ff02::114]:9001 UDP socket");
+        }
+        ygg_multicast_destroy(m);
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    m->running = 1;
+    m->announce_thread = iw_thread_create(mc_announce_worker, m);
+    m->recv_thread = iw_thread_create(mc_recv_worker, m);
+    if (m->announce_thread == NULL || m->recv_thread == NULL) {
+        m->running = 0;
+        ygg_multicast_destroy(m);
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    g_mc_active = m;
+    fprintf(stdout, "multicast: discovery on [ff02::114]:9001\n");
+    (void)fflush(stdout);
+    *out = m;
+    return YGG_NODE_OK;
+}
+
+void ygg_multicast_stop(ygg_multicast *m)
+{
+    size_t i;
+    if (m == NULL)
+        return;
+    m->running = 0;
+    if (m->announce_thread != NULL) {
+        (void)iw_thread_join(m->announce_thread);
+        m->announce_thread = NULL;
+    }
+    if (m->recv_thread != NULL) {
+        (void)iw_thread_join(m->recv_thread);
+        m->recv_thread = NULL;
+    }
+    for (i = 0; i < m->iface_count; i++)
+        mc_stop_listener(&m->ifaces[i]);
+    if (m->udp != MC_BAD_SOCK) {
+        mc_udp_close(m->udp);
+        m->udp = MC_BAD_SOCK;
+    }
+    if (g_mc_active == m)
+        g_mc_active = NULL;
+}
+
+void ygg_multicast_destroy(ygg_multicast *m)
+{
+    size_t i;
+    if (m == NULL)
+        return;
+    ygg_multicast_stop(m);
+    for (i = 0; i < m->config_count; i++)
+        free(m->configs[i].pattern);
+    if (m->lock != NULL)
+        iw_mutex_destroy(m->lock);
+    free(m);
+}
+
+void ygg_multicast_announce_now(ygg_multicast *m)
+{
+    size_t i;
+    if (m == NULL || !m->running)
+        return;
+    iw_mutex_lock(m->lock);
+    mc_rescan(m);
+    for (i = 0; i < m->iface_count; i++) {
+        mc_iface_state *state = &m->ifaces[i];
+        if (!state->active || !state->beacon)
+            continue;
+        mc_ensure_listener(m, state);
+        if (state->listener != NULL) {
+            state->last_send_ms = 0;
+            state->interval_ms = 0;
+            mc_send_beacon(m, state);
+        }
+    }
+    iw_mutex_unlock(m->lock);
+}
+
+size_t ygg_multicast_snapshot(ygg_multicast *m, ygg_multicast_ifstate *out,
+                              size_t cap)
+{
+    size_t i, count = 0;
+    if (m == NULL || out == NULL)
+        return 0;
+    iw_mutex_lock(m->lock);
+    for (i = 0; i < m->iface_count && count < cap; i++) {
+        const mc_iface_state *state = &m->ifaces[i];
+        ygg_multicast_ifstate *entry;
+        if (!state->active)
+            continue;
+        entry = &out[count++];
+        memset(entry, 0, sizeof *entry);
+        (void)snprintf(entry->name, sizeof entry->name, "%s", state->name);
+        if (state->listener != NULL) {
+            char text[80];
+            mc_format_addr6(state->link_local, state->ifindex, text,
+                            sizeof text);
+            /* replace the formatting port with the bound listener port */
+            {
+                char host_part[80];
+                char *close_bracket;
+                (void)snprintf(host_part, sizeof host_part, "%s", text);
+                close_bracket = strchr(host_part, ']');
+                if (close_bracket != NULL) {
+                    *close_bracket = '\0';
+                    (void)snprintf(entry->address, sizeof entry->address,
+                                   "%s]:%u", host_part,
+                                   (unsigned)state->listener_port);
+                } else {
+                    (void)snprintf(entry->address, sizeof entry->address, "%s",
+                                   text);
+                }
+            }
+        } else {
+            (void)snprintf(entry->address, sizeof entry->address, "%s", "-");
+        }
+        entry->beacon = state->beacon;
+        entry->listen = state->listen;
+        entry->password = state->password_length > 0;
+    }
+    /* sort by name (Go slices.SortStableFunc) */
+    {
+        size_t a, b;
+        for (a = 0; a + 1 < count; a++) {
+            for (b = a + 1; b < count; b++) {
+                if (strcmp(out[b].name, out[a].name) < 0) {
+                    ygg_multicast_ifstate tmp = out[a];
+                    out[a] = out[b];
+                    out[b] = tmp;
+                }
+            }
+        }
+    }
+    iw_mutex_unlock(m->lock);
+    return count;
+}

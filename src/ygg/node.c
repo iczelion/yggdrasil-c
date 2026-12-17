@@ -22,7 +22,9 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #else
+#include <net/if.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -37,7 +39,10 @@
 #define NODE_PACKET_CAPACITY (65535u + 1u)
 
 typedef struct peer_endpoint {
+    int family;                 /* 4 or 6; 0 when unresolved */
     uint32_t ipv4_host_order;
+    uint8_t ipv6_addr[16];      /* network byte order (family 6) */
+    uint32_t scope_id;          /* interface index for scoped v6 */
     uint16_t port;
     iw_pubkey pinned_keys[NODE_MAX_PEER_PINS];
     size_t pinned_key_count;
@@ -220,14 +225,142 @@ static int resolve_ipv4(const char *host, uint32_t *host_order_out)
     return 0;
 }
 
+/* Map an interface name (friendly or adapter) or a numeric index to its
+ * interface index. */
+static int resolve_scope(const char *name, uint32_t *index_out)
+{
+    if (name == NULL || index_out == NULL || *name == '\0')
+        return 0;
+    {
+        const char *p = name;
+        int all_digits = 1;
+        for (; *p != '\0'; p++) {
+            if (*p < '0' || *p > '9') {
+                all_digits = 0;
+                break;
+            }
+        }
+        if (all_digits) {
+            *index_out = (uint32_t)strtoul(name, NULL, 10);
+            return *index_out != 0;
+        }
+    }
+#ifdef _WIN32
+    {
+        ULONG size = 15000;
+        PIP_ADAPTER_ADDRESSES addrs = NULL;
+        PIP_ADAPTER_ADDRESSES cur;
+        DWORD ret;
+        int found = 0;
+        for (;;) {
+            addrs = (PIP_ADAPTER_ADDRESSES)malloc(size);
+            if (addrs == NULL)
+                return 0;
+            ret = GetAdaptersAddresses(
+                AF_UNSPEC,
+                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                    GAA_FLAG_SKIP_DNS_SERVER,
+                NULL, addrs, &size);
+            if (ret != ERROR_BUFFER_OVERFLOW)
+                break;
+            free(addrs);
+            addrs = NULL;
+        }
+        if (ret != NO_ERROR) {
+            free(addrs);
+            return 0;
+        }
+        for (cur = addrs; cur != NULL && !found; cur = cur->Next) {
+            char friendly[128];
+            friendly[0] = '\0';
+            if (cur->FriendlyName != NULL)
+                (void)WideCharToMultiByte(CP_ACP, 0, cur->FriendlyName, -1,
+                                          friendly, (int)sizeof friendly,
+                                          NULL, NULL);
+            if ((friendly[0] != '\0' && strcmp(friendly, name) == 0) ||
+                (cur->AdapterName != NULL &&
+                 strcmp((const char *)cur->AdapterName, name) == 0)) {
+                *index_out = (uint32_t)cur->Ipv6IfIndex != 0
+                                 ? (uint32_t)cur->Ipv6IfIndex
+                                 : (uint32_t)cur->IfIndex;
+                found = 1;
+            }
+        }
+        free(addrs);
+        return found;
+    }
+#else
+    *index_out = (uint32_t)if_nametoindex(name);
+    return *index_out != 0;
+#endif
+}
+
+static int endpoint_connect(const peer_endpoint *endpoint, iw_conn **out)
+{
+    if (endpoint->family == 6)
+        return iw_tcp_connect6(endpoint->ipv6_addr, endpoint->scope_id,
+                               endpoint->port, out);
+    return iw_tcp_connect(endpoint->ipv4_host_order, endpoint->port, out);
+}
+
+static int endpoint_listen(const peer_endpoint *endpoint,
+                           iw_tcp_listener **out)
+{
+    if (endpoint->family == 6)
+        return iw_tcp_listen6(endpoint->ipv6_addr, endpoint->scope_id,
+                              endpoint->port, out);
+    return iw_tcp_listen(endpoint->ipv4_host_order, endpoint->port, out);
+}
+
 static int parse_host_port(const char *text, int allow_zero,
-                           uint32_t *ipv4_out, uint16_t *port_out)
+                           peer_endpoint *endpoint_out)
 {
     const char *colon;
     char host[256];
     size_t host_length;
-    if (text == NULL)
+    if (text == NULL || endpoint_out == NULL)
         return 0;
+    if (text[0] == '[') {
+        /* Bracketed IPv6 with optional %zone: [fe80::1%5]:PORT */
+        const char *close_bracket = strchr(text, ']');
+        char numeric[80];
+        size_t zone_at;
+        struct addrinfo hints;
+        struct addrinfo *results = NULL;
+        const struct sockaddr_in6 *sa6;
+        if (close_bracket == NULL || close_bracket[1] != ':' ||
+            close_bracket < text + 2)
+            return 0;
+        host_length = (size_t)(close_bracket - text - 1);
+        if (host_length >= sizeof numeric)
+            return 0;
+        memcpy(numeric, text + 1, host_length);
+        numeric[host_length] = '\0';
+        endpoint_out->scope_id = 0;
+        for (zone_at = 0; zone_at < host_length; zone_at++) {
+            if (numeric[zone_at] == '%') {
+                numeric[zone_at] = '\0';
+                if (numeric[zone_at + 1] == '\0')
+                    return 0;
+                if (!resolve_scope(numeric + zone_at + 1,
+                                   &endpoint_out->scope_id))
+                    return 0;
+                break;
+            }
+        }
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_INET6;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_NUMERICHOST;
+        if (getaddrinfo(numeric, NULL, &hints, &results) != 0 ||
+            results == NULL)
+            return 0;
+        sa6 = (const struct sockaddr_in6 *)results->ai_addr;
+        memcpy(endpoint_out->ipv6_addr, &sa6->sin6_addr, 16);
+        freeaddrinfo(results);
+        endpoint_out->family = 6;
+        return parse_port(close_bracket + 2, allow_zero, &endpoint_out->port);
+    }
     colon = strrchr(text, ':');
     if (colon == NULL || colon == text || colon[1] == '\0')
         return 0;
@@ -236,8 +369,12 @@ static int parse_host_port(const char *text, int allow_zero,
         return 0;
     memcpy(host, text, host_length);
     host[host_length] = '\0';
-    return parse_port(colon + 1, allow_zero, port_out) &&
-           resolve_ipv4(host, ipv4_out);
+    if (!parse_port(colon + 1, allow_zero, &endpoint_out->port))
+        return 0;
+    if (!resolve_ipv4(host, &endpoint_out->ipv4_host_order))
+        return 0;
+    endpoint_out->family = 4;
+    return 1;
 }
 
 static int uri_decode_component(const char *input, size_t input_length,
@@ -347,9 +484,7 @@ static int parse_peer_uri(const char *text, int allow_zero,
         return 0;
     memcpy(host_port, start, address_length);
     host_port[address_length] = '\0';
-    if (!parse_host_port(host_port, allow_zero,
-                         &endpoint_out->ipv4_host_order,
-                         &endpoint_out->port))
+    if (!parse_host_port(host_port, allow_zero, endpoint_out))
         return 0;
 
     if (fragment != NULL && !add_peer_pin(endpoint_out, fragment + 1))
@@ -823,15 +958,34 @@ static void *peer_worker(void *argument)
     /* Register the accepted link (uri = tcp://<remote-addr>, like Go). */
     {
         char uri[256];
-        uint32_t ip = 0;
+        int is_v6 = 0;
+        uint8_t addr[16];
+        uint32_t scope = 0;
         uint16_t port = 0;
         uri[0] = '\0';
-        if (iw_tcp_conn_peer_addr(connection, &ip, &port) == 0)
-            snprintf(uri, sizeof uri, "tcp://%u.%u.%u.%u:%u",
-                     (unsigned)((ip >> 24) & 255u),
-                     (unsigned)((ip >> 16) & 255u),
-                     (unsigned)((ip >> 8) & 255u),
-                     (unsigned)(ip & 255u), (unsigned)port);
+        if (iw_tcp_conn_peer_addr6(connection, &is_v6, addr, &scope,
+                                   &port) == 0) {
+            if (is_v6) {
+                struct sockaddr_in6 sa;
+                char host[80];
+                char service[16];
+                memset(&sa, 0, sizeof sa);
+                sa.sin6_family = AF_INET6;
+                sa.sin6_scope_id = scope;
+                memcpy(&sa.sin6_addr, addr, 16);
+                if (getnameinfo((struct sockaddr *)&sa, (socklen_t)sizeof sa,
+                                host, (socklen_t)sizeof host, service,
+                                (socklen_t)sizeof service,
+                                NI_NUMERICHOST | NI_NUMERICSERV) == 0)
+                    snprintf(uri, sizeof uri, "tcp://[%s]:%u", host,
+                             (unsigned)port);
+            } else {
+                snprintf(uri, sizeof uri, "tcp://%u.%u.%u.%u:%u",
+                         (unsigned)addr[0], (unsigned)addr[1],
+                         (unsigned)addr[2], (unsigned)addr[3],
+                         (unsigned)port);
+            }
+        }
         rec = link_add(owner, uri, NULL, 1, 0);
         if (rec != NULL)
             link_set_up(rec, connection);
@@ -878,6 +1032,23 @@ static void wait_before_retry(ygg_node *owner, uint32_t milliseconds)
 static void link_format_hostport(const peer_endpoint *endpoint, char *out,
                                  size_t cap)
 {
+    if (endpoint->family == 6) {
+        struct sockaddr_in6 sa;
+        char host[80];
+        char service[16];
+        memset(&sa, 0, sizeof sa);
+        sa.sin6_family = AF_INET6;
+        sa.sin6_port = htons(endpoint->port);
+        sa.sin6_scope_id = endpoint->scope_id;
+        memcpy(&sa.sin6_addr, endpoint->ipv6_addr, 16);
+        if (getnameinfo((struct sockaddr *)&sa, (socklen_t)sizeof sa, host,
+                        (socklen_t)sizeof host, service,
+                        (socklen_t)sizeof service,
+                        NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
+            snprintf(out, cap, "[%s]:%s", host, service);
+            return;
+        }
+    }
     snprintf(out, cap, "%u.%u.%u.%u:%u",
              (unsigned)((endpoint->ipv4_host_order >> 24) & 255u),
              (unsigned)((endpoint->ipv4_host_order >> 16) & 255u),
@@ -906,8 +1077,7 @@ static void *dial_record_worker(void *argument)
             wait_before_retry(owner, 20000u);
             continue;
         }
-        if (iw_tcp_connect(endpoint.ipv4_host_order, endpoint.port,
-                           &connection) != 0) {
+        if (endpoint_connect(&endpoint, &connection) != 0) {
             snprintf(message, sizeof message,
                      "dial tcp %s: connect failed", hostport);
             link_set_error(rec, message);
@@ -994,13 +1164,24 @@ static void wake_listeners(ygg_node *owner)
     size_t i;
     for (i = 0; i < owner->listener_count; i++) {
         node_listener *listener = &owner->listeners[i];
-        uint32_t address = listener->endpoint.ipv4_host_order;
+        peer_endpoint wake = listener->endpoint;
         iw_conn *connection = NULL;
         if (listener->socket == NULL || listener->endpoint.port == 0)
             continue;
-        if (address == 0)
-            address = 0x7f000001u;
-        if (iw_tcp_connect(address, listener->endpoint.port, &connection) == 0)
+        if (wake.family == 6) {
+            static const uint8_t loop6[16] = {
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            };
+            if (memcmp(wake.ipv6_addr, loop6, 16) == 0 ||
+                memcmp(wake.ipv6_addr,
+                       "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0)
+                memcpy(wake.ipv6_addr, loop6, 16);
+            wake.scope_id = 0;
+        } else {
+            if (wake.ipv4_host_order == 0)
+                wake.ipv4_host_order = 0x7f000001u;
+        }
+        if (endpoint_connect(&wake, &connection) == 0)
             close_connection(connection);
     }
 }
@@ -1281,8 +1462,7 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
     }
     for (i = 0; i < node->listener_count; i++) {
         node_listener *listener = &node->listeners[i];
-        if (iw_tcp_listen(listener->endpoint.ipv4_host_order,
-                          listener->endpoint.port, &listener->socket) != 0) {
+        if (endpoint_listen(&listener->endpoint, &listener->socket) != 0) {
             set_error(error, "Listen",
                       "could not start configured TCP peer listener");
             return YGG_NODE_ERR_RUNTIME;
@@ -1514,6 +1694,24 @@ struct iw_packetconn *ygg_node_packetconn(ygg_node *node)
 struct iw_sessionconn *ygg_node_sessions(ygg_node *node)
 {
     return node != NULL ? node->sessions : NULL;
+}
+
+int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
+                         uint8_t priority, const uint8_t *password,
+                         size_t password_length)
+{
+    peer_endpoint endpoint;
+    if (node == NULL || connection == NULL || node->stopping)
+        return 0;
+    memset(&endpoint, 0, sizeof endpoint);
+    endpoint.priority = priority;
+    if (password != NULL && password_length > 0) {
+        if (password_length > sizeof endpoint.password)
+            password_length = sizeof endpoint.password;
+        memcpy(endpoint.password, password, password_length);
+        endpoint.password_length = password_length;
+    }
+    return start_peer_connection(node, connection, &endpoint);
 }
 
 ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,

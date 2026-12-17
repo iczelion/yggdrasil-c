@@ -10,7 +10,7 @@ LIBS    :=
 ifeq ($(OS),Windows_NT)
   CFLAGS  += -D_WIN32_WINNT=0x0501 -m32
   LDFLAGS += -m32
-  LIBS    += -ladvapi32 -lws2_32
+  LIBS    += -ladvapi32 -lws2_32 -liphlpapi
   YGG_ADDR_TEST := test_ygg_addr.exe
   YGG_IP6_TEST  := test_ygg_ip6.exe
   YGG_NET_TEST  := test_ygg_net.exe
@@ -24,6 +24,7 @@ ifeq ($(OS),Windows_NT)
   YGG_PEER_HANDSHAKE_TEST := test_ygg_peer_handshake.exe
   YGG_SESSION_CRYPTO_TEST := test_session_crypto.exe
   YGG_ADMIN_TEST := test_ygg_admin.exe
+  YGG_MULTICAST_TEST := test_ygg_multicast.exe
   YGG_SESSION_PROBE := session_interop_probe.exe
   YGG_HOST_UDP_APP := host_udp_app.exe
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop.exe
@@ -46,6 +47,7 @@ else
   YGG_PEER_HANDSHAKE_TEST := test_ygg_peer_handshake
   YGG_SESSION_CRYPTO_TEST := test_session_crypto
   YGG_ADMIN_TEST := test_ygg_admin
+  YGG_MULTICAST_TEST := test_ygg_multicast
   YGG_SESSION_PROBE := session_interop_probe
   YGG_HOST_UDP_APP := host_udp_app
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop
@@ -79,7 +81,7 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
               $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
               $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) \
               $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST) \
-              $(YGG_ADMIN_TEST)
+              $(YGG_ADMIN_TEST) $(YGG_MULTICAST_TEST)
 
 $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             src/ygg/json.c src/ygg/admin.c \
@@ -91,6 +93,7 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             include/yggdrasil/admin.h include/yggdrasil/addr.h \
             include/yggdrasil/ip6.h include/yggdrasil/keystore.h \
             include/yggdrasil/netif.h include/yggdrasil/hostudp.h \
+            include/yggdrasil/multicast.h \
             include/yggdrasil/blake2b.h \
             include/yggdrasil/peer_handshake.h include/yggdrasil/sha256.h \
             include/yggdrasil/session_crypto.h \
@@ -101,14 +104,15 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
 	    src/ygg/config.c src/ygg/hjson.c src/ygg/json.c src/ygg/admin.c \
 	    src/ygg/addr.c src/ygg/ip6.c \
 	    src/ygg/keystore.c src/ygg/netif.c src/ygg/hostudp.c \
-	    src/ygg/blake2b.c \
+	    src/ygg/multicast.c src/ygg/blake2b.c \
 	    src/ygg/peer_handshake.c src/ygg/sha256.c src/ygg/session_crypto.c \
 	    ironwood/libironwood.a $(LIBS)
 
 YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
                src/ygg/json.c src/ygg/admin.c \
                src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c \
-               src/ygg/netif.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
+               src/ygg/netif.c src/ygg/multicast.c src/ygg/blake2b.c \
+               src/ygg/peer_handshake.c \
                src/ygg/sha256.c src/ygg/session_crypto.c
 YGG_STACK_SRC = src/yggstack/yggstack.c src/yggstack/tcp_forward.c \
                 src/yggstack/udp_forward.c \
@@ -281,6 +285,7 @@ ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_SOCKS5_SERVER_TEST)
 	./$(YGG_PEER_HANDSHAKE_TEST)
 	./$(YGG_SESSION_CRYPTO_TEST)
+	./$(YGG_MULTICAST_TEST)
 	./$(YGG_ADMIN_TEST)
 	./$(YGG_APP) --help
 	./$(YGG_STACK_APP) --help
@@ -289,6 +294,12 @@ $(YGG_ADMIN_TEST): tests/test_admin.c $(YGG_CORE_SRC) \
                     include/yggdrasil/admin.h include/yggdrasil/json.h \
                     ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_admin.c $(YGG_CORE_SRC) \
+	    ironwood/libironwood.a $(LIBS)
+
+$(YGG_MULTICAST_TEST): tests/test_multicast.c $(YGG_CORE_SRC) \
+                       include/yggdrasil/multicast.h \
+                       ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_multicast.c $(YGG_CORE_SRC) \
 	    ironwood/libironwood.a $(LIBS)
 
 test: ironwood-test ygg-test
@@ -307,6 +318,7 @@ clean:
 	      test_ygg_peer_handshake test_ygg_peer_handshake.exe \
 	      test_session_crypto test_session_crypto.exe \
 	      test_ygg_admin test_ygg_admin.exe \
+      test_ygg_multicast test_ygg_multicast.exe \
 	      session_interop_probe session_interop_probe.exe \
       host_udp_app host_udp_app.exe
 

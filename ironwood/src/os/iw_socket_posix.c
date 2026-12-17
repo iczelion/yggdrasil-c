@@ -212,4 +212,111 @@ int iw_tcp_connect(uint32_t ip, uint16_t port, iw_conn **out)
     *out = sock_wrap(s);
     return *out ? 0 : -1;
 }
+
+int iw_tcp_listen6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
+                   iw_tcp_listener **out)
+{
+    int s;
+    struct sockaddr_in6 a;
+    iw_tcp_listener *l;
+    int one = 1;
+    int v6only = 1;
+
+    if (iw_tcp_init() != 0)
+        return -1;
+    s = socket(AF_INET6, SOCK_STREAM, 0);
+    if (s < 0)
+        return -1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof v6only);
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_port = htons(port);
+    a.sin6_scope_id = scope_id;
+    memcpy(&a.sin6_addr, addr16, 16);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(s);
+        return -1;
+    }
+    if (listen(s, 16) != 0) {
+        close(s);
+        return -1;
+    }
+    l = (iw_tcp_listener *)malloc(sizeof *l);
+    if (!l) {
+        close(s);
+        return -1;
+    }
+    l->s = s;
+    *out = l;
+    return 0;
+}
+
+int iw_tcp_connect6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
+                    iw_conn **out)
+{
+    int s;
+    struct sockaddr_in6 a;
+
+    if (iw_tcp_init() != 0)
+        return -1;
+    s = socket(AF_INET6, SOCK_STREAM, 0);
+    if (s < 0)
+        return -1;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_port = htons(port);
+    a.sin6_scope_id = scope_id;
+    memcpy(&a.sin6_addr, addr16, 16);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(s);
+        return -1;
+    }
+    *out = sock_wrap(s);
+    return *out ? 0 : -1;
+}
+
+int iw_tcp_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                           uint32_t *scope_id, uint16_t *port)
+{
+    sock_conn *sc;
+    struct sockaddr_storage a;
+    socklen_t alen = (socklen_t)sizeof a;
+    if (c == NULL || c->impl == NULL)
+        return -1;
+    sc = (sock_conn *)c->impl;
+    if (getpeername(sc->s, (struct sockaddr *)&a, &alen) != 0)
+        return -1;
+    if (a.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)&a;
+        if (is_v6)
+            *is_v6 = 1;
+        if (addr16)
+            memcpy(addr16, &a6->sin6_addr, 16);
+        if (scope_id)
+            *scope_id = a6->sin6_scope_id;
+        if (port)
+            *port = ntohs(a6->sin6_port);
+        return 0;
+    }
+    if (a.ss_family == AF_INET) {
+        const struct sockaddr_in *a4 = (const struct sockaddr_in *)&a;
+        uint32_t ip = ntohl(a4->sin_addr.s_addr);
+        if (is_v6)
+            *is_v6 = 0;
+        if (addr16) {
+            memset(addr16, 0, 16);
+            addr16[0] = (uint8_t)((ip >> 24) & 255u);
+            addr16[1] = (uint8_t)((ip >> 16) & 255u);
+            addr16[2] = (uint8_t)((ip >> 8) & 255u);
+            addr16[3] = (uint8_t)(ip & 255u);
+        }
+        if (scope_id)
+            *scope_id = 0;
+        if (port)
+            *port = ntohs(a4->sin_port);
+        return 0;
+    }
+    return -1;
+}
 #endif /* !_WIN32 */
