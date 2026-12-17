@@ -1,0 +1,346 @@
+# Контракт Go-референса для портирования
+
+Референс: **yggdrasil-go v0.5.15**, **ironwood** (github.com/Arceliar/ironwood,
+версия из go.mod yggdrasil-go: v0.0.0-20261023231900-0712eccbb962),
+**yggstack-go 1.0.7** (github.com/yggdrasil-network/yggstack).
+Документ фиксирует типы, функции, связи и поведенческие инварианты как
+**контракт, который обязана соблюдать C-реализация** (`C:\yggdrasil-c`).
+Каждый пункт имеет номер (И-*, Я-*, С-*) — по ним ведётся портирование.
+
+Условные обозначения статуса в C-порте (см. также
+`docs/*-compatibility.md`):
+- **[OK]** — портировано и покрыто тестами;
+- **[Ч]** — частично / с отклонением (описано);
+- **[Н]** — не портировано.
+
+---
+
+## 0. Слои и связи (сквозная архитектура)
+
+```
+tun.TunAdapter ─────────────┐
+yggstack netstack (gVisor) ─┤
+прочие host-apps ────────────┴─► ipv6rwc.ReadWriteCloser ──► core.Core
+                                                                    │
+                        admin.AdminSocket ◄── SetAdmin(AddHandler) ─┤
+                        multicast.Multicast ────────────────────────┤
+                                                                    ▼
+                                     ironwood/encrypted.PacketConn  (сессии)
+                                                    │
+                                     ironwood/network.PacketConn   (роутинг)
+                                                    │
+                              peers (net.Conn от link-транспортов: TCP/TLS/
+                                     UNIX/SOCKS/QUIC/WS/WSS)
+```
+
+Правила слоёв (контракт связей):
+1. `ironwood/types` не знает о других пакетах; `network`, `encrypted`,
+   `signed` реализуют `types.PacketConn`.
+2. `encrypted.PacketConn` ДЕКОРИРУЕТ `network.PacketConn`: сессионный слой
+   (NaCl box, ratchet, GroupPassword) поверх маршрутизации.
+3. `core.Core` владеет ОДНИМ `encrypted.PacketConn` и поверх него
+   реализует протокол узла (handshake, proto/nodeinfo) и API (ReadFrom/
+   WriteTo с адресацией по ключу).
+4. `ipv6rwc` — единственный мост «адрес IPv6 → ключ» (keystore + partial
+   lookup + буферизация). ВСЕ host-приложения ходят в сеть только через него.
+5. `tun` и `yggstack netstack` — потребители `ipv6rwc.ReadWriteCloser`;
+   между собой они независимы.
+
+C-аналоги: `iron/` (iw_*) = ironwood network+encrypted; `src/ygg/node.c` =
+core.Core; `src/ygg/netif.c`+`keystore.c` = ipv6rwc; `src/yggstack/*` =
+yggstack (с заменой gVisor на собственный userland TCP — см. С-1).
+
+---
+
+## 1. ironwood-go — контракт
+
+### 1.1. types  [OK → ironwood/include/ironwood/iw_types.h]
+
+| Пункт | Контракт |
+|---|---|
+| И-1.1.1 | `type Addr ed25519.PublicKey` — реализует `net.Addr`; `String()` = hex-ключ; `Network()` = "ironwood". |
+| И-1.1.2 | `IsPublicKeyValid[T ~[32]byte](key T) bool` — валидность точки Ed25519 (не тождественная, каноничная кодировка). |
+| И-1.1.3 | `Error uint`: `ErrUndefined, ErrEncode, ErrDecode, ErrClosed, ErrTimeout, ErrBadMessage, ErrEmptyMessage, ErrOversizedMessage, ErrUnrecognizedMessage, ErrPeerNotFound, ErrBadAddress, ErrBadKey`. |
+| И-1.1.4 | Интерфейс `PacketConn`: `ReadFrom(p) (n, from net.Addr, err)`, `WriteTo(p, addr) (n, err)`, `Close()`, `LocalAddr()`, `SetDeadline/SetReadDeadline/SetWriteDeadline`, `MTU() uint64`. |
+
+### 1.2. network — маршрутизация  [OK → ironwood/src/iw_*.c]
+
+**Публичный сокет (И-1.2.1):** `NewPacketConn(secret ed25519.PrivateKey, options ...Option)`;
+`ReadFrom(p []byte) (n int, from net.Addr, err error)` — `from` = ключ
+отправителя (`types.Addr`); блокирующий с дедлайнами; `ErrClosed` после
+Close. `WriteTo(p, addr)` — `addr` = ключ назначения; доставка «best effort»
+с очередями. `HandleConn(key ed25519.PublicKey, conn net.Conn, prio uint8)` —
+добавляет внешний пир (используется link-слоем yggdrasil). `SendLookup(key)` —
+запуск partial-key lookup. `MTU()` — производная от max message size.
+`LocalAddr()`/`PrivateKey()`/`IsClosed()`.
+
+**Опции (И-1.2.2)** — именованные функции + дефолты:
+`WithRouterRefresh(d)` (60 s), `WithRouterTimeout(d)` (2 min), `WithPeerKeepAliveDelay(d)` (1 s),
+`WithPeerTimeout(d)` (3 s), `WithPeerMaxMessageSize(n)` (1 MiB + overhead),
+`WithBloomTransform(f)` (f: ключ→ключ для Bloom; в yggdrasil = `address.bloom_xform`),
+`WithPathNotify(f)`, `WithPathTimeout(d)`, `WithPathThrottle(d)`.
+
+**wire-формат (И-1.2.3)** — тип пакета (1 байт), значения:
+`0 wireDummy, 1 wireKeepAlive, 2 wireProtoSigReq, 3 wireProtoSigRes,
+4 wireProtoAnnounce, 5 wireProtoBloomFilter, 6 wireProtoPathLookup,
+7 wireProtoPathNotify, 8 wireProtoPathBroken, 9 wireTraffic`.
+Кодирование: varint-числа (`wireAppendUint`/`wireChopUint`), пути =
+`[]peerPort` (varint-цепочка), тела: `traffic{}` (см. И-1.2.7).
+
+**peers / peerMonitor (И-1.2.4)** [OK, покрыто `ironwood/tests/test_peer_monitor.c`]:
+`addPeer(key, conn, prio)`, `removePeer(p)`. Монитор: любой непустой
+отправляемый пакет взводит per-peer дедлайн ответа (`peer_timeout`, 3 s);
+любой входящий пакет его снимает; реальный входящий трафик планирует
+отложенный keepalive-ответ (`peer_keepalive`, 1 s); истёкший дедлайн
+закрывает conn (разрыв half-open). Keepalive-пакеты не взводят дедлайн.
+Писатель пишет пакеты последовательно; очередь per-peer.
+
+**router (И-1.2.5)** [OK → iw_router.c]: дерево подписей
+(SigReq/SigRes/Announce); выбор корня/предка по стоимости
+(`_getCost`, `routerUnknownLatency = 2^32-1`); `_lookup(path, watermark)` —
+следующий хоп по пути назначения (эндпоинт = `peerPort`); `sendTraffic`/
+`handleTraffic`; `_update(ann)` с проверкой подписи цепочки; forget.
+
+**pathfinder (И-1.2.6)** [OK → iw_pathfinder.c]: partial-key lookup
+(`pathLookup` — «румор» с кольцевым буфером и TTL), `pathNotify` (полный
+ключ + подпись владельца, `bytesForSig`), `pathBroken`; таймауты путей,
+кэш трафика до резолва (`pathfinderTrafficCache`); `SendLookup` из
+PacketConn инициирует `_sendLookup`.
+
+**traffic (И-1.2.7)** [OK → iw_wiremsg.c]: `traffic{sourceKey, destKey,
+…payload}`; `encode/decode`, `wType()==wireTraffic`; маршрутизация по
+`destKey` (не по адресу!).
+
+**bloomfilter (И-1.2.8)** [OK → iw_bloom.c]: `bloom` (сериализация
+bitfield+маски), `blooms` — per-дерево фильтры для multicast-рассылки;
+`xKey(key)` = трансформация ключа (BloomTransform) перед вставкой;
+`sendMulticast` — доставка «всем, кто в фильтре».
+
+**packetqueue (И-1.2.9)** [OK]: приоритетная очередь пакетов до резолва
+пути; `push/pop/peek`, дроп по сроку и по лимитам; heap по
+`pqDest`-порядку.
+
+### 1.3. encrypted — сессии  [OK → session_crypto.c/peer_handshake.c, sessionconn в node.c]
+
+| Пункт | Контракт |
+|---|---|
+| И-1.3.1 | `NewPacketConn(secret, options...)` / `NewPacketConnWithPassword(secret, password string, …)` — декоратор над network.PacketConn; `ReadFrom/WriteTo` той же формы, `MTU()` уменьшен на overhead сессии. |
+| И-1.3.2 | Сессия: `_newSession(ed, recv, send boxPub, seq)`; INIT содержит current+next box-ключи и keySeq; ACK подтверждает; UPDATE (ratchet) двигает ключи. |
+| И-1.3.3 | Nonce = uint64 последовательности; приём принимает только возрастающие (`doRecv`); рассинхрон ключей чинится через `_fixShared`. |
+| И-1.3.4 | `groupAuth{password}`: `preimage()` = blake2b-512(password)…; включается в подпись INIT/ACK (GroupPassword обязан совпадать, иначе handshake отвергается). |
+| И-1.3.5 | Конверсия ключей Ed25519→Curve25519 (`internal/e2c`) для NaCl box. |
+| И-1.3.6 | `Debug.GetSessions()` → `DebugSessionInfo{…}` — источник admin getsessions. |
+
+### 1.4. signed  [Ч — в yggdrasil не используется]
+`signed.PacketConn` — подпись сообщений без шифрования (для примеров/тестов).
+Портировать опционально; интерфейс тот же.
+
+---
+
+## 2. yggdrasil-go — контракт
+
+### 2.1. core.Core — публичный API  [OK → ygg_node_* в node.h]
+
+| Пункт | Контракт |
+|---|---|
+| Я-2.1.1 | `New(cert *tls.Certificate, logger Logger, opts ...SetupOption) (*Core, error)`; `Stop()`; `RetryPeersNow()`. |
+| Я-2.1.2 | `ReadFrom(p []byte) (n int, from net.Addr, err error)` — пакет ИЗ сети для этого узла; `from` = ключ (types.Addr). C-аналог: `ygg_node_read_packet()`. |
+| Я-2.1.3 | `WriteTo(p []byte, addr net.Addr) (n int, err error)` — пакет В сеть; `addr` = ключ назначения. C-аналог: `ygg_node_send_packet()`. |
+| Я-2.1.4 | `MTU() uint64`; `Address() net.IP`; `Subnet() net.IPNet`; `PublicKey() ed25519.PublicKey`. |
+| Я-2.1.5 | `SetPathNotify(func(ed25519.PublicKey))` — колбэк полного ключа после lookup (в C: `ygg_node_set_path_notify`). |
+| Я-2.1.6 | `GetSelf() SelfInfo{Address, Subnet, Key, …}`; `GetPeers() []PeerInfo{…, Endpoint, BytesRx/Tx, Uptime, Cost, Priority}`; `GetTree() []TreeEntryInfo`; `GetPaths() []PathEntryInfo`; `GetSessions() []SessionInfo`. |
+| Я-2.1.7 | `Listen(u *url.URL, sintf) / ListenLocal(...)`, `AddPeer/RemovePeer/CallPeer(u, sintf)` — управление линками. |
+| Я-2.1.8 | `SetAdmin(a AddHandler)`; `AddHandler.AddHandler(name, desc string, args []string, AddHandlerFunc)`; `AddHandlerFunc func(json.RawMessage) (any, error)`. |
+| Я-2.1.9 | `Logger` interface (Debugf/Infof/Warnf/Errorf) + `SetLogger`. |
+
+**SetupOption (Я-2.1.10):** `ListenAddress string`, `Peer{URI *url.URL, Interface string}`,
+`NodeInfo map[string]any`, `NodeInfoPrivacy bool`, `AllowedPublicKey ed25519.PublicKey`,
+`PeerFilter func(net.IP) bool`, `GroupPassword string`.
+
+### 2.2. link — транспорты пиринга  [Ч: только TCP → node.c; TLS/UNIX/SOCKS/QUIC/WS/WSS = гэп 5]
+
+| Пункт | Контракт |
+|---|---|
+| Я-2.2.1 | `linkProtocol` interface: `dial(ctx, url, linkInfo, linkOptions) (net.Conn, error)`, `listen(ctx, url, sintf) (net.Listener, error)`. Реализации: `linkTCP, linkTLS, linkUNIX, linkSOCKS, linkQUIC, linkWS, linkWSS`. |
+| Я-2.2.2 | `linkOptions{pinnedEd25519Keys, priority uint8, tlsSNI, password []byte, maxBackoff}`; `linkInfo{uri, sintf}`. |
+| Я-2.2.3 | URI-контракт: `tcp://HOST:PORT[?key=HEX&priority=N&password=TEXT&maxbackoff=4m]`; `tls://…?sni=…`; `unix://…`; `socks://…`; `quic://…`; `ws://…`, `wss://…`. |
+| Я-2.2.4 | Persistent/ephemeral ссылки, backoff с `kick`-ускорением, учёт `_err/_errtime`. |
+| Я-2.2.5 | `Listener{Addr()}` — результат `Core.Listen`. |
+
+### 2.3. version — handshake  [OK → peer_handshake.c (123 байта подтверждены)]
+
+Фиксированный формат (контракт байт-в-байт):
+```
+"meta" | u16 remaining(len-6) | TLV* | sig[64]
+TLV = u16 type | u16 len | value
+  type 0 metaVersionMajor : len 2, u16 BE (=0)
+  type 1 metaVersionMinor : len 2, u16 BE (=5)
+  type 2 metaPublicKey    : len 32, ed25519 pubkey
+  type 3 metaPriority     : len 1, u8
+sig = ed25519.Sign(priv, blake2b-512(key=password, msg=publicKey))
+```
+Итого 123 байта. Ошибки: `ErrHandshakeInvalidPreamble` ("meta"),
+`ErrHandshakeInvalidLength`, `ErrHandshakeHashFailure`, неверная подпись.
+`check()` — валидация версии (major обязан совпадать, minor — по правилам).
+GroupPassword = ключ blake2b подписи → рассинхрон пароля = отказ рукопожатия.
+
+### 2.4. proto / nodeinfo  [OK → node.c nodeinfo + admin getNodeInfo]
+
+- `protoHandler` — мультиплексор протокола поверх сессий: getSelf/getPeers/
+  getTree запросы-ответы между узлами, debug-канал (`DebugGetSelfRequest/…`).
+- `nodeinfo`: `setNodeInfo(map, privacy)` — локальный JSON (privacy=true
+  обрезает поля до `name`); `sendReq/handleReq/handleRes` — запрос NodeInfo
+  у удалённого ключа с колбэком; admin-обработчик `GetNodeInfoRequest{Key…}`
+  → `GetNodeInfoResponse`.
+- C: `ygg_node_nodeinfo_local()` (компактный JSON с сортировкой ключей) и
+  `ygg_node_nodeinfo_request()`.
+
+### 2.5. admin — AdminSocket  [OK → admin.c; 13/13 live-проб]
+
+Транспорт: unix/tcp сокет; запрос = JSON `{"request": NAME, "arguments": {…}}`,
+ответ = `{"status":…, "response":{…}}` (или `ErrorResponse{Error}`).
+Контракт обработчиков (регистрируются через `AddHandler`):
+
+| Имя | Request | Response |
+|---|---|---|
+| `list` | — | `ListResponse{Status, List[]{Name, Description, Fields}}` |
+| `getSelf` | `GetSelfRequest{}` | `GetSelfResponse{Address, Subnet, Key, …}` |
+| `getPeers` | `{}` / `{sort_by}` | `GetPeersResponse{Peers[]{…}}` |
+| `getSessions` | `{}` | `GetSessionsResponse{Sessions[]{…}}` |
+| `getTree` | `{}` | `GetTreeResponse{RoutingTree[]{…}}` |
+| `getPaths` | `{}` | `GetPathsResponse{Paths[]{…}}` |
+| `addPeer` / `removePeer` | `{Uri, Interface}` | `{}` |
+| `getNodeInfo` | `{Key}` | `map[string]json.RawMessage` |
+| `getMulticastInterfaces` | `{}` | `{Interfaces[]{…}}` (из пакета multicast) |
+| `getTUN` | `{}` | `{InterfaceName, …}` (из пакета tun) |
+| `debugGetSelf/Peers/Tree` | `{Key}` | map (remote-debug) |
+
+`DataUnit uint64` — человекочитаемые байты (`String()`).
+
+### 2.6. config  [OK → config.c + hjson.c; fixtures]
+
+`NodeConfig` (HJSON/JSON, поля — контракт имен):
+`Identity, PrivateKey (KeyBytes), Peers []string, Listen []string,
+AdminListen string, MulticastInterfaces []MulticastInterfaceConfig{Regex,
+Beacon, Listen, Port, Priority, Password}, AllowedPublicKeys []string,
+GroupPassword, IfName, IfMTU, LogLookups, NodeInfoPrivacy, NodeInfo`.
+- `ReadFrom(io.Reader)` — авто-HJSON; `UnmarshalHJSON`; `postprocessConfig`
+  (валидация regex и пр.); `GenerateConfig()` — генерация ключа/identity;
+  `NewPrivateKey()`; PEM-методы сертификата/ключа (`MarshalPEMCertificate`,
+  `MarshalPEMPrivateKey`, `UnmarshalPEMPrivateKey`); `KeyBytes.MarshalJSON`
+  = hex-строка.
+- `GetDefaults()` — платформенные дефолты IfName/IfMTU (Windows:
+  `Yggdrasil`, 65535).
+
+### 2.7. address + ipv6rwc  [OK → addr.c + netif.c + keystore.c]
+
+- **address (Я-2.7.1):** префикс `GetPrefix() = {0x02}` → 200::/7; бит 0x01
+  первого байта различает узлы (0x02) и /64-подсети (0x03).
+  `AddrForKey(pub) Address` — BLAKE2b-трансформация ключа (как в C
+  `ygg_addr_for_key`); `Address.GetKey()` — ЧАСТИЧНЫЙ ключ (из битов
+  адреса; необратим!); `SubnetForKey`, `Subnet.GetKey()`, `IsValid`.
+- **ipv6rwc (Я-2.7.2):** `ReadWriteCloser` = `io.ReadWriteCloser` +
+  `Address()`, `Subnet()`, `MaxMTU()`, `SetMTU(u)`; `NewReadWriteCloser(c
+  *core.Core)`. `keyStore` — таблица адрес→ключ (`update(key)`, таймауты
+  `resetTimeout`), `sendToAddress/sendToSubnet` (с буферизацией до lookup),
+  `sendKeyLookup(partial)` — partial-key lookup по неизвестному адресу,
+  `oobHandler` — обработка служебных пакетов (key response).
+  C-аналог: `ygg_netif` (+ pending-очередь + `ygg_keystore`).
+
+### 2.8. multicast  [Н → гэп 5]
+
+`Multicast{New(core, log, opts…)}`; группа по умолчанию
+**`[ff02::114]:9001`** (`GroupAddress` — опция); опции
+`MulticastInterface{Regex, Beacon, Listen, Port, Priority, Password}`.
+`multicastAdvertisement` (wire-контракт):
+```
+u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
+```
+`_announce()` — рассылка; `listen()` — приём; `AnnounceNow()`;
+`_getAllowedInterfaces` — фильтр по Regex; `SetupAdminHandlers` (getMulticastInterfaces).
+
+### 2.9. tun  [Ч: host-UDP endpoint = замена; настоящий TUN — будущее]
+
+- `ReadWriteCloser` interface (контракт потребителя):
+  `io.ReadWriteCloser + Address() address.Address + Subnet() address.Subnet
+  + MaxMTU() uint64 + SetMTU(uint64)`.
+- `TunAdapter{New(rwc, log, opts…), Name(), MTU(), IsStarted(), Stop()}`;
+  опции `InterfaceName, InterfaceMTU, FileDescriptor`; `DefaultMTU()/MaximumMTU()`.
+- Цикл `read/queue/write` (iface.go): пакеты из TUN → rwc.Write; из rwc.Read
+  → TUN; включён/выключен (`isEnabled`); ICMPv6-хелперы (`ipv6rwc/icmpv6.go`).
+- C-решение гэпа 1: `ygg_hostudp` (сырые IPv6-пакеты по UDP-датаграммам,
+  attach нулевой датаграммой) — семантический эквивалент rwc; см.
+  `tests/interop_xp_host_udp_echo.bat` (30/30).
+
+### 2.10. cmd/yggdrasil + yggdrasilctl  [OK по CLI-контракту]
+`yggdrasil -genconf [-json] -useconffile/-c -autoconf …`; `yggdrasilctl` —
+админ-клиент. C-CLI (`yggdrasil-c`, `yggstack-c`) повторяет этот словарь.
+
+---
+
+## 3. yggstack-go — контракт
+
+### 3.1. netstack (gVisor)  [Ч — в C заменён собственным стеком]
+
+- `YggdrasilNetstack{CreateYggdrasilNetstack(ygg *core.Core)}` — userspace
+  TCP/IP поверх `ipv6rwc`; `DialContext/DialTCP/DialUDP/ListenTCP/ListenUDP`.
+- `YggdrasilNIC` — реализация `stack.LinkEndpoint` поверх rwc
+  (`writePacket/WritePackets/queuePacket`, MTU, `MaxHeaderLength=40`).
+- **C-девиация (С-1):** вместо gVisor — `tcp_stack.c`/`tcp_wire.c`
+  (собственный userland TCP) + `socks5*.c`; сетевое поведение обязано
+  совпадать по семантике маппингов/прокси (С-2…С-5), не по коду.
+
+### 3.2. types — маппинги, резолвер, прокси  [OK → tcp_forward.c/udp_forward.c/dns.c]
+
+| Пункт | Контракт |
+|---|---|
+| С-2.2.1 | Грамматика маппинга (`parseMappingString`): `PORT` (порт=порт), `P1:P2`, `P1:HOST:P2`, `HOST:P1:HOST:P2`. Применяется к `-remote-tcp/-local-tcp/-remote-udp/-local-udp`. |
+| С-2.2.2 | `TCPMapping/UDPMapping`, `TCP/UDPLocalMappings`, `TCP/UDPRemoteMappings` — flag.Value (String/Set). |
+| С-2.2.3 | `NameResolver{NewNameResolver(netstack, nameserver string)}`; `Resolve(ctx, name) (ctx, net.IP, err)` — строго AAAA через Yggdrasil-UDP к nameserver; `*.pk.ygg` = оффлайн-резолв hex-ключа (не хост-DNS). |
+| С-2.2.4 | `ProxyTCP(mtu, c1, c2)` — двунаправленная байтовая труба с учётом MTU; `ReverseProxyUDP(mtu, dst PacketConn, dstAddr, src Conn)`. |
+| С-2.2.5 | cmd/yggstack CLI: `-socks`, `-nameserver`, `-remote-tcp P:HOST:PORT`, `-local-tcp HOST:PORT:[YGG]:P`, `-remote-udp`, `-local-udp`; `UDPSession` — per-flow состояние UDP-релея (источник из первого датаграмма). |
+
+---
+
+## 4. Сводный чек-лист портирования (нумерованный)
+
+Ниже — рабочий список «по пунктам» для продолжения портирования.
+Статусы соответствуют `docs/*-compatibility.md` на 2026-12-17.
+
+**ironwood**
+1. [OK] И-1.1.* types, И-1.2.1–1.2.9 (network полностью: router,
+   pathfinder, peers+monitor, blooms, queue, traffic, wire).
+2. [OK] И-1.3.* encrypted (сессии, ratchet, GroupPassword).
+3. [ ] И-1.4 signed (опционально).
+
+**yggdrasil core**
+4. [OK] Я-2.1.* API Core, Я-2.3 handshake (123 Б), Я-2.4 proto/nodeinfo,
+   Я-2.5 admin, Я-2.6 config, Я-2.7 address/ipv6rwc.
+5. [Ч] Я-2.2 link: только TCP. **Остаток гэпа 5:** TLS (+SNI), UNIX-сокеты,
+   SOCKS-дозвон, QUIC, WS/WSS; per-interface binding (`sintf` →
+   InterfacePeers) — реальная привязка к интерфейсу.
+6. [ ] Я-2.8 multicast discovery (объявление `[ff02::114]:9001`, формат из
+   §2.8, опции MulticastInterfaces).
+7. [Ч] Я-2.9 tun: host-UDP endpoint есть (гэп 1 закрыт); настоящий TUN
+   (wintun/TAP) — не требуется для XP, зафиксировать как платформенную
+   опцию.
+
+**yggstack**
+8. [OK] С-2.2.1–2.2.5 (маппинги, резолвер, прокси, CLI) — с C-девиацией С-1
+   (собственный TCP вместо gVisor).
+9. [ ] Остаток гэпа 2: multi-hop SOCKS5 через реальную сеть
+   (`interop_cnode_udp_forward` покрывает локально; нужен XP-прогон в
+   стиле `interop_xp_service_forward.bat`).
+
+**Доп. требования поверх fixtures (гэп 6)**
+10. [ ] Handshake-тесты: отрицательные кейсы метаданных (preamble/length/
+    подпись/пароль), расширение URI-тестов (все параметры query), HJSON:
+    строгая сверка с Go `hjson-go/v4` на дельта-фикстурах.
+
+**Правила сверки (контракт процесса)**
+- Каждый пункт закрывается тестом (unit или live) + коммитом на XP.
+- Байтовые форматы §2.3, §2.8, И-1.2.3 сверяются с Go-референсом
+  пакет-в-пакет; любое отклонение — только с пометкой в
+  docs/*-compatibility.md.
+- Имена admin-обработчиков и полей JSON §2.5 — неизменяемы (их видит
+  yggdrasilctl/сторонние клиенты).

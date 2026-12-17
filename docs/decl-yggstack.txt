@@ -1,0 +1,57 @@
+src/netstack/netstack.go:20:type YggdrasilNetstack struct {
+src/netstack/netstack.go:25:func CreateYggdrasilNetstack(ygg *core.Core) (*YggdrasilNetstack, error) {
+src/netstack/netstack.go:46:func (s *YggdrasilNetstack) Close() {
+src/netstack/netstack.go:52:func convertToFullAddr(ip net.IP, port int) (tcpip.FullAddress, tcpip.NetworkProtocolNumber, error) {
+src/netstack/netstack.go:65:func convertToFullAddrFromString(endpoint string) (tcpip.FullAddress, tcpip.NetworkProtocolNumber, error) {
+src/netstack/netstack.go:79:func (s *YggdrasilNetstack) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+src/netstack/netstack.go:98:func (s *YggdrasilNetstack) DialTCP(addr *net.TCPAddr) (*gonet.TCPConn, error) {
+src/netstack/netstack.go:103:func (s *YggdrasilNetstack) DialUDP(addr *net.UDPAddr) (*gonet.UDPConn, error) {
+src/netstack/netstack.go:108:func (s *YggdrasilNetstack) ListenTCP(addr *net.TCPAddr) (net.Listener, error) {
+src/netstack/netstack.go:113:func (s *YggdrasilNetstack) ListenUDP(addr *net.UDPAddr) (*gonet.UDPConn, error) {
+src/netstack/yggdrasil.go:19:type YggdrasilNIC struct {
+src/netstack/yggdrasil.go:30:func (s *YggdrasilNetstack) NewYggdrasilNIC(ygg *core.Core) tcpip.Error {
+src/netstack/yggdrasil.go:123:func (e *YggdrasilNIC) queuePacket(b []byte) bool {
+src/netstack/yggdrasil.go:138:func (e *YggdrasilNIC) Attach(dispatcher stack.NetworkDispatcher) { e.dispatcher = dispatcher }
+src/netstack/yggdrasil.go:140:func (e *YggdrasilNIC) IsAttached() bool { return e.dispatcher != nil }
+src/netstack/yggdrasil.go:142:func (e *YggdrasilNIC) MTU() uint32 { return uint32(e.ipv6rwc.MTU()) }
+src/netstack/yggdrasil.go:144:func (e *YggdrasilNIC) SetMTU(uint32) {}
+src/netstack/yggdrasil.go:146:func (*YggdrasilNIC) Capabilities() stack.LinkEndpointCapabilities { return stack.CapabilityNone }
+src/netstack/yggdrasil.go:148:func (*YggdrasilNIC) MaxHeaderLength() uint16 { return 40 }
+src/netstack/yggdrasil.go:150:func (*YggdrasilNIC) LinkAddress() tcpip.LinkAddress { return "" }
+src/netstack/yggdrasil.go:152:func (*YggdrasilNIC) SetLinkAddress(tcpip.LinkAddress) {}
+src/netstack/yggdrasil.go:154:func (*YggdrasilNIC) Wait() {}
+src/netstack/yggdrasil.go:156:func (e *YggdrasilNIC) writePacket(
+src/netstack/yggdrasil.go:177:func (e *YggdrasilNIC) WritePackets(
+src/netstack/yggdrasil.go:209:func (e *YggdrasilNIC) WriteRawPacket(*stack.PacketBuffer) tcpip.Error {
+src/netstack/yggdrasil.go:213:func (*YggdrasilNIC) ARPHardwareType() header.ARPHardwareType {
+src/netstack/yggdrasil.go:217:func (e *YggdrasilNIC) AddHeader(*stack.PacketBuffer) {
+src/netstack/yggdrasil.go:220:func (e *YggdrasilNIC) ParseHeader(*stack.PacketBuffer) bool {
+src/netstack/yggdrasil.go:226:func (e *YggdrasilNIC) Close() {
+src/netstack/yggdrasil.go:231:func (e *YggdrasilNIC) SetOnCloseAction(func()) {}
+src/types/mapping.go:10:func parseMappingString(value string) (first_address string, first_port int, second_address string, second_port int, err error) {
+src/types/mapping.go:165:type TCPMapping struct {
+src/types/mapping.go:170:type TCPLocalMappings []TCPMapping
+src/types/mapping.go:172:func (m *TCPLocalMappings) String() string {
+src/types/mapping.go:176:func (m *TCPLocalMappings) Set(value string) error {
+src/types/mapping.go:224:type TCPRemoteMappings []TCPMapping
+src/types/mapping.go:226:func (m *TCPRemoteMappings) String() string {
+src/types/mapping.go:230:func (m *TCPRemoteMappings) Set(value string) error {
+src/types/mapping.go:277:type UDPMapping struct {
+src/types/mapping.go:282:type UDPLocalMappings []UDPMapping
+src/types/mapping.go:284:func (m *UDPLocalMappings) String() string {
+src/types/mapping.go:288:func (m *UDPLocalMappings) Set(value string) error {
+src/types/mapping.go:336:type UDPRemoteMappings []UDPMapping
+src/types/mapping.go:338:func (m *UDPRemoteMappings) String() string {
+src/types/mapping.go:342:func (m *UDPRemoteMappings) Set(value string) error {
+src/types/resolver.go:17:type NameResolver struct {
+src/types/resolver.go:21:func NewNameResolver(stack *netstack.YggdrasilNetstack, nameserver string) *NameResolver {
+src/types/resolver.go:42:func (r *NameResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
+src/types/tcpproxy.go:7:func tcpProxyFunc(mtu uint64, dst, src net.Conn) error {
+src/types/tcpproxy.go:23:func ProxyTCP(mtu uint64, c1, c2 net.Conn) error {
+src/types/udpproxy.go:7:func ReverseProxyUDP(mtu uint64, dst net.PacketConn, dstAddr net.Addr, src net.Conn) error {
+cmd/yggstack/main.go:38:type node struct {
+cmd/yggstack/main.go:46:type UDPSession struct {
+cmd/yggstack/main.go:52:func main() {
+cmd/yggstack/main.go:554:func isErrorAddressAlreadyInUse(err error) bool {
+cmd/yggstack/main.go:574:func panicOrInterrupt(ctx context.Context, err error) {
+cmd/yggstack/main.go:582:func setLogLevel(loglevel string, logger *log.Logger) {

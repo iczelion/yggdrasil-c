@@ -1,0 +1,406 @@
+src/address/address.go:10:type Address [16]byte
+src/address/address.go:13:type Subnet [8]byte
+src/address/address.go:19:func GetPrefix() [1]byte {
+src/address/address.go:24:func (a *Address) IsValid() bool {
+src/address/address.go:35:func (s *Subnet) IsValid() bool {
+src/address/address.go:51:func AddrForKey(publicKey ed25519.PublicKey) *Address {
+src/address/address.go:101:func SubnetForKey(publicKey ed25519.PublicKey) *Subnet {
+src/address/address.go:118:func (a *Address) GetKey() ed25519.PublicKey {
+src/address/address.go:146:func (s *Subnet) GetKey() ed25519.PublicKey {
+src/admin/addpeer.go:8:type AddPeerRequest struct {
+src/admin/addpeer.go:13:type AddPeerResponse struct{}
+src/admin/addpeer.go:15:func (a *AdminSocket) addPeerHandler(req *AddPeerRequest, _ *AddPeerResponse) error {
+src/admin/admin.go:22:type AdminSocket struct {
+src/admin/admin.go:33:type AdminSocketRequest struct {
+src/admin/admin.go:39:type AdminSocketResponse struct {
+src/admin/admin.go:46:type handler struct {
+src/admin/admin.go:52:type ListResponse struct {
+src/admin/admin.go:56:type ListEntry struct {
+src/admin/admin.go:63:func (a *AdminSocket) AddHandler(name, desc string, args []string, handlerfunc core.AddHandlerFunc) error {
+src/admin/admin.go:76:func New(c *core.Core, log core.Logger, opts ...SetupOption) (*AdminSocket, error) {
+src/admin/admin.go:160:func (a *AdminSocket) SetupAdminHandlers() {
+src/admin/admin.go:262:func (a *AdminSocket) IsStarted() bool {
+src/admin/admin.go:274:func (a *AdminSocket) Stop() error {
+src/admin/admin.go:290:func (a *AdminSocket) listen() {
+src/admin/admin.go:309:func (a *AdminSocket) handleRequest(conn net.Conn) {
+src/admin/admin.go:373:type DataUnit uint64
+src/admin/admin.go:375:func (d DataUnit) String() string {
+src/admin/error.go:3:type ErrorResponse struct {
+src/admin/getpaths.go:12:type GetPathsRequest struct {
+src/admin/getpaths.go:15:type GetPathsResponse struct {
+src/admin/getpaths.go:19:type PathEntry struct {
+src/admin/getpaths.go:26:func (a *AdminSocket) getPathsHandler(_ *GetPathsRequest, res *GetPathsResponse) error {
+src/admin/getpeers.go:13:type GetPeersRequest struct {
+src/admin/getpeers.go:17:type GetPeersResponse struct {
+src/admin/getpeers.go:21:type PeerEntry struct {
+src/admin/getpeers.go:40:func (a *AdminSocket) getPeersHandler(req *GetPeersRequest, res *GetPeersResponse) error {
+src/admin/getpeers.go:81:func sortByDefault(a, b PeerEntry) int {
+src/admin/getpeers.go:103:func sortByCost(a, b PeerEntry) int {
+src/admin/getpeers.go:119:func sortByUptime(a, b PeerEntry) int {
+src/admin/getself.go:9:type GetSelfRequest struct{}
+src/admin/getself.go:11:type GetSelfResponse struct {
+src/admin/getself.go:20:func (a *AdminSocket) getSelfHandler(_ *GetSelfRequest, res *GetSelfResponse) error {
+src/admin/getsessions.go:12:type GetSessionsRequest struct{}
+src/admin/getsessions.go:14:type GetSessionsResponse struct {
+src/admin/getsessions.go:18:type SessionEntry struct {
+src/admin/getsessions.go:26:func (a *AdminSocket) getSessionsHandler(_ *GetSessionsRequest, res *GetSessionsResponse) error {
+src/admin/gettree.go:12:type GetTreeRequest struct{}
+src/admin/gettree.go:14:type GetTreeResponse struct {
+src/admin/gettree.go:18:type TreeEntry struct {
+src/admin/gettree.go:25:func (a *AdminSocket) getTreeHandler(_ *GetTreeRequest, res *GetTreeResponse) error {
+src/admin/options.go:16:func (c *AdminSocket) _applyOption(opt SetupOption) {
+src/admin/options.go:25:type SetupOption interface {
+src/admin/options.go:29:type ListenAddress string
+src/admin/options.go:31:func (a ListenAddress) isSetupOption() {}
+src/admin/options.go:33:type LogLookups struct{}
+src/admin/options.go:35:func (l LogLookups) isSetupOption() {}
+src/admin/options.go:37:func (a *AdminSocket) logLookups() {
+src/admin/removepeer.go:8:type RemovePeerRequest struct {
+src/admin/removepeer.go:13:type RemovePeerResponse struct{}
+src/admin/removepeer.go:15:func (a *AdminSocket) removePeerHandler(req *RemovePeerRequest, _ *RemovePeerResponse) error {
+src/config/config.go:42:type NodeConfig struct {
+src/config/config.go:60:type MulticastInterfaceConfig struct {
+src/config/config.go:72:func GenerateConfig() *NodeConfig {
+src/config/config.go:93:func (cfg *NodeConfig) ReadFrom(r io.Reader) (int64, error) {
+src/config/config.go:123:func (cfg *NodeConfig) UnmarshalHJSON(b []byte) error {
+src/config/config.go:130:func (cfg *NodeConfig) postprocessConfig() error {
+src/config/config.go:165:func (cfg *NodeConfig) GenerateSelfSignedCertificate() error {
+src/config/config.go:182:func (cfg *NodeConfig) MarshalPEMCertificate() ([]byte, error) {
+src/config/config.go:210:func (cfg *NodeConfig) NewPrivateKey() {
+src/config/config.go:218:func (cfg *NodeConfig) MarshalPEMPrivateKey() ([]byte, error) {
+src/config/config.go:230:func (cfg *NodeConfig) UnmarshalPEMPrivateKey(b []byte) error {
+src/config/config.go:253:type KeyBytes []byte
+src/config/config.go:255:func (k KeyBytes) MarshalJSON() ([]byte, error) {
+src/config/config.go:259:func (k *KeyBytes) UnmarshalJSON(b []byte) error {
+src/config/defaults.go:9:type platformDefaultParameters struct {
+src/config/defaults.go:25:func GetDefaults() platformDefaultParameters {
+src/config/defaults_darwin.go:7:func getDefaults() platformDefaultParameters {
+src/config/defaults_freebsd.go:7:func getDefaults() platformDefaultParameters {
+src/config/defaults_linux.go:7:func getDefaults() platformDefaultParameters {
+src/config/defaults_openbsd.go:7:func getDefaults() platformDefaultParameters {
+src/config/defaults_other.go:7:func getDefaults() platformDefaultParameters {
+src/config/defaults_windows.go:7:func getDefaults() platformDefaultParameters {
+src/core/api.go:17:type SelfInfo struct {
+src/core/api.go:22:type PeerInfo struct {
+src/core/api.go:42:type TreeEntryInfo struct {
+src/core/api.go:50:type PathEntryInfo struct {
+src/core/api.go:56:type SessionInfo struct {
+src/core/api.go:63:func (c *Core) GetSelf() SelfInfo {
+src/core/api.go:71:func (c *Core) GetPeers() []PeerInfo {
+src/core/api.go:111:func (c *Core) GetTree() []TreeEntryInfo {
+src/core/api.go:126:func (c *Core) GetPaths() []PathEntryInfo {
+src/core/api.go:139:func (c *Core) GetSessions() []SessionInfo {
+src/core/api.go:156:func (c *Core) Listen(u *url.URL, sintf string) (*Listener, error) {
+src/core/api.go:163:func (c *Core) ListenLocal(u *url.URL, sintf string) (*Listener, error) {
+src/core/api.go:172:func (c *Core) Address() net.IP {
+src/core/api.go:182:func (c *Core) Subnet() net.IPNet {
+src/core/api.go:192:func (c *Core) SetLogger(log Logger) {
+src/core/api.go:203:func (c *Core) AddPeer(u *url.URL, sintf string) error {
+src/core/api.go:209:func (c *Core) RemovePeer(u *url.URL, sintf string) error {
+src/core/api.go:221:func (c *Core) CallPeer(u *url.URL, sintf string) error {
+src/core/api.go:225:func (c *Core) PublicKey() ed25519.PublicKey {
+src/core/api.go:231:type AddHandler interface {
+src/core/api.go:235:type AddHandlerFunc func(json.RawMessage) (any, error)
+src/core/api.go:239:func (c *Core) SetAdmin(a AddHandler) error {
+src/core/core.go:24:type Core struct {
+src/core/core.go:50:func New(cert *tls.Certificate, logger Logger, opts ...SetupOption) (*Core, error) {
+src/core/core.go:138:func (c *Core) RetryPeersNow() {
+src/core/core.go:150:func (c *Core) Stop() {
+src/core/core.go:159:func (c *Core) _close() error {
+src/core/core.go:166:func (c *Core) MTU() uint64 {
+src/core/core.go:172:func (c *Core) ReadFrom(p []byte) (n int, from net.Addr, err error) {
+src/core/core.go:203:func (c *Core) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+src/core/core.go:215:func (c *Core) doPathNotify(key ed25519.PublicKey) {
+src/core/core.go:223:func (c *Core) SetPathNotify(notify func(ed25519.PublicKey)) {
+src/core/core.go:229:type Logger interface {
+src/core/debug.go:11:func init() {
+src/core/link.go:22:type linkType int
+src/core/link.go:33:type links struct {
+src/core/link.go:48:type linkProtocol interface {
+src/core/link.go:54:type linkInfo struct {
+src/core/link.go:60:type link struct {
+src/core/link.go:72:type linkOptions struct {
+src/core/link.go:80:type Listener struct {
+src/core/link.go:86:func (l *Listener) Addr() net.Addr {
+src/core/link.go:90:func (l *links) init(c *Core) error {
+src/core/link.go:106:func (l *links) _updateAverages() {
+src/core/link.go:132:func (l *links) shutdown() {
+src/core/link.go:145:type linkError string
+src/core/link.go:147:func (e linkError) Error() string { return string(e) }
+src/core/link.go:160:func (l *links) add(u *url.URL, sintf string, linkType linkType) error {
+src/core/link.go:416:func (l *links) remove(u *url.URL, sintf string, _ linkType) error {
+src/core/link.go:443:func (l *links) listen(u *url.URL, sintf string, local bool) (*Listener, error) {
+src/core/link.go:591:func (l *links) connect(ctx context.Context, u *url.URL, info linkInfo, options linkOptions) (net.Conn, error) {
+src/core/link.go:599:func (l *links) dialerFor(u *url.URL) (linkProtocol, error) {
+src/core/link.go:622:func (l *links) handler(linkType linkType, options linkOptions, conn net.Conn, success func(), local bool) error {
+src/core/link.go:712:func (l *links) findSuitableIP(url *url.URL, fn func(hostname string, ip net.IP, port int) (net.Conn, error)) (net.Conn, error) {
+src/core/link.go:758:func urlForLinkInfo(u url.URL) url.URL {
+src/core/link.go:763:type linkConn struct {
+src/core/link.go:776:func (c *linkConn) Read(p []byte) (n int, err error) {
+src/core/link.go:782:func (c *linkConn) Write(p []byte) (n int, err error) {
+src/core/link_quic.go:15:type linkQUIC struct {
+src/core/link_quic.go:22:type linkQUICStream struct {
+src/core/link_quic.go:27:type linkQUICListener struct {
+src/core/link_quic.go:32:func (l *linkQUICListener) Accept() (net.Conn, error) {
+src/core/link_quic.go:40:func (l *links) newLinkQUIC() *linkQUIC {
+src/core/link_quic.go:55:func (l *linkQUIC) dial(ctx context.Context, url *url.URL, info linkInfo, options linkOptions) (net.Conn, error) {
+src/core/link_quic.go:80:func (l *linkQUIC) listen(ctx context.Context, url *url.URL, _ string) (net.Listener, error) {
+src/core/link_quic.go:107:func (l *linkQUIC) waitForStream(ctx context.Context, qc *quic.Conn, ch chan *linkQUICStream) {
+src/core/link_socks.go:14:type linkSOCKS struct {
+src/core/link_socks.go:18:func (l *links) newLinkSOCKS() *linkSOCKS {
+src/core/link_socks.go:25:func (l *linkSOCKS) dial(ctx context.Context, url *url.URL, info linkInfo, options linkOptions) (net.Conn, error) {
+src/core/link_socks.go:70:func (l *linkSOCKS) listen(ctx context.Context, url *url.URL, _ string) (net.Listener, error) {
+src/core/link_tcp.go:13:type linkTCP struct {
+src/core/link_tcp.go:19:func (l *links) newLinkTCP() *linkTCP {
+src/core/link_tcp.go:30:func (l *linkTCP) dial(ctx context.Context, url *url.URL, info linkInfo, options linkOptions) (net.Conn, error) {
+src/core/link_tcp.go:44:func (l *linkTCP) listen(ctx context.Context, url *url.URL, sintf string) (net.Listener, error) {
+src/core/link_tcp.go:54:func (l *linkTCP) dialerFor(dst *net.TCPAddr, sintf string) (*net.Dialer, error) {
+src/core/link_tcp_darwin.go:13:func (t *linkTCP) tcpContext(network, address string, c syscall.RawConn) error {
+src/core/link_tcp_darwin.go:30:func (t *linkTCP) getControl(_ string) func(string, string, syscall.RawConn) error {
+src/core/link_tcp_linux.go:13:func (t *linkTCP) tcpContext(network, address string, c syscall.RawConn) error {
+src/core/link_tcp_linux.go:17:func (t *linkTCP) getControl(sintf string) func(string, string, syscall.RawConn) error {
+src/core/link_tcp_other.go:11:func (t *linkTCP) tcpContext(network, address string, c syscall.RawConn) error {
+src/core/link_tcp_other.go:15:func (t *linkTCP) getControl(sintf string) func(string, string, syscall.RawConn) error {
+src/core/link_tls.go:13:type linkTLS struct {
+src/core/link_tls.go:21:func (l *links) newLinkTLS(tcp *linkTCP) *linkTLS {
+src/core/link_tls.go:34:func (l *linkTLS) dial(ctx context.Context, url *url.URL, info linkInfo, options linkOptions) (net.Conn, error) {
+src/core/link_tls.go:59:func (l *linkTLS) listen(ctx context.Context, url *url.URL, sintf string) (net.Listener, error) {
+src/core/link_unix.go:12:type linkUNIX struct {
+src/core/link_unix.go:19:func (l *links) newLinkUNIX() *linkUNIX {
+src/core/link_unix.go:33:func (l *linkUNIX) dial(ctx context.Context, url *url.URL, info linkInfo, options linkOptions) (net.Conn, error) {
+src/core/link_unix.go:41:func (l *linkUNIX) listen(ctx context.Context, url *url.URL, _ string) (net.Listener, error) {
+src/core/link_ws.go:15:type linkWS struct {
+src/core/link_ws.go:21:type linkWSConn struct {
+src/core/link_ws.go:25:type linkWSListener struct {
+src/core/link_ws.go:32:type wsServer struct {
+src/core/link_ws.go:38:func (l *linkWSListener) Accept() (net.Conn, error) {
+src/core/link_ws.go:46:func (l *linkWSListener) Addr() net.Addr {
+src/core/link_ws.go:50:func (l *linkWSListener) Close() error {
+src/core/link_ws.go:57:func (s *wsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+src/core/link_ws.go:79:func (l *links) newLinkWS() *linkWS {
+src/core/link_ws.go:89:func wsAcceptOptions(url *url.URL) *websocket.AcceptOptions {
+src/core/link_ws.go:108:func (l *linkWS) dial(ctx context.Context, url *url.URL, info linkInfo, options linkOptions) (net.Conn, error) {
+src/core/link_ws.go:144:func (l *linkWS) listen(ctx context.Context, url *url.URL, _ string) (net.Listener, error) {
+src/core/link_wss.go:16:type linkWSS struct {
+src/core/link_wss.go:22:type linkWSSConn struct {
+src/core/link_wss.go:26:func (l *links) newLinkWSS() *linkWSS {
+src/core/link_wss.go:34:func (l *linkWSS) dial(ctx context.Context, url *url.URL, info linkInfo, options linkOptions) (net.Conn, error) {
+src/core/link_wss.go:79:func (l *linkWSS) listen(ctx context.Context, url *url.URL, _ string) (net.Listener, error) {
+src/core/nodeinfo.go:18:type nodeinfo struct {
+src/core/nodeinfo.go:25:type nodeinfoCallback struct {
+src/core/nodeinfo.go:32:func (m *nodeinfo) init(proto *protoHandler) {
+src/core/nodeinfo.go:38:func (m *nodeinfo) _init(proto *protoHandler) {
+src/core/nodeinfo.go:44:func (m *nodeinfo) _cleanup() {
+src/core/nodeinfo.go:55:func (m *nodeinfo) _addCallback(sender keyArray, call func(nodeinfo json.RawMessage)) {
+src/core/nodeinfo.go:63:func (m *nodeinfo) _callback(sender keyArray, nodeinfo json.RawMessage) {
+src/core/nodeinfo.go:70:func (m *nodeinfo) _getNodeInfo() json.RawMessage {
+src/core/nodeinfo.go:75:func (m *nodeinfo) setNodeInfo(given map[string]any, privacy bool) (err error) {
+src/core/nodeinfo.go:82:func (m *nodeinfo) _setNodeInfo(given map[string]any, privacy bool) error {
+src/core/nodeinfo.go:103:func (m *nodeinfo) sendReq(from phony.Actor, key keyArray, callback func(nodeinfo json.RawMessage)) {
+src/core/nodeinfo.go:109:func (m *nodeinfo) _sendReq(key keyArray, callback func(nodeinfo json.RawMessage)) {
+src/core/nodeinfo.go:116:func (m *nodeinfo) handleReq(from phony.Actor, key keyArray) {
+src/core/nodeinfo.go:122:func (m *nodeinfo) handleRes(from phony.Actor, key keyArray, info json.RawMessage) {
+src/core/nodeinfo.go:128:func (m *nodeinfo) _sendRes(key keyArray) {
+src/core/nodeinfo.go:135:type GetNodeInfoRequest struct {
+src/core/nodeinfo.go:138:type GetNodeInfoResponse map[string]json.RawMessage
+src/core/nodeinfo.go:140:func (m *nodeinfo) nodeInfoAdminHandler(in json.RawMessage) (any, error) {
+src/core/options.go:10:func (c *Core) _applyOption(opt SetupOption) (err error) {
+src/core/options.go:44:type SetupOption interface {
+src/core/options.go:48:type ListenAddress string
+src/core/options.go:49:type Peer struct {
+src/core/options.go:53:type NodeInfo map[string]any
+src/core/options.go:54:type NodeInfoPrivacy bool
+src/core/options.go:55:type AllowedPublicKey ed25519.PublicKey
+src/core/options.go:56:type PeerFilter func(net.IP) bool
+src/core/options.go:57:type GroupPassword string
+src/core/options.go:59:func (a ListenAddress) isSetupOption()    {}
+src/core/options.go:60:func (a Peer) isSetupOption()             {}
+src/core/options.go:61:func (a NodeInfo) isSetupOption()         {}
+src/core/options.go:62:func (a NodeInfoPrivacy) isSetupOption()  {}
+src/core/options.go:63:func (a AllowedPublicKey) isSetupOption() {}
+src/core/options.go:64:func (a PeerFilter) isSetupOption()       {}
+src/core/options.go:65:func (a GroupPassword) isSetupOption()    {}
+src/core/pool.go:7:func allocBytes(size int) []byte {
+src/core/pool.go:15:func freeBytes(bs []byte) {
+src/core/proto.go:28:type reqInfo struct {
+src/core/proto.go:33:type keyArray [ed25519.PublicKeySize]byte
+src/core/proto.go:35:type protoHandler struct {
+src/core/proto.go:46:func (p *protoHandler) init(core *Core) {
+src/core/proto.go:57:func (p *protoHandler) handleProto(from phony.Actor, key keyArray, bs []byte) {
+src/core/proto.go:72:func (p *protoHandler) handleDebug(from phony.Actor, key keyArray, bs []byte) {
+src/core/proto.go:78:func (p *protoHandler) _handleDebug(key keyArray, bs []byte) {
+src/core/proto.go:99:func (p *protoHandler) _sendDebug(key keyArray, dType uint8, data []byte) {
+src/core/proto.go:106:func (p *protoHandler) sendGetSelfRequest(key keyArray, callback func([]byte)) {
+src/core/proto.go:126:func (p *protoHandler) _handleGetSelfRequest(key keyArray) {
+src/core/proto.go:139:func (p *protoHandler) _handleGetSelfResponse(key keyArray, bs []byte) {
+src/core/proto.go:149:func (p *protoHandler) sendGetPeersRequest(key keyArray, callback func([]byte)) {
+src/core/proto.go:169:func (p *protoHandler) _handleGetPeersRequest(key keyArray) {
+src/core/proto.go:183:func (p *protoHandler) _handleGetPeersResponse(key keyArray, bs []byte) {
+src/core/proto.go:193:func (p *protoHandler) sendGetTreeRequest(key keyArray, callback func([]byte)) {
+src/core/proto.go:213:func (p *protoHandler) _handleGetTreeRequest(key keyArray) {
+src/core/proto.go:227:func (p *protoHandler) _handleGetTreeResponse(key keyArray, bs []byte) {
+src/core/proto.go:237:type DebugGetSelfRequest struct {
+src/core/proto.go:241:type DebugGetSelfResponse map[string]any
+src/core/proto.go:243:func (p *protoHandler) getSelfHandler(in json.RawMessage) (any, error) {
+src/core/proto.go:278:type DebugGetPeersRequest struct {
+src/core/proto.go:282:type DebugGetPeersResponse map[string]any
+src/core/proto.go:284:func (p *protoHandler) getPeersHandler(in json.RawMessage) (any, error) {
+src/core/proto.go:329:type DebugGetTreeRequest struct {
+src/core/proto.go:333:type DebugGetTreeResponse map[string]any
+src/core/proto.go:335:func (p *protoHandler) getTreeHandler(in json.RawMessage) (any, error) {
+src/core/tls.go:8:func (c *Core) generateTLSConfig(cert *tls.Certificate) (*tls.Config, error) {
+src/core/tls.go:23:func (c *Core) verifyTLSCertificate(_ [][]byte, _ [][]*x509.Certificate) error {
+src/core/tls.go:27:func (c *Core) verifyTLSConnection(_ tls.ConnectionState) error {
+src/core/version.go:19:type version_metadata struct {
+src/core/version.go:40:type handshakeError string
+src/core/version.go:42:func (e handshakeError) Error() string { return string(e) }
+src/core/version.go:51:func version_getBaseMetadata() version_metadata {
+src/core/version.go:59:func (m *version_metadata) encode(privateKey ed25519.PrivateKey, password []byte) ([]byte, error) {
+src/core/version.go:99:func (m *version_metadata) decode(r io.Reader, password []byte) error {
+src/core/version.go:173:func (m *version_metadata) check() bool {
+src/ipv6rwc/icmpv6.go:20:type ICMPv6 struct{}
+src/ipv6rwc/icmpv6.go:23:func ipv6Header_Marshal(h *ipv6.Header) ([]byte, error) {
+src/ipv6rwc/icmpv6.go:43:func CreateICMPv6(dst net.IP, src net.IP, mtype ipv6.ICMPType, mcode int, mbody icmp.MessageBody) ([]byte, error) {
+src/ipv6rwc/ipv6rwc.go:31:type keyArray [ed25519.PublicKeySize]byte
+src/ipv6rwc/ipv6rwc.go:33:type keyStore struct {
+src/ipv6rwc/ipv6rwc.go:46:type keyInfo struct {
+src/ipv6rwc/ipv6rwc.go:53:type buffer struct {
+src/ipv6rwc/ipv6rwc.go:58:func (k *keyStore) init(c *core.Core) {
+src/ipv6rwc/ipv6rwc.go:77:func (k *keyStore) sendToAddress(addr address.Address, bs []byte) {
+src/ipv6rwc/ipv6rwc.go:106:func (k *keyStore) sendToSubnet(subnet address.Subnet, bs []byte) {
+src/ipv6rwc/ipv6rwc.go:135:func (k *keyStore) update(key ed25519.PublicKey) *keyInfo {
+src/ipv6rwc/ipv6rwc.go:166:func (k *keyStore) resetTimeout(info *keyInfo) {
+src/ipv6rwc/ipv6rwc.go:186:func (k *keyStore) oobHandler(fromKey, toKey ed25519.PublicKey, data []byte) { // nolint:unused
+src/ipv6rwc/ipv6rwc.go:209:func (k *keyStore) sendKeyLookup(partial ed25519.PublicKey) {
+src/ipv6rwc/ipv6rwc.go:220:func (k *keyStore) sendKeyResponse(dest ed25519.PublicKey) { // nolint:unused
+src/ipv6rwc/ipv6rwc.go:228:func (k *keyStore) readPC(p []byte) (int, error) {
+src/ipv6rwc/ipv6rwc.go:283:func (k *keyStore) writePC(bs []byte) (int, error) {
+src/ipv6rwc/ipv6rwc.go:318:func (k *keyStore) MaxMTU() uint64 {
+src/ipv6rwc/ipv6rwc.go:322:func (k *keyStore) SetMTU(mtu uint64) {
+src/ipv6rwc/ipv6rwc.go:334:func (k *keyStore) MTU() uint64 {
+src/ipv6rwc/ipv6rwc.go:341:type ReadWriteCloser struct {
+src/ipv6rwc/ipv6rwc.go:345:func NewReadWriteCloser(c *core.Core) *ReadWriteCloser {
+src/ipv6rwc/ipv6rwc.go:351:func (rwc *ReadWriteCloser) Address() address.Address {
+src/ipv6rwc/ipv6rwc.go:355:func (rwc *ReadWriteCloser) Subnet() address.Subnet {
+src/ipv6rwc/ipv6rwc.go:359:func (rwc *ReadWriteCloser) Read(p []byte) (n int, err error) {
+src/ipv6rwc/ipv6rwc.go:363:func (rwc *ReadWriteCloser) Write(p []byte) (n int, err error) {
+src/ipv6rwc/ipv6rwc.go:367:func (rwc *ReadWriteCloser) Close() error {
+src/multicast/admin.go:12:type GetMulticastInterfacesRequest struct{}
+src/multicast/admin.go:13:type GetMulticastInterfacesResponse struct {
+src/multicast/admin.go:17:type MulticastInterfaceState struct {
+src/multicast/admin.go:25:func (m *Multicast) getMulticastInterfacesHandler(_ *GetMulticastInterfacesRequest, res *GetMulticastInterfacesResponse) error {
+src/multicast/admin.go:49:func (m *Multicast) SetupAdminHandlers(a *admin.AdminSocket) {
+src/multicast/advertisement.go:9:type multicastAdvertisement struct {
+src/multicast/advertisement.go:17:func (m *multicastAdvertisement) MarshalBinary() ([]byte, error) {
+src/multicast/advertisement.go:28:func (m *multicastAdvertisement) UnmarshalBinary(b []byte) error {
+src/multicast/multicast.go:27:type Multicast struct {
+src/multicast/multicast.go:42:type interfaceInfo struct {
+src/multicast/multicast.go:53:type listenerInfo struct {
+src/multicast/multicast.go:63:func New(core *core.Core, log core.Logger, opts ...SetupOption) (*Multicast, error) {
+src/multicast/multicast.go:82:func (m *Multicast) _start() error {
+src/multicast/multicast.go:123:func (m *Multicast) IsStarted() bool {
+src/multicast/multicast.go:128:func (m *Multicast) Stop() error {
+src/multicast/multicast.go:137:func (m *Multicast) _stop() error {
+src/multicast/multicast.go:148:func (m *Multicast) _updateInterfaces() {
+src/multicast/multicast.go:171:func (m *Multicast) Interfaces() map[string]net.Interface {
+src/multicast/multicast.go:182:func (m *Multicast) _getAllowedInterfaces() map[string]*interfaceInfo {
+src/multicast/multicast.go:238:func (m *Multicast) AnnounceNow() {
+src/multicast/multicast.go:247:func (m *Multicast) _announce() {
+src/multicast/multicast.go:379:func (m *Multicast) listen() {
+src/multicast/multicast_darwin.go:11:func (m *Multicast) _multicastStarted() {
+src/multicast/multicast_darwin.go:15:func (m *Multicast) multicastReuse(network string, address string, c syscall.RawConn) error {
+src/multicast/multicast_darwin_cgo.go:32:func (m *Multicast) _multicastStarted() {
+src/multicast/multicast_darwin_cgo.go:48:func (m *Multicast) multicastReuse(network string, address string, c syscall.RawConn) error {
+src/multicast/multicast_other.go:7:func (m *Multicast) _multicastStarted() {
+src/multicast/multicast_other.go:11:func (m *Multicast) multicastReuse(network string, address string, c syscall.RawConn) error {
+src/multicast/multicast_unix.go:11:func (m *Multicast) _multicastStarted() {
+src/multicast/multicast_unix.go:15:func (m *Multicast) multicastReuse(network string, address string, c syscall.RawConn) error {
+src/multicast/multicast_windows.go:11:func (m *Multicast) _multicastStarted() {
+src/multicast/multicast_windows.go:15:func (m *Multicast) multicastReuse(network string, address string, c syscall.RawConn) error {
+src/multicast/options.go:5:func (m *Multicast) _applyOption(opt SetupOption) {
+src/multicast/options.go:14:type SetupOption interface {
+src/multicast/options.go:18:type MulticastInterface struct {
+src/multicast/options.go:27:type GroupAddress string
+src/multicast/options.go:29:func (a MulticastInterface) isSetupOption() {}
+src/multicast/options.go:30:func (a GroupAddress) isSetupOption()       {}
+src/tun/admin.go:9:type GetTUNRequest struct{}
+src/tun/admin.go:10:type GetTUNResponse struct {
+src/tun/admin.go:16:type TUNEntry struct {
+src/tun/admin.go:20:func (t *TunAdapter) getTUNHandler(req *GetTUNRequest, res *GetTUNResponse) error {
+src/tun/admin.go:30:func (t *TunAdapter) SetupAdminHandlers(a *admin.AdminSocket) {
+src/tun/iface.go:11:func (tun *TunAdapter) read() {
+src/tun/iface.go:36:func (tun *TunAdapter) queue() {
+src/tun/iface.go:50:func (tun *TunAdapter) write() {
+src/tun/options.go:3:func (m *TunAdapter) _applyOption(opt SetupOption) {
+src/tun/options.go:14:type SetupOption interface {
+src/tun/options.go:18:type InterfaceName string
+src/tun/options.go:19:type InterfaceMTU uint64
+src/tun/options.go:20:type FileDescriptor int32
+src/tun/options.go:22:func (a InterfaceName) isSetupOption()  {}
+src/tun/options.go:23:func (a InterfaceMTU) isSetupOption()   {}
+src/tun/options.go:24:func (a FileDescriptor) isSetupOption() {}
+src/tun/tun.go:23:type MTU uint16
+src/tun/tun.go:25:type ReadWriteCloser interface {
+src/tun/tun.go:37:type TunAdapter struct {
+src/tun/tun.go:57:func getSupportedMTU(mtu uint64) uint64 {
+src/tun/tun.go:69:func (tun *TunAdapter) Name() string {
+src/tun/tun.go:79:func (tun *TunAdapter) MTU() uint64 {
+src/tun/tun.go:84:func DefaultName() string {
+src/tun/tun.go:90:func DefaultMTU() uint64 {
+src/tun/tun.go:97:func MaximumMTU() uint64 {
+src/tun/tun.go:103:func New(rwc ReadWriteCloser, log core.Logger, opts ...SetupOption) (*TunAdapter, error) {
+src/tun/tun.go:114:func (tun *TunAdapter) _start() error {
+src/tun/tun.go:157:func (tun *TunAdapter) IsStarted() bool {
+src/tun/tun.go:167:func (tun *TunAdapter) Stop() error {
+src/tun/tun.go:175:func (tun *TunAdapter) _stop() error {
+src/tun/tun_darwin.go:21:func (tun *TunAdapter) setup(ifname string, addr string, mtu uint64) error {
+src/tun/tun_darwin.go:42:func (tun *TunAdapter) setupFD(fd int32, addr string, mtu uint64) error {
+src/tun/tun_darwin.go:74:type in6_addrlifetime struct {
+src/tun/tun_darwin.go:82:type sockaddr_in6 struct {
+src/tun/tun_darwin.go:92:type in6_aliasreq struct {
+src/tun/tun_darwin.go:101:type ifreq struct {
+src/tun/tun_darwin.go:108:func (tun *TunAdapter) setupAddress(addr string) error {
+src/tun/tun_freebsd.go:21:type in6_addrlifetime struct {
+src/tun/tun_freebsd.go:28:type sockaddr_in6 struct {
+src/tun/tun_freebsd.go:56:type in6_ifreq_addr struct {
+src/tun/tun_freebsd.go:61:type in6_ifreq_flags struct {
+src/tun/tun_freebsd.go:66:type in6_ifreq_lifetime struct {
+src/tun/tun_freebsd.go:72:func (tun *TunAdapter) setup(ifname string, addr string, mtu uint64) error {
+src/tun/tun_freebsd.go:90:func (tun *TunAdapter) setupFD(fd int32, addr string, mtu uint64) error {
+src/tun/tun_freebsd.go:94:func (tun *TunAdapter) setupAddress(addr string) error {
+src/tun/tun_linux.go:15:func (tun *TunAdapter) setup(ifname string, addr string, mtu uint64) error {
+src/tun/tun_linux.go:36:func (tun *TunAdapter) setupFD(fd int32, addr string, mtu uint64) error {
+src/tun/tun_linux.go:44:func (tun *TunAdapter) setupAddress(addr string) error {
+src/tun/tun_openbsd.go:21:type in6_addrlifetime struct {
+src/tun/tun_openbsd.go:29:type in6_addr [16]uint8
+src/tun/tun_openbsd.go:31:type sockaddr_in6 struct {
+src/tun/tun_openbsd.go:40:func (sa6 *sockaddr_in6) setSockaddr(addr [] /*16*/ byte /* net.IP or net.IPMask */) {
+src/tun/tun_openbsd.go:49:type in6_aliasreq struct {
+src/tun/tun_openbsd.go:59:func (tun *TunAdapter) setup(ifname string, addr string, mtu uint64) error {
+src/tun/tun_openbsd.go:77:func (tun *TunAdapter) setupFD(fd int32, addr string, mtu uint64) error {
+src/tun/tun_openbsd.go:81:func (tun *TunAdapter) setupAddress(addr string) error {
+src/tun/tun_other.go:15:func (tun *TunAdapter) setup(ifname string, addr string, mtu uint64) error {
+src/tun/tun_other.go:33:func (tun *TunAdapter) setupFD(fd int32, addr string, mtu uint64) error {
+src/tun/tun_other.go:39:func (tun *TunAdapter) setupAddress(addr string) error {
+src/tun/tun_windows.go:24:func (tun *TunAdapter) setup(ifname string, addr string, mtu uint64) error {
+src/tun/tun_windows.go:70:func (tun *TunAdapter) setupFD(fd int32, addr string, mtu uint64) error {
+src/tun/tun_windows.go:75:func (tun *TunAdapter) setupMTU(mtu uint64) error {
+src/tun/tun_windows.go:102:func (tun *TunAdapter) setupAddress(addr string) error {
+src/tun/tun_windows.go:132:func cleanupAddressesOnDisconnectedInterfaces(family winipcfg.AddressFamily, addresses []netip.Prefix) {
+src/version/version.go:8:func BuildName() string {
+src/version/version.go:17:func BuildVersion() string {
+cmd/genkeys/main.go:26:type keySet struct {
+cmd/genkeys/main.go:32:func main() {
+cmd/genkeys/main.go:61:func isBetter(oldPub, newPub ed25519.PublicKey) bool {
+cmd/genkeys/main.go:73:func doKeys(out chan<- keySet) {
+cmd/yggdrasil/chuser_other.go:7:func chuser(user, adminSockUrl string) error {
+cmd/yggdrasil/chuser_unix.go:16:func chuser(input, adminSockUrl string) error {
+cmd/yggdrasil/main.go:35:type node struct {
+cmd/yggdrasil/main.go:43:func main() {
+cmd/yggdrasil/main.go:338:func setLogLevel(loglevel string, logger *log.Logger) {
+cmd/yggdrasilctl/cmd_line_env.go:16:type CmdLineEnv struct {
+cmd/yggdrasilctl/cmd_line_env.go:22:func newCmdLineEnv() CmdLineEnv {
+cmd/yggdrasilctl/cmd_line_env.go:28:func (cmdLineEnv *CmdLineEnv) parseFlagsAndArgs() {
+cmd/yggdrasilctl/cmd_line_env.go:59:func (cmdLineEnv *CmdLineEnv) setEndpoint(logger *log.Logger) {
+cmd/yggdrasilctl/main.go:28:func main() {
+cmd/yggdrasilctl/main.go:38:func run() (exitCode int) {
