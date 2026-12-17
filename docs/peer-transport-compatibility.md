@@ -119,9 +119,16 @@ temporary Go helper and logs; failures retain artifacts automatically.
 
 ## Remaining work / known limits
 
-- Deliver packets consumed by `Core.ReadFrom` through a TUN/host UDP endpoint
-  and exercise an actual host application socket. The focused test validates a
-  Core-level request/reply only; it does not exercise the OS network stack.
+- DONE (2026-12-17): Core.ReadFrom packet delivery through a host UDP
+  endpoint to an actual host application socket. `yggdrasil-c -host-udp
+  HOST:PORT` binds the endpoint (one raw IPv6 packet per datagram; a
+  zero-length datagram attaches the sending socket as the host application;
+  host->mesh writes are validated like TUN writes, with pending-buffer
+  release keyed to PathNotify). `tests/interop_xp_host_udp_echo.bat` runs
+  two peered nodes plus a plain UDP-socket app on each side and echoes 30
+  raw IPv6/UDP packets through the mesh (HOST-UDP-TEST-PASS 30/30). A real
+  TUN device remains platform-specific future work; the endpoint is the
+  portable equivalent and exercises the OS network stack end to end.
 - DONE (2026-12-17): sustained route convergence and multi-hop TCP over the
   real Yggdrasil network. `tests/interop_xp_service_forward.bat` starts an
   ephemeral C node peered ONLY to public peers (no direct link to the daemon
@@ -181,7 +188,7 @@ and mismatched values are covered by the live session-interoperability probe.
 The focused 74-byte request / 91-byte reply verifies one IPv6/UDP round trip
 through Go Core and the encrypted C peer session. The SOCKS5 test verifies one-hop
 partial-key lookup/PathNotify, buffered-packet release, and a TCP echo through a
-temporary Go YggStack peer. TUN/host UDP delivery, multi-hop SOCKS5 over the
-real network, and general 0.5.x edge compatibility remain unverified;
-multi-hop TCP, public-network convergence, and the Windows XP service-forward
-were verified on 2026-12-17 (60/60 probes over a 30-minute soak).
+temporary Go YggStack peer. Multi-hop SOCKS5 over the real network and
+general 0.5.x edge compatibility remain unverified; TUN/host UDP delivery
+(Core.ReadFrom to a host application socket), multi-hop TCP, public-network
+convergence, and the Windows XP service-forward were verified on 2026-12-17.

@@ -25,6 +25,7 @@ ifeq ($(OS),Windows_NT)
   YGG_SESSION_CRYPTO_TEST := test_session_crypto.exe
   YGG_ADMIN_TEST := test_ygg_admin.exe
   YGG_SESSION_PROBE := session_interop_probe.exe
+  YGG_HOST_UDP_APP := host_udp_app.exe
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop.exe
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server.exe
   YGG_APP := yggdrasil-c.exe
@@ -46,6 +47,7 @@ else
   YGG_SESSION_CRYPTO_TEST := test_session_crypto
   YGG_ADMIN_TEST := test_ygg_admin
   YGG_SESSION_PROBE := session_interop_probe
+  YGG_HOST_UDP_APP := host_udp_app
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server
   YGG_APP := yggdrasil-c
@@ -82,13 +84,14 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
 $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             src/ygg/json.c src/ygg/admin.c \
             src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
-            src/ygg/blake2b.c src/ygg/peer_handshake.c \
+            src/ygg/hostudp.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
             src/ygg/sha256.c src/ygg/session_crypto.c \
             include/yggdrasil/node.h include/yggdrasil/config.h \
             include/yggdrasil/hjson.h include/yggdrasil/json.h \
             include/yggdrasil/admin.h include/yggdrasil/addr.h \
             include/yggdrasil/ip6.h include/yggdrasil/keystore.h \
-            include/yggdrasil/netif.h include/yggdrasil/blake2b.h \
+            include/yggdrasil/netif.h include/yggdrasil/hostudp.h \
+            include/yggdrasil/blake2b.h \
             include/yggdrasil/peer_handshake.h include/yggdrasil/sha256.h \
             include/yggdrasil/session_crypto.h \
             ironwood/include/ironwood/iw_packetconn.h \
@@ -97,7 +100,8 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c src/ygg/node.c \
 	    src/ygg/config.c src/ygg/hjson.c src/ygg/json.c src/ygg/admin.c \
 	    src/ygg/addr.c src/ygg/ip6.c \
-	    src/ygg/keystore.c src/ygg/netif.c src/ygg/blake2b.c \
+	    src/ygg/keystore.c src/ygg/netif.c src/ygg/hostudp.c \
+	    src/ygg/blake2b.c \
 	    src/ygg/peer_handshake.c src/ygg/sha256.c src/ygg/session_crypto.c \
 	    ironwood/libironwood.a $(LIBS)
 
@@ -229,6 +233,15 @@ $(YGG_SESSION_PROBE): tests/session_interop_probe.c src/ygg/addr.c \
 	    src/ygg/addr.c src/ygg/ip6.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
 	    src/ygg/sha256.c src/ygg/session_crypto.c ironwood/libironwood.a $(LIBS)
 
+# Host application for the host UDP endpoint (tests/host_udp_app.c): binds a
+# real OS UDP socket and exchanges raw IPv6 packets through -host-udp.
+host-udp-app: $(YGG_HOST_UDP_APP)
+
+$(YGG_HOST_UDP_APP): tests/host_udp_app.c src/ygg/ip6.c src/ygg/addr.c \
+                    include/yggdrasil/ip6.h include/yggdrasil/addr.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/host_udp_app.c src/ygg/ip6.c \
+	    src/ygg/addr.c $(LIBS)
+
 session-interop-probe: $(YGG_SESSION_PROBE)
 
 # Focused live test: Go Core.ReadFrom validates one C IPv6/UDP packet, then
@@ -294,9 +307,10 @@ clean:
 	      test_ygg_peer_handshake test_ygg_peer_handshake.exe \
 	      test_session_crypto test_session_crypto.exe \
 	      test_ygg_admin test_ygg_admin.exe \
-	      session_interop_probe session_interop_probe.exe
+	      session_interop_probe session_interop_probe.exe \
+      host_udp_app host_udp_app.exe
 
 .PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean \
-        session-interop-probe session-interop-go-core-udp \
+        session-interop-probe session-interop-go-core-udp host-udp-app \
         socks5-interop-yggstack-tcp yggstack-bridge-test \
         cnode-forward-interop cnode-udp-forward-interop

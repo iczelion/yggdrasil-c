@@ -4,6 +4,7 @@
 #include "yggdrasil/node.h"
 #include "yggdrasil/admin.h"
 #include "yggdrasil/addr.h"
+#include "yggdrasil/hostudp.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -12,6 +13,9 @@
 
 static ygg_node *g_node;
 static ygg_admin_server *g_admin;
+static ygg_hostudp *g_hostudp;
+static char g_hostudp_host[64];
+static unsigned int g_hostudp_port;
 
 static void request_stop(int signal_number)
 {
@@ -23,14 +27,18 @@ static void request_stop(int signal_number)
 static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream,
-        "Usage: %s [--config FILE] [-genconf [-json]]\n"
+        "Usage: %s [--config FILE] [-host-udp HOST:PORT] [-genconf [-json]]\n"
         "       %s --help\n\n"
         "Run the Yggdrasil C node core. The gateway (SOCKS5 and TCP\n"
         "forwards) lives in yggstack-c. -genconf writes a generated\n"
         "NodeConfig (HJSON; add -json for JSON). Static Peers and Listen\n"
         "accept standard Yggdrasil TCP URIs:\n"
         "  tcp://HOST:PORT[?key=HEX&priority=N&password=TEXT&maxbackoff=4m]\n"
-        "The old #<64-hex-key> suffix remains a C-only pin extension.\n",
+        "The old #<64-hex-key> suffix remains a C-only pin extension.\n"
+        "-host-udp HOST:PORT enables the host UDP endpoint: each datagram\n"
+        "carries one raw IPv6 packet (a TUN-less Core.ReadFrom consumer).\n"
+        "A zero-length datagram attaches the sending socket as the host\n"
+        "application that receives all mesh->host packets.\n",
         program, program);
 }
 
@@ -40,6 +48,7 @@ static void log_path_notify(void *context, const uint8_t key[32],
     uint8_t address[16];
     char address_text[46];
     (void)context;
+    ygg_hostudp_path_notify(g_hostudp);
     if (!newly_added)
         return;
     ygg_addr_for_key(key, address);
@@ -76,6 +85,28 @@ int main(int argc, char **argv)
         if ((strcmp(argv[i], "--config") == 0 ||
              strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
             config_path = argv[++i];
+            continue;
+        }
+        if (strcmp(argv[i], "-host-udp") == 0 && i + 1 < argc) {
+            const char *spec = argv[++i];
+            const char *colon = strrchr(spec, ':');
+            size_t host_length;
+            if (colon == NULL || colon == spec || colon[1] == '\0') {
+                fprintf(stderr, "-host-udp expects HOST:PORT\n");
+                return 2;
+            }
+            host_length = (size_t)(colon - spec);
+            if (host_length >= sizeof g_hostudp_host) {
+                fprintf(stderr, "-host-udp HOST is too long\n");
+                return 2;
+            }
+            memcpy(g_hostudp_host, spec, host_length);
+            g_hostudp_host[host_length] = '\0';
+            g_hostudp_port = (unsigned int)strtoul(colon + 1, NULL, 10);
+            if (g_hostudp_port == 0 || g_hostudp_port > 65535u) {
+                fprintf(stderr, "-host-udp PORT is out of range\n");
+                return 2;
+            }
             continue;
         }
         fprintf(stderr, "unknown or incomplete option: %s\n", argv[i]);
@@ -133,15 +164,35 @@ int main(int argc, char **argv)
         exit_code = 1;
         goto cleanup;
     }
+    if (g_hostudp_port != 0) {
+        ygg_hostudp_error hostudp_error;
+        g_hostudp = ygg_hostudp_create(g_node, g_hostudp_host,
+                                       (uint16_t)g_hostudp_port, &hostudp_error);
+        if (g_hostudp == NULL) {
+            fprintf(stderr, "host UDP endpoint error %s: %s\n",
+                    hostudp_error.field, hostudp_error.message);
+            exit_code = 1;
+            goto cleanup;
+        }
+        fprintf(stdout, "Host UDP endpoint: %s:%u (one raw IPv6 packet per "
+                        "datagram; empty datagram attaches the host app)\n",
+                g_hostudp_host, (unsigned int)ygg_hostudp_port(g_hostudp));
+    }
 
     ygg_addr_format(ygg_node_address(g_node), address_text);
     iw_pubkey_to_addr(ygg_node_public_key(g_node), &public_key_address);
     iw_addr_hex(&public_key_address, public_key_hex);
     fprintf(stdout, "Yggdrasil C node address: %s\n", address_text);
     fprintf(stdout, "Ironwood public key: %s\n", public_key_hex);
-    fprintf(stderr,
-            "notice: TCP link handshake, Ironwood routing, and encrypted "
-            "sessions are enabled; this node has no TUN or gateway\n");
+    if (g_hostudp != NULL)
+        fprintf(stderr,
+                "notice: TCP link handshake, Ironwood routing, and encrypted "
+                "sessions are enabled; packets reach the host UDP endpoint "
+                "(no TUN)\n");
+    else
+        fprintf(stderr,
+                "notice: TCP link handshake, Ironwood routing, and encrypted "
+                "sessions are enabled; this node has no TUN or gateway\n");
     if (config.peers.count == 0 && config.listen.count == 0)
         fprintf(stderr, "warning: no static network peers are configured\n");
     fprintf(stdout, "Press Ctrl+C to stop.\n");
@@ -156,7 +207,6 @@ int main(int argc, char **argv)
         uint8_t from_key[32];
         int length = ygg_node_read_packet(g_node, packet, sizeof packet,
                                           from_key, 20u);
-        (void)from_key;
         if (length == -1)
             break;
         if (length == -2) {
@@ -164,12 +214,19 @@ int main(int argc, char **argv)
             exit_code = 1;
             break;
         }
-        /* Own-destination packets have no TUN consumer yet; transit traffic
-         * never reaches this API. Drop until the TUN milestone lands. */
-        (void)length;
+        if (length > 0 && g_hostudp != NULL) {
+            /* Deliver Core.ReadFrom output to the attached host application;
+             * without a host UDP endpoint the packet is dropped (no TUN). */
+            (void)ygg_hostudp_deliver(g_hostudp, from_key, packet,
+                                      (size_t)length);
+        }
+        if (g_hostudp != NULL)
+            (void)ygg_hostudp_pump(g_hostudp);
     }
 
 cleanup:
+    ygg_hostudp_destroy(g_hostudp);
+    g_hostudp = NULL;
     ygg_admin_server_stop(g_admin);
     g_admin = NULL;
     if (g_node != NULL) {
