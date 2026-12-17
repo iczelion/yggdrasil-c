@@ -1,0 +1,47 @@
+/* yggdrasil-c: minimal TLS 1.3 engine for the tls:// and wss:// peering
+ * transports. Speaks exactly what yggdrasil-go 0.5.15 uses: TLS 1.3 only
+ * (RFC 8446), Ed25519 self-signed certificates derived from the node key,
+ * cipher suites TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256,
+ * group x25519. Certificate chains are not validated (InsecureSkipVerify
+ * equivalent) — peer identity is established by the link handshake. */
+#ifndef YGGDRASIL_TLS13_H
+#define YGGDRASIL_TLS13_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "ironwood/iw_conn.h"
+#include "ironwood/iw_types.h"
+
+typedef struct ygg_tls_config ygg_tls_config;
+
+/* Build a config presenting the Ed25519 self-signed certificate derived
+ * from the Go-layout key (seed32 || pub32). Returns NULL on bad key. */
+ygg_tls_config *ygg_tls_config_new(const iw_privkey *key);
+void ygg_tls_config_free(ygg_tls_config *cfg);
+
+/* DER-encode the self-signed certificate for `key` (test hook). */
+int ygg_tls_cert_build(const iw_privkey *key, uint8_t *der, size_t capacity,
+                       size_t *length_out);
+
+typedef struct ygg_tls ygg_tls;
+
+/* Run the handshake over `raw` (blocking, 6 s deadline). On success the
+ * connection takes ownership of `raw`; use ygg_tls_io() for the byte
+ * stream. On failure the raw connection is closed and destroyed and -1
+ * is returned. is_client selects the role; sni (may be NULL) sets the
+ * server_name extension on the client side. Returns 0 or -1. */
+int ygg_tls_start(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
+                  const char *sni, ygg_tls **out);
+
+/* The iw_conn view of the established TLS session (borrowed pointer). */
+iw_conn *ygg_tls_io(ygg_tls *t);
+
+/* Post-handshake key rotation: send KeyUpdate(update_requested) and
+ * switch our write keys (RFC 8446 §4.6.3). 0 ok, -1 error. */
+int ygg_tls_key_update(ygg_tls *t);
+
+/* Sends close_notify when possible, closes and destroys the underlying
+ * connection, frees everything. */
+void ygg_tls_destroy(ygg_tls *t);
+
+#endif /* YGGDRASIL_TLS13_H */

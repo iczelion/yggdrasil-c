@@ -5,6 +5,7 @@
 #include "yggdrasil/addr.h"
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/peer_handshake.h"
+#include "yggdrasil/tls13.h"
 #include "yggdrasil/json.h"
 #include "yggdrasil/session_crypto.h"
 #include "ironwood/iw_conn.h"
@@ -50,6 +51,8 @@ typedef struct peer_endpoint {
     uint32_t max_backoff_ms;
     uint8_t password[YGG_PEER_PASSWORD_MAX];
     size_t password_length;
+    int use_tls;
+    char sni[128];
 } peer_endpoint;
 
 typedef struct node_listener {
@@ -72,6 +75,7 @@ typedef struct worker_record {
 typedef struct peer_worker_context {
     ygg_node *owner;
     iw_conn *connection;
+    iw_conn *raw;
     peer_endpoint endpoint;
 } peer_worker_context;
 
@@ -119,6 +123,7 @@ struct ygg_node {
     iw_packetconn *packetconn;
     iw_sessionconn *sessions;
     ygg_keystore *keystore;
+    ygg_tls_config *tls_cfg;
     peer_endpoint *peers;
     size_t peer_count;
     node_listener *listeners;
@@ -451,22 +456,42 @@ static int parse_max_backoff(const char *text, uint32_t *milliseconds_out)
 static int parse_peer_uri(const char *text, int allow_zero,
                           peer_endpoint *endpoint_out)
 {
-    static const char scheme[] = "tcp://";
+    static const char scheme_tcp[] = "tcp://";
+    static const char scheme_tls[] = "tls://";
     const char *start, *query, *fragment, *authority_end;
-    size_t i, address_length;
+    size_t i, address_length, scheme_length;
     char host_port[320];
     int seen_priority = 0, seen_password = 0, seen_backoff = 0;
+    int seen_sni = 0;
+    int is_tls = 0;
 
-    if (text == NULL || endpoint_out == NULL ||
-        strlen(text) < sizeof scheme - 1)
+    if (text == NULL || endpoint_out == NULL)
         return 0;
-    for (i = 0; i < sizeof scheme - 1; i++) {
-        if (tolower((unsigned char)text[i]) != scheme[i])
-            return 0;
+    scheme_length = 0;
+    if (strlen(text) >= sizeof scheme_tcp - 1) {
+        for (i = 0; i < sizeof scheme_tcp - 1; i++) {
+            if (tolower((unsigned char)text[i]) != scheme_tcp[i])
+                break;
+        }
+        if (i == sizeof scheme_tcp - 1)
+            scheme_length = sizeof scheme_tcp - 1;
     }
+    if (scheme_length == 0 && strlen(text) >= sizeof scheme_tls - 1) {
+        for (i = 0; i < sizeof scheme_tls - 1; i++) {
+            if (tolower((unsigned char)text[i]) != scheme_tls[i])
+                break;
+        }
+        if (i == sizeof scheme_tls - 1) {
+            scheme_length = sizeof scheme_tls - 1;
+            is_tls = 1;
+        }
+    }
+    if (scheme_length == 0)
+        return 0;
     memset(endpoint_out, 0, sizeof *endpoint_out);
     endpoint_out->max_backoff_ms = NODE_DEFAULT_MAX_BACKOFF_MS;
-    start = text + sizeof scheme - 1;
+    endpoint_out->use_tls = is_tls;
+    start = text + scheme_length;
     query = strchr(start, '?');
     fragment = strchr(start, '#');
     if (fragment != NULL && strchr(fragment + 1, '#') != NULL)
@@ -525,6 +550,13 @@ static int parse_peer_uri(const char *text, int allow_zero,
                     memcpy(endpoint_out->password, value, length);
                 endpoint_out->password_length = length;
                 seen_password = 1;
+            } else if (strcmp(name, "sni") == 0 && !seen_sni) {
+                size_t length = strlen(value);
+                if (length >= sizeof endpoint_out->sni)
+                    return 0;
+                memcpy(endpoint_out->sni, value, length);
+                endpoint_out->sni[length] = '\0';
+                seen_sni = 1;
             } else if (strcmp(name, "maxbackoff") == 0 && !seen_backoff) {
                 if (value[0] != '\0' &&
                     !parse_max_backoff(value, &endpoint_out->max_backoff_ms))
@@ -887,6 +919,28 @@ static int inbound_key_allowed(ygg_node *owner, const iw_pubkey *key)
     return 0;
 }
 
+static int connection_start_tls(ygg_node *owner, iw_conn *raw, int is_client,
+                               const peer_endpoint *endpoint,
+                               iw_conn **wrapped_out)
+{
+    ygg_tls *tls = NULL;
+    const char *sni = NULL;
+    if (owner == NULL || raw == NULL || wrapped_out == NULL)
+        return 0;
+    if (owner->tls_cfg == NULL) {
+        close_connection(raw);
+        return 0;
+    }
+    if (is_client && endpoint != NULL && endpoint->sni[0] != '\0')
+        sni = endpoint->sni;
+    if (ygg_tls_start(raw, owner->tls_cfg, is_client, sni, &tls) != 0) {
+        /* ygg_tls_start() destroys raw on failure. */
+        return 0;
+    }
+    *wrapped_out = ygg_tls_io(tls);
+    return *wrapped_out != NULL;
+}
+
 static int complete_peer_handshake(ygg_node *owner, iw_conn *connection,
                                    const peer_endpoint *endpoint, int inbound,
                                    iw_pubkey *peer_key_out,
@@ -940,6 +994,7 @@ static void *peer_worker(void *argument)
     peer_worker_context *context = (peer_worker_context *)argument;
     ygg_node *owner = context->owner;
     iw_conn *connection = context->connection;
+    iw_conn *raw = context->raw;
     peer_endpoint endpoint = context->endpoint;
     iw_pubkey peer_key;
     uint8_t priority = 0;
@@ -955,16 +1010,17 @@ static void *peer_worker(void *argument)
     }
     iw_pubkey_to_addr(&peer_key, &key_address);
     iw_addr_hex(&key_address, key_hex);
-    /* Register the accepted link (uri = tcp://<remote-addr>, like Go). */
+    /* Register the accepted link (uri = <scheme>://<remote-addr>, like Go). */
     {
         char uri[256];
+        const char *scheme = endpoint.use_tls ? "tls" : "tcp";
         int is_v6 = 0;
         uint8_t addr[16];
         uint32_t scope = 0;
         uint16_t port = 0;
         uri[0] = '\0';
-        if (iw_tcp_conn_peer_addr6(connection, &is_v6, addr, &scope,
-                                   &port) == 0) {
+        if (iw_tcp_conn_peer_addr6(raw != NULL ? raw : connection,
+                                   &is_v6, addr, &scope, &port) == 0) {
             if (is_v6) {
                 struct sockaddr_in6 sa;
                 char host[80];
@@ -977,10 +1033,10 @@ static void *peer_worker(void *argument)
                                 host, (socklen_t)sizeof host, service,
                                 (socklen_t)sizeof service,
                                 NI_NUMERICHOST | NI_NUMERICSERV) == 0)
-                    snprintf(uri, sizeof uri, "tcp://[%s]:%u", host,
+                    snprintf(uri, sizeof uri, "%s://[%s]:%u", scheme, host,
                              (unsigned)port);
             } else {
-                snprintf(uri, sizeof uri, "tcp://%u.%u.%u.%u:%u",
+                snprintf(uri, sizeof uri, "%s://%u.%u.%u.%u:%u", scheme,
                          (unsigned)addr[0], (unsigned)addr[1],
                          (unsigned)addr[2], (unsigned)addr[3],
                          (unsigned)port);
@@ -1004,13 +1060,27 @@ static int start_peer_connection(ygg_node *owner, iw_conn *connection,
                                  const peer_endpoint *endpoint)
 {
     peer_worker_context *context;
-    if (connection == NULL || endpoint == NULL || owner->stopping)
+    iw_conn *raw = connection;
+    if (connection == NULL || endpoint == NULL || owner->stopping) {
+        if (connection != NULL)
+            close_connection(connection);
         return 0;
+    }
+    if (endpoint->use_tls) {
+        /* connection_start_tls() consumes the raw connection on every
+         * path (wrapped or destroyed), so the caller must not close it. */
+        if (!connection_start_tls(owner, connection, 0, endpoint, &connection))
+            return 0;
+        raw = NULL;
+    }
     context = (peer_worker_context *)calloc(1, sizeof *context);
-    if (context == NULL)
+    if (context == NULL) {
+        close_connection(connection);
         return 0;
+    }
     context->owner = owner;
     context->connection = connection;
+    context->raw = raw;
     context->endpoint = *endpoint;
     if (!start_worker(owner, peer_worker, context, WORKER_PEER)) {
         free(context);
@@ -1079,9 +1149,18 @@ static void *dial_record_worker(void *argument)
         }
         if (endpoint_connect(&endpoint, &connection) != 0) {
             snprintf(message, sizeof message,
-                     "dial tcp %s: connect failed", hostport);
+                     "dial %s %s: connect failed",
+                     endpoint.use_tls ? "tls" : "tcp", hostport);
             link_set_error(rec, message);
-            fprintf(stderr, "peer TCP connect failed: %s\n", hostport);
+            fprintf(stderr, "peer %s connect failed: %s\n",
+                    endpoint.use_tls ? "TLS" : "TCP", hostport);
+        } else if (endpoint.use_tls &&
+                   !connection_start_tls(owner, connection, 1, &endpoint,
+                                         &connection)) {
+            snprintf(message, sizeof message,
+                     "dial tls %s: TLS handshake failed", hostport);
+            link_set_error(rec, message);
+            fprintf(stderr, "peer TLS handshake failed: %s\n", hostport);
         } else if (owner->stopping) {
             close_connection(connection);
             break;
@@ -1139,7 +1218,7 @@ static void *listener_worker(void *argument)
             break;
         }
         if (!start_peer_connection(owner, connection, &listener->endpoint)) {
-            close_connection(connection);
+            /* The connection is consumed (closed) by start_peer_connection. */
             fprintf(stderr, "could not start inbound peer worker\n");
         }
     }
@@ -1261,8 +1340,9 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
             if (!parse_peer_uri(config->peers.items[i], 0,
                                 &owner->peers[peer_index])) {
                 set_error(error, "Peers",
-                          "unsupported Peers TCP entry; expected "
-                          "tcp://HOST:PORT with optional link query options");
+                          "unsupported Peers entry; expected "
+                          "tcp://HOST:PORT or tls://HOST:PORT with optional "
+                          "link query options");
                 goto fail;
             }
             peer_index++;
@@ -1275,7 +1355,8 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                 if (!parse_peer_uri(list->items[j], 0,
                                     &owner->peers[peer_index])) {
                     set_error(error, "InterfacePeers",
-                              "unsupported InterfacePeers TCP entry");
+                              "unsupported InterfacePeers entry; expected "
+                              "tcp://HOST:PORT or tls://HOST:PORT");
                     goto fail;
                 }
                 peer_index++;
@@ -1317,12 +1398,15 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
     for (i = 0; i < owner->listener_count; i++) {
         peer_endpoint parsed;
         if (!parse_peer_uri(config->listen.items[i], 1, &parsed)) {
-            set_error(error, "Listen", "unsupported Listen TCP entry");
+            set_error(error, "Listen", "unsupported Listen entry; expected "
+                      "tcp://HOST:PORT or tls://HOST:PORT");
             goto fail;
         }
         owner->listeners[i].owner = owner;
         owner->listeners[i].endpoint = parsed;
     }
+    owner->tls_cfg = ygg_tls_config_new(
+        (const iw_privkey *)config->private_key);
     owner->keystore = ygg_keystore_create();
     if (owner->keystore == NULL) {
         set_error(error, "keystore", "could not create IPv6 peer route table");
@@ -1579,6 +1663,8 @@ void ygg_node_destroy(ygg_node *node)
     if (node == NULL)
         return;
     (void)ygg_node_stop(node);
+    ygg_tls_config_free(node->tls_cfg);
+    node->tls_cfg = NULL;
     free(node->read_scratch);
     free(node);
 }
@@ -1701,8 +1787,11 @@ int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
                          size_t password_length)
 {
     peer_endpoint endpoint;
-    if (node == NULL || connection == NULL || node->stopping)
+    if (node == NULL || connection == NULL || node->stopping) {
+        if (connection != NULL)
+            close_connection(connection);
         return 0;
+    }
     memset(&endpoint, 0, sizeof endpoint);
     endpoint.priority = priority;
     if (password != NULL && password_length > 0) {
