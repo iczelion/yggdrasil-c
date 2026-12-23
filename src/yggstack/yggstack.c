@@ -390,6 +390,8 @@ yggstack_result yggstack_stop(yggstack *stack)
 {
     if (stack == NULL)
         return YGGSTACK_ERR_ARGUMENT;
+    fprintf(stderr, "stop: teardown begin\n");
+    (void)fflush(stderr);
     if (stack->socks5 != NULL) {
         ygg_socks5_server_destroy(stack->socks5);
         stack->socks5 = NULL;
@@ -406,18 +408,28 @@ yggstack_result yggstack_stop(yggstack *stack)
         ygg_event_loop_destroy(stack->event_loop);
         stack->event_loop = NULL;
     }
+    fprintf(stderr, "stop: event_loop done\n");
+    (void)fflush(stderr);
     ygg_multicast_destroy(stack->multicast);
     stack->multicast = NULL;
+    fprintf(stderr, "stop: multicast done\n");
+    (void)fflush(stderr);
     if (stack->node != NULL)
         (void)ygg_node_stop(stack->node);
+    fprintf(stderr, "stop: node done\n");
+    (void)fflush(stderr);
     if (stack->tcp_stack != NULL) {
         ygg_tcp_stack_destroy(stack->tcp_stack);
         stack->tcp_stack = NULL;
     }
+    fprintf(stderr, "stop: tcp_stack done\n");
+    (void)fflush(stderr);
     if (stack->netif != NULL) {
         ygg_netif_destroy(stack->netif);
         stack->netif = NULL;
     }
+    fprintf(stderr, "stop: netif done\n");
+    (void)fflush(stderr);
     stack->started = 0;
     return YGGSTACK_OK;
 }

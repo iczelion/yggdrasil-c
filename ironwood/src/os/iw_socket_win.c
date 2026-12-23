@@ -307,4 +307,12 @@ int iw_tcp_connect6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
     *out = sock_wrap(s);
     return *out ? 0 : -1;
 }
+
+int iw_socket_wrap_fd(int fd, iw_conn **out)
+{
+    if (out == NULL || fd < 0)
+        return -1;
+    *out = sock_wrap((SOCKET)fd);
+    return *out != NULL ? 0 : -1;
+}
 #endif /* _WIN32 */

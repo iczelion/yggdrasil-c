@@ -588,12 +588,18 @@ static int yggstack_main_run(int argc, char **argv)
     }
 
 cleanup:
+    fprintf(stderr, "stop: cleanup begin\n");
+    (void)fflush(stderr);
     ygg_admin_server_stop(g_admin);
+    fprintf(stderr, "stop: admin done\n");
+    (void)fflush(stderr);
     g_admin = NULL;
     if (g_stack != NULL) {
         yggstack_destroy(g_stack);
         g_stack = NULL;
     }
+    fprintf(stderr, "stop: destroy done exit=%d\n", exit_code);
+    (void)fflush(stderr);
     ygg_config_free(&config);
     return exit_code;
 }

@@ -52,9 +52,8 @@ int iw_tcp_connect6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
 int iw_tcp_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
                            uint32_t *scope_id, uint16_t *port);
 
-#ifndef _WIN32
-/* Wrap an existing stream socket (e.g. a unix-socket accept). 0 ok. */
+/* Wrap an existing stream socket fd/SOCKET (e.g. a pre-connected socket
+ * or a unix-socket accept). 0 ok. */
 int iw_socket_wrap_fd(int fd, iw_conn **out);
-#endif
 
 #endif /* IRONWOOD_IW_CONN_H */

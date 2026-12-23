@@ -28,7 +28,11 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 #endif
 
 #define NODE_MAX_WORKERS 128u
@@ -300,12 +304,137 @@ static int resolve_scope(const char *name, uint32_t *index_out)
 #endif
 }
 
-static int endpoint_connect(const peer_endpoint *endpoint, iw_conn **out)
+/* Bounded, abortable connect: a dial in flight must never outlive
+ * ygg_node_stop by more than the deadline below, because service stop
+ * waits on worker joins. */
+#define ENDPOINT_CONNECT_DEADLINE_MS 5000u
+
+static void endpoint_socket_close(int fd)
 {
-    if (endpoint->family == 6)
-        return iw_tcp_connect6(endpoint->ipv6_addr, endpoint->scope_id,
-                               endpoint->port, out);
-    return iw_tcp_connect(endpoint->ipv4_host_order, endpoint->port, out);
+#ifdef _WIN32
+    closesocket((SOCKET)fd);
+#else
+    close(fd);
+#endif
+}
+
+static int endpoint_socket_nonblock(int fd, int enable)
+{
+#ifdef _WIN32
+    u_long mode = enable ? 1ul : 0ul;
+    return ioctlsocket((SOCKET)fd, FIONBIO, &mode) == 0 ? 0 : -1;
+#else
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    if (enable)
+        flags |= O_NONBLOCK;
+    else
+        flags &= ~O_NONBLOCK;
+    return fcntl(fd, F_SETFL, flags) == 0 ? 0 : -1;
+#endif
+}
+
+static int endpoint_connect(const peer_endpoint *endpoint,
+                            const volatile int *stop_flag, iw_conn **out)
+{
+    struct sockaddr_storage ss;
+    socklen_t slen;
+    uint64_t start_ms;
+    int fd, rc;
+
+    memset(&ss, 0, sizeof ss);
+    if (endpoint->family == 6) {
+        struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)&ss;
+        sa6->sin6_family = AF_INET6;
+        sa6->sin6_port = htons(endpoint->port);
+        memcpy(&sa6->sin6_addr, endpoint->ipv6_addr, 16);
+        sa6->sin6_scope_id = endpoint->scope_id;
+        slen = (socklen_t)sizeof *sa6;
+    } else {
+        struct sockaddr_in *sa4 = (struct sockaddr_in *)&ss;
+        sa4->sin_family = AF_INET;
+        sa4->sin_port = htons(endpoint->port);
+        sa4->sin_addr.s_addr = htonl(endpoint->ipv4_host_order);
+        slen = (socklen_t)sizeof *sa4;
+    }
+    if (iw_tcp_init() != 0)
+        return -1;
+    fd = (int)socket(ss.ss_family, SOCK_STREAM, 0);
+#ifdef _WIN32
+    if (fd == (int)INVALID_SOCKET)
+        return -1;
+#else
+    if (fd < 0)
+        return -1;
+#endif
+    if (endpoint_socket_nonblock(fd, 1) != 0) {
+        endpoint_socket_close(fd);
+        return -1;
+    }
+    start_ms = iw_now_ms();
+    rc = connect(fd, (struct sockaddr *)&ss, slen);
+    if (rc != 0) {
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            endpoint_socket_close(fd);
+            return -1;
+        }
+#else
+        if (errno != EINPROGRESS) {
+            endpoint_socket_close(fd);
+            return -1;
+        }
+#endif
+        for (;;) {
+            fd_set writable, errored;
+            struct timeval tv;
+            int sel;
+            if (iw_now_ms() - start_ms >= ENDPOINT_CONNECT_DEADLINE_MS ||
+                (stop_flag != NULL && *stop_flag != 0)) {
+                endpoint_socket_close(fd);
+                return -1;
+            }
+            FD_ZERO(&writable);
+            FD_ZERO(&errored);
+            FD_SET(fd, &writable);
+            FD_SET(fd, &errored);
+            tv.tv_sec = 0;
+            tv.tv_usec = 50000;
+            sel = select(fd + 1, NULL, &writable, &errored, &tv);
+            if (sel > 0) {
+                int so_error = 0;
+                socklen_t sl = (socklen_t)sizeof so_error;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_error,
+                               &sl) != 0 ||
+                    so_error != 0) {
+                    endpoint_socket_close(fd);
+                    return -1;
+                }
+                break;
+            }
+            if (sel < 0) {
+#ifdef _WIN32
+                if (WSAGetLastError() != WSAEINTR) {
+                    endpoint_socket_close(fd);
+                    return -1;
+                }
+#else
+                if (errno != EINTR) {
+                    endpoint_socket_close(fd);
+                    return -1;
+                }
+#endif
+            }
+        }
+    }
+    (void)endpoint_socket_nonblock(fd, 0);
+    if (iw_socket_wrap_fd(fd, out) != 0) {
+        endpoint_socket_close(fd);
+        return -1;
+    }
+    return 0;
 }
 
 static int endpoint_listen(const peer_endpoint *endpoint,
@@ -1147,7 +1276,7 @@ static void *dial_record_worker(void *argument)
             wait_before_retry(owner, 20000u);
             continue;
         }
-        if (endpoint_connect(&endpoint, &connection) != 0) {
+        if (endpoint_connect(&endpoint, &owner->stopping, &connection) != 0) {
             snprintf(message, sizeof message,
                      "dial %s %s: connect failed",
                      endpoint.use_tls ? "tls" : "tcp", hostport);
@@ -1260,7 +1389,7 @@ static void wake_listeners(ygg_node *owner)
             if (wake.ipv4_host_order == 0)
                 wake.ipv4_host_order = 0x7f000001u;
         }
-        if (endpoint_connect(&wake, &connection) == 0)
+        if (endpoint_connect(&wake, NULL, &connection) == 0)
             close_connection(connection);
     }
 }
@@ -1594,8 +1723,12 @@ ygg_node_result ygg_node_stop(ygg_node *node)
     if (node == NULL)
         return YGG_NODE_ERR_ARGUMENT;
     node->stopping = 1;
+    fprintf(stderr, "stop: node listeners begin\n");
+    (void)fflush(stderr);
     wake_listeners(node);
     join_workers(node, WORKER_LISTENER);
+    fprintf(stderr, "stop: node listeners joined\n");
+    (void)fflush(stderr);
     for (i = 0; i < node->listener_count; i++) {
         if (node->listeners[i].socket != NULL) {
             iw_tcp_listener_close(node->listeners[i].socket);
@@ -1610,12 +1743,20 @@ ygg_node_result ygg_node_stop(ygg_node *node)
         (void)iw_packetconn_close(node->packetconn);
     if (node->rx_queue != NULL)
         iw_queue_close(node->rx_queue);
+    fprintf(stderr, "stop: node closes done\n");
+    (void)fflush(stderr);
     if (node->proto_thread != NULL) {
         iw_thread_join(node->proto_thread);
         node->proto_thread = NULL;
     }
+    fprintf(stderr, "stop: node proto joined\n");
+    (void)fflush(stderr);
     join_workers(node, WORKER_DIAL);
+    fprintf(stderr, "stop: node dial joined\n");
+    (void)fflush(stderr);
     join_workers(node, WORKER_PEER);
+    fprintf(stderr, "stop: node peer joined\n");
+    (void)fflush(stderr);
     if (node->sessions != NULL) {
         iw_sessionconn_free(node->sessions);
         node->sessions = NULL;

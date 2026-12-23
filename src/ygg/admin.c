@@ -1357,6 +1357,8 @@ void ygg_admin_server_stop(ygg_admin_server *srv)
     if (srv == NULL)
         return;
     srv->stopping = 1;
+    fprintf(stderr, "stop: admin stop begin\n");
+    (void)fflush(stderr);
     wake_accept(srv);
     if (srv->tcp != NULL)
         iw_tcp_listener_close(srv->tcp);
@@ -1371,6 +1373,8 @@ void ygg_admin_server_stop(ygg_admin_server *srv)
         iw_thread_join(srv->accept_thread);
         srv->accept_thread = NULL;
     }
+    fprintf(stderr, "stop: admin accept joined\n");
+    (void)fflush(stderr);
     /* close and join active connections */
     for (;;) {
         admin_conn *ac;
@@ -1392,6 +1396,8 @@ void ygg_admin_server_stop(ygg_admin_server *srv)
             iw_sleep_ms(10);
         }
     }
+    fprintf(stderr, "stop: admin conns done\n");
+    (void)fflush(stderr);
     iw_mutex_destroy(srv->lock);
     free(srv);
 }
