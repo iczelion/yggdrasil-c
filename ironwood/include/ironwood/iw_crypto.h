@@ -46,6 +46,11 @@ int iw_box_keypair(uint8_t public_key[IW_CURVE25519_KEY_SIZE],
 int iw_box_precompute(uint8_t shared[IW_CURVE25519_KEY_SIZE],
                       const uint8_t remote_public[IW_CURVE25519_KEY_SIZE],
                       const uint8_t local_private[IW_CURVE25519_KEY_SIZE]);
+/* Raw X25519 shared secret (RFC 7748 / Go curve25519.X25519): unlike
+ * iw_box_precompute no HSalsa20 is applied. 0 ok, -1 error. */
+int iw_box_scalarmult(uint8_t shared[IW_CURVE25519_KEY_SIZE],
+                      const uint8_t remote_public[IW_CURVE25519_KEY_SIZE],
+                      const uint8_t local_private[IW_CURVE25519_KEY_SIZE]);
 int iw_box_seal_after(uint8_t *ciphertext, size_t ciphertext_capacity,
                       size_t *ciphertext_length, const uint8_t *plaintext,
                       size_t plaintext_length,

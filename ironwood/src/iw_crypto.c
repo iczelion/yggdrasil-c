@@ -162,6 +162,30 @@ int iw_box_precompute(uint8_t shared[IW_CURVE25519_KEY_SIZE],
     return iw_tn_box_precompute(shared, remote_public, local_private);
 }
 
+/* Raw X25519 (RFC 7748) shared secret, Go curve25519.X25519 semantics:
+ * no HSalsa20, error on all-zero output. TLS 1.3 key agreement needs
+ * this, not the NaCl box precomputed key. */
+int iw_box_scalarmult(uint8_t shared[IW_CURVE25519_KEY_SIZE],
+                      const uint8_t remote_public[IW_CURVE25519_KEY_SIZE],
+                      const uint8_t local_private[IW_CURVE25519_KEY_SIZE])
+{
+    uint8_t nonzero = 0;
+    unsigned i;
+    if (shared == NULL || remote_public == NULL || local_private == NULL)
+        return -1;
+    if (crypto_scalarmult(shared, local_private, remote_public) != 0) {
+        memset(shared, 0, IW_CURVE25519_KEY_SIZE);
+        return -1;
+    }
+    for (i = 0; i < IW_CURVE25519_KEY_SIZE; i++)
+        nonzero |= shared[i];
+    if (nonzero == 0) {
+        memset(shared, 0, IW_CURVE25519_KEY_SIZE);
+        return -1;
+    }
+    return 0;
+}
+
 int iw_box_seal_after(uint8_t *ciphertext, size_t ciphertext_capacity,
                       size_t *ciphertext_length, const uint8_t *plaintext,
                       size_t plaintext_length,

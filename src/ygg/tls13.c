@@ -150,8 +150,9 @@ static void der_alg_ed25519(wbuf *b)
 static void der_name(wbuf *b, const uint8_t pub[32])
 {
     static const char hexd[] = "0123456789abcdef";
-    uint8_t atv[96], set[96];
+    uint8_t atv[80], atv_seq[88], set[96];
     wbuf a = {atv, 0, sizeof atv, 0};
+    wbuf q = {atv_seq, 0, sizeof atv_seq, 0};
     wbuf s = {set, 0, sizeof set, 0};
     uint8_t cn[64];
     unsigned i;
@@ -161,7 +162,10 @@ static void der_name(wbuf *b, const uint8_t pub[32])
     }
     w_der_tlv(&a, 0x06, oid_cn, sizeof oid_cn);
     w_der_tlv(&a, 0x0c, cn, 64);
-    w_der_tlv(&s, 0x31, atv, a.len);
+    /* AttributeTypeAndValue ::= SEQUENCE { type, value } -- the inner
+     * SEQUENCE is mandatory; without it x509 parsers reject the Name. */
+    w_der_tlv(&q, 0x30, atv, a.len);
+    w_der_tlv(&s, 0x31, atv_seq, q.len);
     w_der_tlv(b, 0x30, set, s.len);
 }
 
@@ -230,11 +234,14 @@ static void der_extensions(wbuf *b)
     wbuf e = {exts, 0, sizeof exts, 0};
     wbuf w = {wrap, 0, sizeof wrap, 0};
     uint8_t ku[4] = {0x03, 0x02, 0x05, 0xa0}; /* BIT STRING digitalSignature+keyEncipherment */
-    uint8_t eku_inner[16];
+    uint8_t eku_oid[12], eku_inner[20];
+    wbuf eo = {eku_oid, 0, sizeof eku_oid, 0};
     wbuf ei = {eku_inner, 0, sizeof eku_inner, 0};
     uint8_t bc_inner[2] = {0x30, 0x00};
     der_extension(&e, oid_key_usage, sizeof oid_key_usage, 1, ku, 4);
-    w_der_tlv(&ei, 0x06, oid_server_auth, sizeof oid_server_auth);
+    /* extKeyUsage ::= SEQUENCE OF KeyPurposeId */
+    w_der_tlv(&eo, 0x06, oid_server_auth, sizeof oid_server_auth);
+    w_der_tlv(&ei, 0x30, eku_oid, eo.len);
     der_extension(&e, oid_ext_key_usage, sizeof oid_ext_key_usage, 0,
                   eku_inner, ei.len);
     der_extension(&e, oid_basic_constraints, sizeof oid_basic_constraints, 1,
@@ -246,7 +253,8 @@ static void der_extensions(wbuf *b)
 int ygg_tls_cert_build(const iw_privkey *key, uint8_t *der, size_t capacity,
                        size_t *length_out)
 {
-    uint8_t tbs_buf[512], tbs_full[512], out[1024], sig_tlv[80];
+    uint8_t tbs_buf[512], tbs_full[512], out[1024], sig_body[65],
+        sig_tlv[80];
     wbuf t = {tbs_buf, 0, sizeof tbs_buf, 0};
     wbuf f = {tbs_full, 0, sizeof tbs_full, 0};
     wbuf o = {out, 0, sizeof out, 0};
@@ -278,9 +286,9 @@ int ygg_tls_cert_build(const iw_privkey *key, uint8_t *der, size_t capacity,
     w_der_len(&o, f.len + 7u + 67u);
     w_put(&o, f.p, f.len);
     der_alg_ed25519(&o);
-    sig_tlv[0] = 0x00;
-    memcpy(sig_tlv + 1, signature.b, 64);
-    w_der_tlv(&st, 0x03, sig_tlv, 65);
+    sig_body[0] = 0x00;
+    memcpy(sig_body + 1, signature.b, 64);
+    w_der_tlv(&st, 0x03, sig_body, 65);
     w_put(&o, st.p, st.len);
     if (o.err || o.len > capacity)
         return -1;
@@ -382,7 +390,9 @@ static void hkdf_expand_label(uint8_t *out, size_t out_len,
         label_len = 60u;
     info[off++] = (uint8_t)(out_len >> 8);
     info[off++] = (uint8_t)out_len;
-    info[off++] = 0x00;
+    /* RFC 8446 HkdfLabel: opaque label<7..255> carries a one-byte
+     * length prefix. A two-byte prefix here derives non-standard keys
+     * and breaks interop with every other TLS 1.3 stack. */
     info[off++] = (uint8_t)(6u + label_len);
     memcpy(info + off, "tls13 ", 6);
     off += 6;
@@ -627,7 +637,15 @@ static int read_record(ygg_tls *t, uint8_t *type, uint8_t **data, size_t *len)
     r = raw_read_full(t, t->rec_body, rlen);
     if (r <= 0)
         return -1;
-    if (t->rkeys.active) {
+    if (hdr[0] == REC_CHANGE_CIPHER_SPEC) {
+        /* RFC 8446 5.1: middlebox-compat dummy CCS. Never protected and
+         * never sequenced; the handshake layer ignores it. */
+        *type = REC_CHANGE_CIPHER_SPEC;
+        *data = t->rec_body;
+        *len = rlen;
+        return 1;
+    }
+    if (t->rkeys.active && hdr[0] == REC_APP_DATA) {
         uint8_t nonce[12];
         size_t inner;
         if (rlen < 16u)
@@ -653,12 +671,6 @@ static int read_record(ygg_tls *t, uint8_t *type, uint8_t **data, size_t *len)
         *data = t->rec_body;
         *len = inner - 1u;
     } else {
-        if (hdr[0] == REC_CHANGE_CIPHER_SPEC) {
-            *type = REC_CHANGE_CIPHER_SPEC;
-            *data = t->rec_body;
-            *len = rlen;
-            return 1;
-        }
         *type = hdr[0];
         *data = t->rec_body;
         *len = rlen;
@@ -959,7 +971,7 @@ static int ecdhe_shared(ygg_tls *t, const uint8_t peer_pub[32],
     uint8_t priv[32];
     unsigned i, acc = 0;
     memcpy(priv, t->eph_priv, 32);
-    if (iw_box_precompute(shared, peer_pub, priv) != 0)
+    if (iw_box_scalarmult(shared, peer_pub, priv) != 0)
         return -1;
     for (i = 0; i < 32u; i++)
         acc |= shared[i];
@@ -1534,6 +1546,8 @@ static int tls_read(iw_conn *c, void *buf, size_t len)
             done += take;
             continue;
         }
+        if (done > 0)
+            return (int)done; /* short read: deliver what we have */
         if (t->peer_closed)
             return done > 0u ? (int)done : 0;
         if (t->dead)
@@ -1585,6 +1599,8 @@ static int tls_read(iw_conn *c, void *buf, size_t len)
                 /* NewSessionTicket and anything else: ignore */
                 continue;
             }
+            if (rtype == REC_CHANGE_CIPHER_SPEC)
+                continue;
             t->dead = 1;
             return done > 0u ? (int)done : -1;
         }

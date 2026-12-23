@@ -13,6 +13,8 @@ typedef struct ygg_multicast ygg_multicast;
 /* Beacon wire format (advertisement.go): u16be major | u16be minor |
  * pubkey[32] | u16be port | u16be hash_len | hash[hash_len]. */
 #define YGG_MULTICAST_BEACON_MIN 40u
+#define YGG_MULTICAST_GROUP_INIT \
+    { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x14 } /* ff02::114 */
 #define YGG_MULTICAST_VERSION_MAJOR 0u /* core.ProtocolVersionMajor */
 #define YGG_MULTICAST_VERSION_MINOR 5u /* core.ProtocolVersionMinor */
 

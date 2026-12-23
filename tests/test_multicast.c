@@ -101,6 +101,16 @@ static void test_beacon_codec(void)
           "reject oversized hash decode");
 }
 
+static void test_group_addr(void)
+{
+    /* Regression: the group must be ff02::114 (a 16-bit id), not ff02::14. */
+    static const uint8_t expected[16] = {
+        0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x14
+    };
+    static const uint8_t group[16] = YGG_MULTICAST_GROUP_INIT;
+    check(memcmp(group, expected, 16) == 0, "group is ff02::114");
+}
+
 static void test_beacon_hash(void)
 {
     /* BLAKE2b-512("abc") from RFC 7693 Appendix A (unkeyed path). */
@@ -189,6 +199,7 @@ static void test_matcher(void)
 
 int main(void)
 {
+    test_group_addr();
     test_beacon_codec();
     test_beacon_hash();
     test_matcher();
