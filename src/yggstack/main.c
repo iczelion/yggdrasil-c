@@ -18,6 +18,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <netdb.h>
 #include <sys/socket.h>
@@ -42,6 +43,11 @@ typedef struct local_parts {
 
 static yggstack *g_stack;
 static ygg_admin_server *g_admin;
+
+static int yggstack_main_run(int argc, char **argv);
+#ifdef _WIN32
+static volatile LONG g_svc_stop_requested;
+#endif
 
 static void request_stop(int signal_number)
 {
@@ -262,7 +268,7 @@ static int parse_ygg_endpoint(const char *text, uint8_t address[16],
     }
 }
 
-int main(int argc, char **argv)
+static int yggstack_main_run(int argc, char **argv)
 {
     ygg_config config;
     ygg_config_error config_error;
@@ -570,6 +576,10 @@ int main(int argc, char **argv)
 #endif
     exit_code = 0;
     while (!yggstack_stopping(g_stack)) {
+#ifdef _WIN32
+        if (g_svc_stop_requested != 0L && g_stack != NULL)
+            yggstack_request_stop(g_stack);
+#endif
         if (yggstack_run_once(g_stack, 20u) != YGGSTACK_OK) {
             fprintf(stderr, "gateway event loop failed\n");
             exit_code = 1;
@@ -586,4 +596,92 @@ cleanup:
     }
     ygg_config_free(&config);
     return exit_code;
+}
+
+#ifdef _WIN32
+/* Windows service mode: speak the SCM protocol so "net start yggstackd"
+ * works with an exe-direct binPath. Started interactively, the dispatcher
+ * fails with ERROR_FAILED_SERVICE_CONTROLLER_CONNECT and we run as a
+ * console program exactly as before. */
+
+static int g_svc_argc;
+static char **g_svc_argv;
+static SERVICE_STATUS_HANDLE g_svc_status_handle;
+static SERVICE_STATUS g_svc_status;
+
+static void svc_report(DWORD state, DWORD win32_exit, DWORD specific_exit,
+                       DWORD wait_hint)
+{
+    static DWORD checkpoint = 1u;
+    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_status.dwCurrentState = state;
+    g_svc_status.dwWin32ExitCode = win32_exit;
+    g_svc_status.dwServiceSpecificExitCode = specific_exit;
+    g_svc_status.dwControlsAccepted =
+        (state == SERVICE_START_PENDING)
+            ? 0u
+            : (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN);
+    g_svc_status.dwWaitHint = wait_hint;
+    g_svc_status.dwCheckPoint =
+        (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING)
+            ? checkpoint++
+            : 0u;
+    if (g_svc_status_handle != NULL)
+        SetServiceStatus(g_svc_status_handle, &g_svc_status);
+}
+
+static void WINAPI svc_control_handler(DWORD control)
+{
+    if (control != SERVICE_CONTROL_STOP && control != SERVICE_CONTROL_SHUTDOWN)
+        return;
+    svc_report(SERVICE_STOP_PENDING, NO_ERROR, 0u, 15000u);
+    InterlockedExchange(&g_svc_stop_requested, 1L);
+    if (g_stack != NULL)
+        yggstack_request_stop(g_stack);
+}
+
+static void WINAPI svc_service_main(DWORD argc, LPSTR *argv)
+{
+    int exit_code;
+    (void)argc;
+    (void)argv;
+    g_svc_status_handle =
+        RegisterServiceCtrlHandlerA("yggstackd", svc_control_handler);
+    if (g_svc_status_handle == 0)
+        return;
+    svc_report(SERVICE_START_PENDING, NO_ERROR, 0u, 15000u);
+    if (freopen("C:\\yggstack\\yggstackd.log", "a", stdout) == NULL)
+        (void)freopen("NUL", "w", stdout);
+    if (freopen("C:\\yggstack\\yggstackd.log", "a", stderr) == NULL)
+        (void)freopen("NUL", "w", stderr);
+    svc_report(SERVICE_RUNNING, NO_ERROR, 0u, 0u);
+    exit_code = yggstack_main_run(g_svc_argc, g_svc_argv);
+    fflush(stdout);
+    fflush(stderr);
+    if (exit_code == 0)
+        svc_report(SERVICE_STOPPED, NO_ERROR, 0u, 0u);
+    else
+        svc_report(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR,
+                   (DWORD)exit_code, 0u);
+}
+#endif /* _WIN32 */
+
+int main(int argc, char **argv)
+{
+#ifdef _WIN32
+    static char svc_name[] = "yggstackd";
+    SERVICE_TABLE_ENTRYA dispatch_table[] = {
+        { svc_name, svc_service_main },
+        { NULL, NULL }
+    };
+    g_svc_argc = argc;
+    g_svc_argv = argv;
+    if (StartServiceCtrlDispatcherA(dispatch_table))
+        return 0;
+    if (GetLastError() != ERROR_FAILED_SERVICE_CONTROLLER_CONNECT)
+        fprintf(stderr,
+                "warning: StartServiceCtrlDispatcher failed (%lu)\n",
+                (unsigned long)GetLastError());
+#endif
+    return yggstack_main_run(argc, argv);
 }
