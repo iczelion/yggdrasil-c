@@ -3,7 +3,9 @@
 Основа: `docs/go-porting-contract.md` (референс yggdrasil-go 0.5.15 /
 ironwood / yggstack-go 1.0.7). Сверка выполнена 2026-12-17 по исходникам
 `C:\yggdrasil-c` (findstr-пробы маркеров и значений) и Go-исходникам
-(локальные клоны). Обозначения: **[x]** — портировано и соответствует
+(локальные клоны). Дополнено 2026-12-23: закрыты B12 (TUN через
+TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (часть С-1) —
+коммит `60ab024`, живой пинг в обе стороны на XP. Обозначения: **[x]** — портировано и соответствует
 контракту; **[~]** — портировано с отклонением (описано); **[ ]** — не
 сделано.
 
@@ -66,7 +68,14 @@ ironwood / yggstack-go 1.0.7). Сверка выполнена 2026-12-17 по �
 - [x] **B6. link TCP + URI** (Я-2.2.1–2.2.5, частично): TCP-транспорт +
   URI-параметры `key=HEX&priority=N&password=TEXT&maxbackoff=4m` (help
   yggdrasil-c/yggstack-c; `#<64-hex>` = C-pin-расширение).
-- [ ] **B7. TLS/UNIX/SOCKS/QUIC/WS/WSS** (Я-2.2): отсутствуют (проба
+- [~] **B7. TLS/UNIX/SOCKS/QUIC/WS/WSS** (Я-2.2): **TLS 1.3 ГОТОВ
+  (`66d0d18`)** — собственный стек (X25519/Ed25519/ChaCha20-Poly1305/AES-GCM,
+  HRR, KeyUpdate; 123 проверки test_link_tls) + схема `tls://` (+`?sni=`) в
+  node.c (dial/accept-обёртка, getPeers) + node-level харнес
+  test_link_peering (tcp://, tls://, scheme-guard; 5/5). Осталось:
+  UNIX/SOCKS/QUIC/WS/WSS-транспорты (+ свои харнесы), multicast-автодозвон
+  `tls://` (сейчас `tcp://` — отклонение), SNI-конфиг Go-совместимо.
+  Ранее: отсутствуют (проба
   `quic/websocket/wintun/tap-win` по src — 0 совпадений). Это гэп 5:
   TLS+SNI, остальные носители, per-interface binding (sintf/InterfacePeers).
 - [x] **B8. handshake** (Я-2.3): `peer_handshake.c:22` — `total = 123u`,
@@ -97,10 +106,15 @@ ironwood / yggstack-go 1.0.7). Сверка выполнена 2026-12-17 по �
   `up:true` + Ygg-адрес + cost (Ironwood-сессия поднялась). Замечание:
   тестируемые узлы конкурируют с админ-сокетом демона на 9001
   (SO_REUSEADDR) — для проверок брать свободный порт.
-- [~] **B12. tun** (Я-2.9): настоящего TUN нет (wintun/tap-win — 0
-  совпадений); вместо него host-UDP endpoint (`hostudp.c`, гэп 1 закрыт:
-  `tests/interop_xp_host_udp_echo.bat` 30/30). Для XP это принятое
-  отклонение; TUN оставить платформенной опцией.
+- [x] **B12. tun** (Я-2.9): **ГОТОВО (2026-12-23, `60ab024`)** — TUN через
+  TAP-Windows (OpenVPN NDIS5, tap-windows 9.9.2_3): `src/ygg/tuntap.c`
+  (реестр-обнаружение адаптера, `\\.\Global\{GUID}.tap`, media status,
+  netsh адрес + маршруты 200::/7 и 300::/64), proxy-NDP (NS→NA),
+  доставка в TAP адреса узла и его 300::/64, честный getTun
+  (`enabled/name/mtu`). Live на XP: DEV-PC→XP 4/4 0% (отвечает ОС через
+  TAP), ОС XP→DEV-PC 4/4 0%. host-UDP endpoint (`hostudp.c`) сохранён
+  как альтернатива без драйвера. В оригинале контракта — wintun/TAP;
+  на XP выбран TAP (wintun не поддерживает XP).
 - [x] **B13. CLI** (Я-2.10): `main.c` (-genconf/-json/-c/--config/-host-udp) и
   `yggstack/main.c` повторяют словарь Go.
 
@@ -109,7 +123,11 @@ ironwood / yggstack-go 1.0.7). Сверка выполнена 2026-12-17 по �
 - [~] **C1. netstack** (С-1): gVisor заменён собственным userland TCP
   (`tcp_stack.c`, `tcp_wire.c`); покрыто `test_tcp_stack.c`,
   `test_tcp_wire.c`, live `interop_cnode_tcp_forward.py`. Девиация
-  задокументирована в контракте.
+  задокументирована в контракте. **Дополнено 2026-12-23:** эхо-обработчик
+  ICMPv6 из gVisor netstack портирован (`src/ygg/icmp6.c`, RFC 4443:
+  is_echo_request/build_echo_reply + NDP NS/NA; `test_icmp6.c` 45/0;
+  live: DEV-PC→XP 4/4 без TUN — отвечает yggstack). Остаётся только
+  девиация «свой TCP вместо gVisor» (осознанная, постоянная).
 - [x] **C2. Маппинги** (С-2.2.1/2.2.2): грамматика `P`, `P1:P2`, `P:H:P2`,
   `H:P:H:P2` для -remote-tcp/-local-tcp/-remote-udp/-local-udp
   (tcp_forward.c/udp_forward.c; интероп `interop_cnode_*`).
@@ -145,5 +163,8 @@ ironwood / yggstack-go 1.0.7). Сверка выполнена 2026-12-17 по �
   (2/53 в одном прогоне, стабильно 51/51 одиночно). Наблюдать.
 
 ---
-Итого сверки: **[x] 23, [~] 5, [ ] 7**. Следующие пункты для работы:
-B7 (гэп 5: TLS/QUIC/WS-носители), C6 (гэп 2 остаток), D1–D3 (гэп 6).
+Итого сверки (обновлено 2026-12-23): **[x] 24, [~] 4, [ ] 7**.
+Следующие пункты для работы: B7 (гэп 5: UNIX/SOCKS/QUIC/WS-носители +
+multicast-автодозвон tls:// + per-interface binding), C6 (гэп 2 остаток),
+D1–D3 (гэп 6). Опционально: A12 (signed), B9 отклонения (camelCase list,
+debug-команды).
