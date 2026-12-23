@@ -168,3 +168,48 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
 multicast-автодозвон tls:// + per-interface binding), C6 (гэп 2 остаток),
 D1–D3 (гэп 6). Опционально: A12 (signed), B9 отклонения (camelCase list,
 debug-команды).
+
+---
+
+## F. Порт yggdrasil 0.5.15 → 0.5.16 (выполнено 2026-12-23, коммит 96266d6)
+
+Источник: yggdrasil-go v0.5.15..v0.5.16 (19 коммитов, 2026-12-20) +
+ironwood 0712eccb..92de31e0 (4 файла). Что перенесено в C-порт:
+
+- [x] **F1. ironwood packetqueue**: очистка stale-ссылок в backing-массивах
+  при pop/drop/remove (heap-операции у нас и так in-place по указателю —
+  Go-баг с копиями не воспроизводился).
+- [x] **F2. ironwood pathfinder**: notify, адресованный нам, принимается
+  даже при устаревших координатах (форвард — только если адресован не нам);
+  проверка подписи во всех случаях приёма; отложенное обновление на
+  здоровом пути только двигает seq (без сброса таймера и реплея трафика);
+  broken-путь восстанавливается даже при неизменных координатах; защита
+  таймеров путей/rumor от устаревших колбэков (поле updated_ms).
+- [x] **F3. ironwood router**: трафик, адресованный нам, доставляется
+  локально ДО поиска next-hop; координаты обновляются при реконнекте к
+  тому же родителю с другим портом (portChanged в _fix); в _lookup для
+  каждого пира остаются только линки с наименьшим приоритетом.
+- [x] **F4. node**: ?key= ровно 32 байта (иначе отказ URI); addPeer на уже
+  настроенный пир — kick существующего линка + ошибка «peer is already
+  configured» (YGG_NODE_ERR_EXISTS); дубликаты входящих соединений
+  отбрасываются; dial-воркер не регистрирует соединение удалённой записи;
+  self-connect останавливает автоповторы, ручной addPeer возвращает их;
+  новый API ygg_node_set_peers_callback (+счётчик подключённых пиров).
+- [x] **F5. admin**: getPeers up=true только после link handshake и
+  регистрации сессии в ironwood; build_version 0.5.16 (getSelf/nodeinfo).
+- [x] **F6. multicast**: правила интерфейсов в порядке конфигурации,
+  первое совпавшее решает, явное отключение (beacon=0,listen=0) сильнее
+  последующих правил (ygg_multicast_select_rule — покрыто тестами).
+- [x] **F7. Тесты**: test_link_peering 5→19 (pin, duplicate addPeer,
+  peers callback 0→1→0, removePeer configured/incoming), test_multicast
+  52→59 (порядок правил), test_router +регрессии 0.5.16 (восстановление
+  broken-пути при неизменных координатах, seq-advance без реплея).
+
+Не применимо / уже выполнено в C-порту (N/A): буферы отправки уже
+выделялись целиком; multicast stop/announce_now без Go-дедлоков; DNS
+резолвится при разборе URI, не при dial; linux/macOS InterfacePeers-фиксы;
+QUIC/WS/WSS/mobile/debian/CI.
+
+Проверено на XP: батарея 27/27 бинарей RC=0; служба yggstackd работает на
+0.5.16 (getSelf build_version=0.5.16, getPeers up только после handshake);
+пинг DEV-PC↔XP 2/2 в обе стороны; живой пир up:true с latency/uptime.
