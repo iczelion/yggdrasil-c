@@ -2,6 +2,9 @@
  * Owns the TCP/IPv4 link transport, Ironwood PacketConn, encrypted session
  * layer, exact-host route table, and partial-key lookups. */
 #include "yggdrasil/node.h"
+#include "yggdrasil/netif.h"
+#include "yggdrasil/tuntap.h"
+#include "yggdrasil/icmp6.h"
 #include "yggdrasil/addr.h"
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/peer_handshake.h"
@@ -152,6 +155,17 @@ struct ygg_node {
     char *nodeinfo_json;
     ni_waiter *ni_waiters;
     iw_mutex *ni_lock;
+    /* TUN/TAP interface (OpenVPN TAP-Windows backend) */
+    ygg_tuntap *tun;
+    ygg_netif *tun_netif;
+    uint8_t tun_mac[6];
+    uint8_t tun_peer_mac[6];
+    char tun_name[64];
+    uint16_t tun_mtu;
+    int tun_configured;
+    unsigned tun_diag_rx;
+    unsigned tun_diag_inject;
+    unsigned tun_diag_send;
 };
 
 static void set_error(ygg_node_error *error, const char *field,
@@ -907,6 +921,163 @@ static void ni_deliver(ygg_node *node, const iw_pubkey *from,
     iw_mutex_unlock(node->ni_lock);
 }
 
+/* ---- TUN/TAP interface (OpenVPN TAP-Windows backend) ---- */
+
+static int tun_route_cb(void *context, const uint8_t destination[16],
+                        uint8_t peer_key_out[32])
+{
+    return ygg_node_route((ygg_node *)context, destination, peer_key_out);
+}
+
+static int tun_transmit_cb(void *context, const uint8_t peer_key[32],
+                           const uint8_t *packet, size_t length)
+{
+    return ygg_node_send_packet((ygg_node *)context, packet, length,
+                                peer_key);
+}
+
+static int tun_receive_cb(void *context, const ygg_ip6_view *packet,
+                          const uint8_t from_key[32])
+{
+    ygg_node *node = (ygg_node *)context;
+    uint8_t rebuilt[2048];
+    uint8_t frame[2112];
+    size_t rebuilt_length = 0;
+    size_t written = 0;
+    (void)from_key;
+    if (node->tun == NULL || packet == NULL)
+        return -1;
+    if ((size_t)YGG_IP6_HEADER_SIZE + packet->payload_length > sizeof rebuilt)
+        return -1; /* larger than the TAP MTU; dropped (no fragmentation) */
+    if (ygg_ip6_build(rebuilt, sizeof rebuilt, &rebuilt_length, packet->source,
+                      packet->destination, packet->traffic_class,
+                      packet->flow_label, packet->next_header,
+                      packet->hop_limit, packet->payload,
+                      packet->payload_length) != YGG_IP6_OK)
+        return -1;
+    /* Frames injected into the OS: destination = the adapter MAC, source =
+     * the virtual gateway MAC. The source must NOT equal the adapter MAC or
+     * the OS stack may drop the frame as a loopback. */
+    if (ygg_tuntap_wrap_ethernet(frame, sizeof frame, node->tun_mac,
+                                 node->tun_peer_mac, rebuilt, rebuilt_length,
+                                 &written) != 0)
+        return -1;
+    if (node->tun_diag_inject < 16u) {
+        node->tun_diag_inject++;
+        fprintf(stderr, "tun: inject IPv6 len=%u nh=%u dst0=%02x%02x\n",
+                (unsigned)rebuilt_length, (unsigned)packet->next_header,
+                packet->destination[0], packet->destination[1]);
+        (void)fflush(stderr);
+    }
+    return ygg_tuntap_write(node->tun, frame, written) == 0 ? 0 : -1;
+}
+
+static int tun_address_in_subnet(const uint8_t address[16],
+                                 const uint8_t subnet[8])
+{
+    return (uint8_t)(address[0] | 0x01u) == subnet[0] &&
+           memcmp(address + 1, subnet + 1, 7) == 0;
+}
+
+/* True when an overlay packet must be delivered into the TAP device instead
+ * of the yggstack protocol stack: everything addressed to our 300::/64
+ * subnet, plus non-TCP/UDP traffic to our own address (the OS answers echo
+ * itself); TCP/UDP to our own address stays with yggstack. */
+static int tun_wants_packet(ygg_node *node, const uint8_t *packet,
+                            size_t length)
+{
+    ygg_ip6_view view;
+    if (node->tun == NULL || node->tun_netif == NULL)
+        return 0;
+    if (ygg_ip6_parse(packet, length, &view) != YGG_IP6_OK)
+        return 0;
+    if (!ygg_addr_equal(view.destination, node->address) &&
+        !tun_address_in_subnet(view.destination, node->subnet))
+        return 0;
+    if (ygg_addr_equal(view.destination, node->address) &&
+        (view.next_header == YGG_IP6_NH_TCP ||
+         view.next_header == YGG_IP6_NH_UDP))
+        return 0;
+    return 1;
+}
+
+static void node_tun_start(ygg_node *node)
+{
+    char errbuf[192];
+    uint32_t mtu;
+    if (node == NULL || node->config == NULL ||
+        node->config->if_name == NULL || node->config->if_name[0] == '\0')
+        return;
+    errbuf[0] = '\0';
+    if (ygg_tuntap_open(&node->tun, node->config->if_name, 0u, errbuf,
+                        sizeof errbuf) != 0) {
+        fprintf(stderr,
+                "tun: %s; continuing without a TUN/TAP interface\n", errbuf);
+        (void)fflush(stderr);
+        node->tun = NULL;
+        return;
+    }
+    (void)ygg_tuntap_mac(node->tun, node->tun_mac);
+    node->tun_mtu = ygg_tuntap_mtu(node->tun);
+    mtu = node->tun_mtu != 0 ? (uint32_t)node->tun_mtu : 1500u;
+    node->tun_netif = ygg_netif_create(ygg_node_public_key(node)->b, mtu,
+                                        tun_route_cb, tun_transmit_cb,
+                                        tun_receive_cb, node);
+    if (node->tun_netif == NULL) {
+        fprintf(stderr, "tun: could not create the IPv6 netif; closing TAP\n");
+        (void)fflush(stderr);
+        ygg_tuntap_close(node->tun);
+        node->tun = NULL;
+        return;
+    }
+    if (ygg_tuntap_configure(node->tun, node->address, node->subnet) != 0) {
+        fprintf(stderr,
+                "tun: could not configure the IPv6 address on \"%s\"; "
+                "continuing without a TUN/TAP interface\n",
+                ygg_tuntap_os_name(node->tun));
+        (void)fflush(stderr);
+        ygg_netif_destroy(node->tun_netif);
+        node->tun_netif = NULL;
+        ygg_tuntap_close(node->tun);
+        node->tun = NULL;
+        return;
+    }
+    node->tun_configured = 1;
+    /* Virtual gateway MAC: locally administered, distinct from the adapter
+     * MAC so injected frames are not mistaken for loopbacks. */
+    node->tun_peer_mac[0] = 0x02u;
+    node->tun_peer_mac[1] = 0x00u;
+    node->tun_peer_mac[2] = 0x00u;
+    node->tun_peer_mac[3] = 0x00u;
+    node->tun_peer_mac[4] = 0x00u;
+    node->tun_peer_mac[5] = 0x01u;
+    node->tun_diag_rx = 0;
+    node->tun_diag_inject = 0;
+    node->tun_diag_send = 0;
+    snprintf(node->tun_name, sizeof node->tun_name, "%s",
+             ygg_tuntap_os_name(node->tun));
+    fprintf(stderr, "tun: TAP interface \"%s\" up, IPv6 address configured\n",
+            node->tun_name);
+    (void)fflush(stderr);
+}
+
+static void node_tun_stop(ygg_node *node)
+{
+    if (node == NULL || node->tun == NULL)
+        return;
+    if (node->tun_configured)
+        ygg_tuntap_deconfigure(node->tun, node->address);
+    ygg_tuntap_close(node->tun);
+    node->tun = NULL;
+    if (node->tun_netif != NULL) {
+        ygg_netif_destroy(node->tun_netif);
+        node->tun_netif = NULL;
+    }
+    node->tun_configured = 0;
+    node->tun_name[0] = '\0';
+    node->tun_mtu = 0;
+}
+
 static void *proto_pump_worker(void *argument)
 {
     ygg_node *node = (ygg_node *)argument;
@@ -920,6 +1091,25 @@ static void *proto_pump_worker(void *argument)
         if (n < 0)
             break;
         if (n >= 1 && buf[0] == NODE_SESSION_PACKET_IPV6) {
+            /* TUN/TAP up: the operating system owns the yggdrasil address.
+             * Subnet traffic and non-TCP/UDP packets (ICMPv6 echo) go into
+             * the TAP device instead of the yggstack protocol stack. */
+            if (node->tun != NULL && node->tun_netif != NULL) {
+                const uint8_t *ipv6 = buf + 1u;
+                size_t ipv6_length = (size_t)n - 1u;
+                if (tun_wants_packet(node, ipv6, ipv6_length)) {
+                    ygg_netif_result tun_result = ygg_netif_input(
+                        node->tun_netif, from.b, ipv6, ipv6_length);
+                    if (tun_result != YGG_NETIF_OK &&
+                        node->tun_diag_inject < 32u) {
+                        node->tun_diag_inject++;
+                        fprintf(stderr, "tun: netif_input rejected (%d)\n",
+                                (int)tun_result);
+                        (void)fflush(stderr);
+                    }
+                    continue;
+                }
+            }
             /* frame copy: type(1) + payload + source key(32) */
             uint8_t *copy = (uint8_t *)malloc((size_t)n + 32u);
             if (copy != NULL) {
@@ -1703,6 +1893,9 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
         set_error(error, "node", "could not start session protocol pump");
         return YGG_NODE_ERR_RUNTIME;
     }
+    /* The TUN/TAP interface is best effort: a missing TAP driver leaves the
+     * node fully functional, only without an OS-level yggdrasil address. */
+    node_tun_start(node);
     return YGG_NODE_OK;
 }
 
@@ -1723,6 +1916,7 @@ ygg_node_result ygg_node_stop(ygg_node *node)
     if (node == NULL)
         return YGG_NODE_ERR_ARGUMENT;
     node->stopping = 1;
+    node_tun_stop(node);
     fprintf(stderr, "stop: node listeners begin\n");
     (void)fflush(stderr);
     wake_listeners(node);
@@ -1873,6 +2067,129 @@ int ygg_node_send_packet(ygg_node *node, const uint8_t *packet, size_t length,
                                      &destination);
     free(framed);
     return result == (int)framed_length ? 0 : -1;
+}
+
+int ygg_node_tun_active(const ygg_node *node)
+{
+    return node != NULL && node->tun != NULL;
+}
+
+int ygg_node_tun_info(const ygg_node *node, char *name, size_t namecap,
+                      uint32_t *mtu)
+{
+    if (node == NULL || node->tun == NULL)
+        return -1;
+    if (name != NULL && namecap > 0)
+        snprintf(name, namecap, "%s", node->tun_name);
+    if (mtu != NULL)
+        *mtu = node->tun_mtu != 0 ? (uint32_t)node->tun_mtu : 1500u;
+    return 0;
+}
+
+int ygg_node_tun_pump(ygg_node *node)
+{
+    int handled = 0;
+    if (node == NULL || node->tun == NULL || node->tun_netif == NULL)
+        return 0;
+    while (handled < 64 && !node->stopping) {
+        static const uint8_t unspecified[16] = {0};
+        uint8_t frame[2112];
+        size_t frame_length = 0;
+        uint16_t ethertype = 0;
+        size_t offset = 0;
+        const uint8_t *packet;
+        size_t packet_length;
+        ygg_ip6_view view;
+        uint8_t target[16];
+        int is_subnet_target;
+
+        if (ygg_tuntap_read(node->tun, frame, sizeof frame, &frame_length) != 0)
+            break;
+        handled++;
+        if (node->tun_diag_rx < 32u) {
+            node->tun_diag_rx++;
+            fprintf(stderr, "tun: rx frame len=%u ethertype=%04x\n",
+                    (unsigned)frame_length,
+                    (unsigned)(((unsigned)frame[12] << 8) | frame[13]));
+            (void)fflush(stderr);
+        }
+        if (ygg_tuntap_unwrap_ethernet(frame, frame_length, &ethertype,
+                                       &offset) != 0 ||
+            ethertype != 0x86DDu)
+            continue;
+        packet = frame + offset;
+        packet_length = frame_length - offset;
+        if (ygg_ip6_parse(packet, packet_length, &view) != YGG_IP6_OK)
+            continue;
+        if (view.next_header == YGG_IP6_NH_ICMP6) {
+            uint8_t na_packet[128];
+            size_t na_length = 0;
+            uint8_t na_frame[160];
+            size_t na_frame_length = 0;
+            if (ygg_icmp6_is_neighbor_solicitation(&view, target)) {
+                /* Proxy NDP: answer solicitations for any yggdrasil
+                 * destination except our own address (the OS owns it) and
+                 * never answer DAD probes from the unspecified source. */
+                is_subnet_target = tun_address_in_subnet(target, node->subnet);
+                if ((!ygg_addr_is_valid(target) && !is_subnet_target) ||
+                    ygg_addr_equal(target, node->address) ||
+                    memcmp(view.source, unspecified, 16) == 0)
+                    continue;
+                if (ygg_icmp6_build_neighbor_advertisement(
+                        na_packet, sizeof na_packet, &na_length, target,
+                        view.source, target, node->tun_peer_mac) != 0)
+                    continue;
+                if (ygg_tuntap_wrap_ethernet(na_frame, sizeof na_frame,
+                                             node->tun_mac, node->tun_peer_mac,
+                                             na_packet, na_length,
+                                             &na_frame_length) == 0)
+                    (void)ygg_tuntap_write(node->tun, na_frame,
+                                           na_frame_length);
+                if (node->tun_diag_rx < 64u) {
+                    node->tun_diag_rx++;
+                    fprintf(stderr, "tun: NS answered with NA\n");
+                    (void)fflush(stderr);
+                }
+                continue;
+            }
+            /* Any other ICMPv6 from the OS (echo replies, echo requests,
+             * errors) falls through to the overlay forwarding below. */
+        }
+        /* Ordinary traffic from the OS: route yggdrasil destinations into
+         * the overlay. Packets sourced from our own address use the netif
+         * (path lookups are buffered); other sources from our 300::/64
+         * subnet are routed directly. */
+        if (ygg_addr_equal(view.destination, node->address) ||
+            (!ygg_addr_is_valid(view.destination) &&
+             !tun_address_in_subnet(view.destination, node->subnet)))
+            continue;
+        if (node->tun_diag_send < 32u) {
+            node->tun_diag_send++;
+            fprintf(stderr, "tun: os->overlay IPv6 len=%u dst0=%02x%02x\n",
+                    (unsigned)packet_length, packet[24], packet[25]);
+            (void)fflush(stderr);
+        }
+        if (ygg_addr_equal(view.source, node->address)) {
+            ygg_netif_result send_result =
+                ygg_netif_send(node->tun_netif, packet, packet_length);
+            if (send_result != YGG_NETIF_OK &&
+                send_result != YGG_NETIF_QUEUED &&
+                node->tun_diag_send < 64u) {
+                node->tun_diag_send++;
+                fprintf(stderr, "tun: netif_send rejected (%d)\n",
+                        (int)send_result);
+                (void)fflush(stderr);
+            }
+        } else if (tun_address_in_subnet(view.source, node->subnet)) {
+            uint8_t peer_key[32];
+            int route_result = ygg_node_route(node, view.destination, peer_key);
+            if (route_result == 1)
+                (void)ygg_node_send_packet(node, packet, packet_length,
+                                           peer_key);
+        }
+    }
+    (void)ygg_netif_flush_pending(node->tun_netif, iw_now_ms());
+    return handled;
 }
 
 int ygg_node_read_packet(ygg_node *node, uint8_t *packet, size_t capacity,

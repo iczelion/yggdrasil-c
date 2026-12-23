@@ -232,6 +232,9 @@ int main(int argc, char **argv)
         }
         if (g_hostudp != NULL)
             (void)ygg_hostudp_pump(g_hostudp);
+        /* Drain frames the operating system sent into the TAP device (no-op
+         * without a TUN/TAP interface). */
+        (void)ygg_node_tun_pump(g_node);
     }
 
 cleanup:

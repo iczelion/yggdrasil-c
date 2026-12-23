@@ -1,6 +1,7 @@
 /* yggstack-c: gateway runtime joining the Yggdrasil node core, the project
  * IPv6/TCP stack, and the SOCKS5 server (the gVisor-netstack replacement). */
 #include "yggstack/yggstack.h"
+#include "yggdrasil/icmp6.h"
 #include "yggstack/event_loop.h"
 #include "yggstack/socks5_server.h"
 #include "yggstack/tcp_forward.h"
@@ -87,6 +88,27 @@ static int receive_adapter(void *context, const ygg_ip6_view *packet,
     if (packet->next_header == YGG_IP6_NH_TCP) {
         return ygg_tcp_stack_input(stack->tcp_stack, packet, iw_now_ms()) ==
                        YGG_TCP_STACK_OK ? 0 : -1;
+    }
+    if (packet->next_header == YGG_IP6_NH_ICMP6) {
+        /* ICMPv6 echo requests to the node's own yggdrasil address are
+         * answered in-process (gVisor netstack behavior port). */
+        if (ygg_icmp6_is_echo_request(packet)) {
+            size_t capacity = YGG_IP6_HEADER_SIZE + packet->payload_length;
+            uint8_t *reply = (uint8_t *)malloc(capacity);
+            if (reply != NULL) {
+                size_t written = 0;
+                if (ygg_icmp6_build_echo_reply(packet, reply, capacity,
+                                              &written) == 0) {
+                    ygg_netif_result result =
+                        ygg_netif_send(stack->netif, reply, written);
+                    free(reply);
+                    return (result == YGG_NETIF_OK ||
+                            result == YGG_NETIF_QUEUED) ? 0 : -1;
+                }
+                free(reply);
+            }
+        }
+        return -1;
     }
     if (packet->next_header == YGG_IP6_NH_UDP) {
         ygg_udp_view udp;
@@ -372,6 +394,9 @@ yggstack_result yggstack_run_once(yggstack *stack, uint32_t max_wait_ms)
                               (size_t)length);
     }
     (void)ygg_netif_flush_pending(stack->netif, iw_now_ms());
+    /* Drain frames the operating system sent into the TAP device (no-op
+     * without a TUN/TAP interface). */
+    (void)ygg_node_tun_pump(stack->node);
     return YGGSTACK_OK;
 }
 

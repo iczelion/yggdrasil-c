@@ -706,12 +706,20 @@ static int cmd_get_nodeinfo(ygg_admin_server *srv, const ygg_json_val *args,
 static int cmd_get_tun(ygg_admin_server *srv, const ygg_json_val *args,
                        ygg_json_writer *res, char *err, size_t errcap)
 {
-    (void)srv;
+    char name[64];
+    uint32_t mtu = 0;
     (void)args;
     (void)err;
     (void)errcap;
     ygg_json_obj_begin(res);
-    ygg_json_kv_bool(res, "enabled", 0);
+    if (srv->node != NULL &&
+        ygg_node_tun_info(srv->node, name, sizeof name, &mtu) == 0) {
+        ygg_json_kv_bool(res, "enabled", 1);
+        ygg_json_kv_str(res, "name", name);
+        ygg_json_kv_uint(res, "mtu", (unsigned long)mtu);
+    } else {
+        ygg_json_kv_bool(res, "enabled", 0);
+    }
     ygg_json_obj_end(res);
     return 0;
 }

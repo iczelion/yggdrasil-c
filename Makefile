@@ -13,6 +13,8 @@ ifeq ($(OS),Windows_NT)
   LIBS    += -ladvapi32 -lws2_32 -liphlpapi
   YGG_ADDR_TEST := test_ygg_addr.exe
   YGG_IP6_TEST  := test_ygg_ip6.exe
+  YGG_ICMP6_TEST := test_ygg_icmp6.exe
+  YGG_TUNTAP_TEST := test_ygg_tuntap.exe
   YGG_NET_TEST  := test_ygg_net.exe
   YGG_TCP_TEST  := test_ygg_tcp.exe
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack.exe
@@ -38,6 +40,8 @@ else
   LIBS    += -lpthread
   YGG_ADDR_TEST := test_ygg_addr
   YGG_IP6_TEST  := test_ygg_ip6
+  YGG_ICMP6_TEST := test_ygg_icmp6
+  YGG_TUNTAP_TEST := test_ygg_tuntap
   YGG_NET_TEST  := test_ygg_net
   YGG_TCP_TEST  := test_ygg_tcp
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack
@@ -80,7 +84,7 @@ ironwood-build:
 ironwood/libironwood.a:
 	$(MAKE) -C ironwood libironwood.a
 
-ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
+ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TEST) $(YGG_NET_TEST) \
               $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) \
               $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
               $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) \
@@ -90,8 +94,10 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_NET_TEST) \
 
 $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             src/ygg/json.c src/ygg/admin.c \
-            src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
+            src/ygg/addr.c src/ygg/ip6.c src/ygg/icmp6.c src/ygg/keystore.c \
+            src/ygg/netif.c \
             src/ygg/hostudp.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
+            src/ygg/tuntap.c \
             src/ygg/sha256.c src/ygg/session_crypto.c \
             src/ygg/tls13.c src/ygg/tls13_crypto.c \
             include/yggdrasil/node.h include/yggdrasil/config.h \
@@ -108,18 +114,19 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             ironwood/include/ironwood/iw_session.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c src/ygg/node.c \
 	    src/ygg/config.c src/ygg/hjson.c src/ygg/json.c src/ygg/admin.c \
-	    src/ygg/addr.c src/ygg/ip6.c \
+	    src/ygg/addr.c src/ygg/ip6.c src/ygg/icmp6.c \
 	    src/ygg/keystore.c src/ygg/netif.c src/ygg/hostudp.c \
-	    src/ygg/multicast.c src/ygg/blake2b.c \
+	    src/ygg/multicast.c src/ygg/blake2b.c src/ygg/tuntap.c \
 	    src/ygg/peer_handshake.c src/ygg/sha256.c src/ygg/session_crypto.c \
 	    src/ygg/tls13.c src/ygg/tls13_crypto.c \
 	    ironwood/libironwood.a $(LIBS)
 
 YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
                src/ygg/json.c src/ygg/admin.c \
-               src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c \
+               src/ygg/addr.c src/ygg/ip6.c src/ygg/icmp6.c \
+               src/ygg/keystore.c \
                src/ygg/netif.c src/ygg/multicast.c src/ygg/blake2b.c \
-               src/ygg/peer_handshake.c \
+               src/ygg/peer_handshake.c src/ygg/tuntap.c \
                src/ygg/sha256.c src/ygg/session_crypto.c \
                src/ygg/tls13.c src/ygg/tls13_crypto.c
 YGG_STACK_SRC = src/yggstack/yggstack.c src/yggstack/tcp_forward.c \
@@ -145,6 +152,16 @@ $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 
 $(YGG_IP6_TEST): tests/test_ip6.c src/ygg/ip6.c include/yggdrasil/ip6.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_ip6.c src/ygg/ip6.c $(LIBS)
+
+$(YGG_ICMP6_TEST): tests/test_icmp6.c src/ygg/icmp6.c src/ygg/ip6.c \
+                    include/yggdrasil/ip6.h include/yggdrasil/icmp6.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_icmp6.c src/ygg/icmp6.c \
+	    src/ygg/ip6.c $(LIBS)
+
+$(YGG_TUNTAP_TEST): tests/test_tuntap.c src/ygg/tuntap.c src/ygg/addr.c \
+                    include/yggdrasil/tuntap.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_tuntap.c src/ygg/tuntap.c \
+	    src/ygg/addr.c $(LIBS)
 
 $(YGG_TCP_TEST): tests/test_tcp_wire.c src/yggstack/tcp_wire.c src/ygg/ip6.c \
                  include/yggstack/tcp_wire.h include/yggdrasil/ip6.h
@@ -281,6 +298,8 @@ yggstack-bridge-test:
 ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_ADDR_TEST)
 	./$(YGG_IP6_TEST)
+	./$(YGG_ICMP6_TEST)
+	./$(YGG_TUNTAP_TEST)
 	./$(YGG_NET_TEST)
 	./$(YGG_TCP_TEST)
 	./$(YGG_TCP_STACK_TEST)
