@@ -359,7 +359,7 @@ static void test_admin_battery(void)
     resp = admin_query(a.admin_port,
                        "{\"request\":\"getSelf\",\"arguments\":{}}\n", &rlen);
     ok(resp != NULL && resp_has(resp, "\"build_name\": \"yggdrasil\"") &&
-           resp_has(resp, "\"build_version\": \"0.5.15\""),
+           resp_has(resp, "\"build_version\": \"0.5.16\""),
        "getSelf build fields");
     {
         char want[80];

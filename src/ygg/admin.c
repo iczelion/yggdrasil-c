@@ -297,7 +297,7 @@ static int cmd_get_self(ygg_admin_server *srv, const ygg_json_val *args,
                       &routing_entries);
     ygg_json_obj_begin(res);
     ygg_json_kv_str(res, "build_name", "yggdrasil");
-    ygg_json_kv_str(res, "build_version", "0.5.15");
+    ygg_json_kv_str(res, "build_version", "0.5.16");
     ygg_json_kv_str(res, "key", hex);
     ygg_json_kv_str(res, "address", addr);
     ygg_json_kv_uint(res, "routing_entries", routing_entries);
@@ -311,10 +311,14 @@ static void write_peer_entry(ygg_json_writer *res, const peer_entry *e,
 {
     char addr[46];
     const peer_snap *p = e->peer;
+    /* 0.5.16: a peer is reported up only once the link handshake has
+     * completed AND the ironwood layer has registered the session (the
+     * debug snapshot for this conn exists). */
+    int up = (e->link.up && p != NULL);
     ygg_json_obj_begin(res);
     if (e->link.uri[0] != '\0')
         ygg_json_kv_str(res, "remote", e->link.uri);
-    ygg_json_kv_bool(res, "up", e->link.up);
+    ygg_json_kv_bool(res, "up", up);
     ygg_json_kv_bool(res, "inbound", e->link.inbound);
     if (p != NULL) {
         addr_text(p->key, addr);

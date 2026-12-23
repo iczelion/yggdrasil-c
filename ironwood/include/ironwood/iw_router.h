@@ -97,6 +97,11 @@ int iw_announce_check(const iw_announce *ann);
 /* Test/diagnostic: returns1 if info known, copies parent out. */
 int iw_router_get_info(iw_router *r, const iw_pubkey *key, iw_pubkey *parent_out);
 
+/* Test/diagnostic: copy out the stored path info for a destination key.
+ * Any out pointer may be NULL. Returns 1 if an entry exists. */
+int iw_router_get_path(iw_router *r, const iw_pubkey *key, iw_path *path_out,
+                       uint64_t *seq_out, int *broken_out);
+
 /* ---- internals shared across router/pathfinder/blooms .c files ---- */
 
 typedef struct iw_keylist {
@@ -130,6 +135,7 @@ typedef struct iw_pathinfo {        /* pathfinder pathInfo */
     iw_path path;
     uint64_t seq;
     uint64_t req_time_ms;
+    uint64_t updated_ms;            /* 0.5.16: last accept/refresh time */
     uint64_t timer_due_ms;
     int has_timer;
     iw_traffic *traffic;

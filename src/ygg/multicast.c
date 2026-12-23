@@ -220,6 +220,26 @@ int ygg_multicast_match(const char *pattern, const char *text)
     return 0;
 }
 
+/* ---- interface rule selection (Go 0.5.16 _updateInterfaces) ---- */
+
+int ygg_multicast_select_rule(const ygg_multicast_rule *rules, size_t count,
+                              const char *name, const char *alt_name)
+{
+    size_t j;
+    if (rules == NULL || name == NULL)
+        return -1;
+    for (j = 0; j < count; j++) {
+        int matched = ygg_multicast_match(rules[j].pattern, name) ||
+                      (alt_name != NULL && alt_name[0] != '\0' &&
+                       ygg_multicast_match(rules[j].pattern, alt_name));
+        if (!matched)
+            continue;
+        /* First matching rule decides (explicit disable included). */
+        return (int)j;
+    }
+    return -1;
+}
+
 /* ---- configuration copy ---- */
 
 typedef struct mc_config_entry {
@@ -608,17 +628,6 @@ static void mc_ensure_listener(ygg_multicast *m, mc_iface_state *state)
     }
 }
 
-static int mc_config_matches(const mc_config_entry *entry, const char *name,
-                             const char *alt_name)
-{
-    if (ygg_multicast_match(entry->pattern, name))
-        return 1;
-    if (alt_name != NULL && alt_name[0] != '\0' &&
-        ygg_multicast_match(entry->pattern, alt_name))
-        return 1;
-    return 0;
-}
-
 /* Rebuild the active interface set (Go _updateInterfaces). */
 static void mc_rescan(ygg_multicast *m)
 {
@@ -626,25 +635,36 @@ static void mc_rescan(ygg_multicast *m)
     size_t probe_count = 0;
     size_t i, j;
     int seen[MC_MAX_IFACES];
+    ygg_multicast_rule *rules = NULL;
     {
         int eret = mc_enum_ifaces(probes, MC_MAX_IFACES, &probe_count);
         if (eret != 0)
             return;
+    }
+    /* View of the config rules for ygg_multicast_select_rule(). */
+    if (m->config_count > 0) {
+        rules = (ygg_multicast_rule *)malloc(m->config_count * sizeof *rules);
+        if (rules == NULL)
+            return;
+        for (j = 0; j < m->config_count; j++) {
+            rules[j].pattern = m->configs[j].pattern;
+            rules[j].beacon = m->configs[j].beacon;
+            rules[j].listen = m->configs[j].listen;
+        }
     }
     for (i = 0; i < m->iface_count; i++)
         seen[i] = 0;
     for (i = 0; i < probe_count; i++) {
         const mc_config_entry *match = NULL;
         mc_iface_state *state = NULL;
-        for (j = 0; j < m->config_count; j++) {
-            if (!m->configs[j].beacon && !m->configs[j].listen)
-                continue;
-            if (mc_config_matches(&m->configs[j], probes[i].name,
-                                  probes[i].alt_name)) {
-                match = &m->configs[j];
-                break;
-            }
-        }
+        /* Go 0.5.16 (e396fa8): first matching rule in configuration order
+         * decides; a matching rule with beacon=0 and listen=0 is an
+         * explicit disable of this interface. */
+        int sel = ygg_multicast_select_rule(rules, m->config_count,
+                                            probes[i].name,
+                                            probes[i].alt_name);
+        if (sel >= 0 && (m->configs[sel].beacon || m->configs[sel].listen))
+            match = &m->configs[sel];
         if (match == NULL)
             continue;
         for (j = 0; j < m->iface_count; j++) {
@@ -705,6 +725,7 @@ static void mc_rescan(ygg_multicast *m)
         if (m->ifaces[i].active && m->ifaces[i].listen)
             mc_udp_join(m->udp, m->ifaces[i].ifindex);
     }
+    free(rules);
 }
 
 static void mc_send_beacon(ygg_multicast *m, mc_iface_state *state)
@@ -816,8 +837,17 @@ static void mc_handle_beacon(ygg_multicast *m, const uint8_t *data,
                        (int)state->password_length,
                        (const char *)state->password);
     }
-    if (ygg_node_add_peer(m->node, uri, state->name, &error) != YGG_NODE_OK)
-        fprintf(stderr, "multicast: add peer %s: %s\n", uri, error.message);
+    {
+        ygg_node_result ar = ygg_node_add_peer(m->node, uri, state->name,
+                                               &error);
+        if (ar == YGG_NODE_ERR_EXISTS) {
+            /* already configured and kicked: Go logs this at debug level
+             * only, so stay silent here. */
+        } else if (ar != YGG_NODE_OK) {
+            fprintf(stderr, "multicast: add peer %s: %s\n", uri,
+                    error.message);
+        }
+    }
     iw_mutex_unlock(m->lock);
 }
 

@@ -43,6 +43,22 @@ void ygg_multicast_beacon_hash(uint8_t out[64], const uint8_t public_key[32],
  * \ escapes; no groups or alternation). Returns 1 on match. */
 int ygg_multicast_match(const char *pattern, const char *text);
 
+/* Interface selection rule (config MulticastInterfaces entry). */
+typedef struct ygg_multicast_rule {
+    const char *pattern;
+    int beacon;
+    int listen;
+} ygg_multicast_rule;
+
+/* Go 0.5.16 (e396fa8): rules are evaluated in configuration order; the
+ * FIRST rule whose regex matches the interface name decides. A matching
+ * rule with beacon=0 and listen=0 is an explicit disable of the
+ * interface and stops the evaluation even if later rules match.
+ * Returns the index of the deciding rule (0..count-1), or -1 when no rule
+ * matches the interface. */
+int ygg_multicast_select_rule(const ygg_multicast_rule *rules, size_t count,
+                              const char *name, const char *alt_name);
+
 /* Start discovery using the config's MulticastInterfaces entries. Empty
  * selection is a no-op success with *out set to NULL. */
 ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,

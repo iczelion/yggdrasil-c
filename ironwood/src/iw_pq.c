@@ -31,6 +31,17 @@ struct iw_packet_queue {
 
 /* ---- helpers ---- */
 
+/* 0.5.16 (packetqueue.go): clear stale references in the backing arrays
+ * when an entry is removed, so no slot beyond n keeps pointing at memory
+ * whose ownership has moved elsewhere. */
+static void info_clear(iw_pq_info *i)
+{
+    i->data = NULL;
+    i->len = 0;
+    i->wtype = 0;
+    i->tick = 0;
+}
+
 static int grow_array(void **arr, size_t *cap, size_t need, size_t elem)
 {
     if (need <= *cap)
@@ -100,10 +111,13 @@ static void d_remove(iw_packet_queue *q, size_t i)
     q->n--;
     if (i < q->n) {
         q->dests[i] = q->dests[q->n];
+        memset(&q->dests[q->n], 0, sizeof(pq_dest)); /* clear stale ref */
         if (i > 0 && d_oldest(&q->dests[i]) < d_oldest(&q->dests[(i - 1) / 2]))
             d_fix_up(q, i);
         else
             d_fix_down(q, i);
+    } else {
+        memset(&q->dests[q->n], 0, sizeof(pq_dest)); /* clear stale ref */
     }
 }
 
@@ -158,10 +172,13 @@ static void s_remove(pq_dest *d, size_t i)
     d->n--;
     if (i < d->n) {
         d->sources[i] = d->sources[d->n];
+        memset(&d->sources[d->n], 0, sizeof(pq_source)); /* clear stale ref */
         if (i > 0 && s_oldest(&d->sources[i]) < s_oldest(&d->sources[(i - 1) / 2]))
             s_fix_up(d, i);
         else
             s_fix_down(d, i);
+    } else {
+        memset(&d->sources[d->n], 0, sizeof(pq_source)); /* clear stale ref */
     }
 }
 
@@ -285,6 +302,7 @@ int iw_pq_pop(iw_packet_queue *q, uint8_t *wtype,
         memmove(&source->infos[0], &source->infos[1],
                 (source->n - 1) * sizeof(iw_pq_info));
         source->n--;
+        info_clear(&source->infos[source->n]); /* clear stale ref */
         s_fix(dest, 0);
     } else {
         s_remove(dest, 0);
@@ -352,6 +370,7 @@ int iw_pq_drop(iw_packet_queue *q)
         memmove(&source->infos[0], &source->infos[1],
                 (source->n - 1) * sizeof(iw_pq_info));
         source->n--;
+        info_clear(&source->infos[source->n]); /* clear stale ref */
     }
     if (source->size > 0)
         s_fix(dest, sIdx);

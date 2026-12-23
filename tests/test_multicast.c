@@ -197,12 +197,47 @@ static void test_matcher(void)
     check(ygg_multicast_match("", "") == 1, "empty pattern matches empty");
 }
 
+/* Go 0.5.16 (e396fa8): interface selection rules are evaluated in
+ * configuration order and the FIRST matching rule decides; a matching
+ * rule with beacon=0 and listen=0 is an explicit disable. */
+static void test_rule_selection(void)
+{
+    ygg_multicast_rule rules[2];
+    int sel;
+
+    rules[0].pattern = "eth.*"; rules[0].beacon = 1; rules[0].listen = 1;
+    rules[1].pattern = ".*";    rules[1].beacon = 1; rules[1].listen = 1;
+    sel = ygg_multicast_select_rule(rules, 2, "eth0", "");
+    check(sel == 0, "first match wins: eth0 selects rule 0 over '.*'");
+    sel = ygg_multicast_select_rule(rules, 2, "wlan0", "");
+    check(sel == 1, "later rule decides when earlier ones do not match");
+
+    rules[0].pattern = "eth.*"; rules[0].beacon = 0; rules[0].listen = 0;
+    rules[1].pattern = ".*";    rules[1].beacon = 1; rules[1].listen = 1;
+    sel = ygg_multicast_select_rule(rules, 2, "eth0", "");
+    check(sel == 0, "explicit disable: first matching rule decides");
+    check(sel >= 0 && !rules[sel].beacon && !rules[sel].listen,
+          "explicit disable: deciding rule disables interface despite '.*'");
+
+    rules[0].pattern = "wlan.*"; rules[0].beacon = 1; rules[0].listen = 1;
+    sel = ygg_multicast_select_rule(rules, 1, "eth0", "");
+    check(sel == -1, "no matching rule returns -1");
+
+    rules[0].pattern = "Local.*"; rules[0].beacon = 1; rules[0].listen = 1;
+    sel = ygg_multicast_select_rule(rules, 1, "Ethernet",
+                                    "Local Area Connection");
+    check(sel == 0, "alt name participates in rule matching");
+    sel = ygg_multicast_select_rule(rules, 1, "Ethernet", NULL);
+    check(sel == -1, "NULL alt name tolerated, no match");
+}
+
 int main(void)
 {
     test_group_addr();
     test_beacon_codec();
     test_beacon_hash();
     test_matcher();
+    test_rule_selection();
     if (g_failures != 0) {
         fprintf(stderr, "test_multicast: %d/%d checks FAILED\n", g_failures,
                 g_checks);

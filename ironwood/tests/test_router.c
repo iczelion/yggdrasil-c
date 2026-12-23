@@ -285,6 +285,86 @@ static int run_once(int verbose)
         CHECK(sinkA.last_len == 3 && memcmp(sinkA.last, "two", 3) == 0);
     }
 
+    /* ---- 0.5.16 pathfinder regression checks ---- */
+    {
+        /* B now has a healthy path to A (seq S, coordinates P). */
+        iw_path stored;
+        uint64_t stored_seq = 0;
+        int broken = -1;
+        int found;
+        iw_path_init(&stored);
+        found = iw_router_get_path(rB, &keyA.publicKey, &stored, &stored_seq,
+                                   &broken);
+        CHECK(found == 1);
+        CHECK(broken == 0);
+        /* A is the root here, so its path may legitimately be empty. */
+
+        /* Advance both clocks so the next lookup response carries a higher
+         * seq (Go: notify seq is derived from the wall clock seconds). */
+        t += 2000;
+        iw_router_tick(rA, t);
+        iw_router_tick(rB, t);
+
+        {
+            int notify_before = g_notify_calls;
+            uint64_t seq_after = 0;
+            int broken_after = -1;
+            iw_path_broken br;
+            /* Simulate a broken-path report addressed to B (source = self
+             * on rB). This marks the path broken and triggers a lookup;
+             * A answers with a notify whose coordinates are UNCHANGED.
+             * 0.5.16: a broken path must recover from such a notify.
+             * (0.5.15 dropped it as a delayed duplicate.) */
+            memset(&br, 0, sizeof br);
+            iw_path_init(&br.path);
+            memcpy(br.source, keyB.publicKey.b, 32);
+            memcpy(br.dest, keyA.publicKey.b, 32);
+            br.watermark = UINT64_MAX;
+            iw_pf_handle_broken(rB, &br);
+            CHECK(g_notify_calls > notify_before);
+            CHECK(iw_router_get_path(rB, &keyA.publicKey, NULL, &seq_after,
+                                     &broken_after) == 1);
+            CHECK(broken_after == 0);          /* recovered */
+            CHECK(seq_after > stored_seq);     /* seq advanced */
+            stored_seq = seq_after;
+        }
+
+        {
+            /* 0.5.16: on a healthy path a delayed notify with unchanged
+             * coordinates only advances the seq — no second path_notify
+             * callback, no traffic replay. Craft such a notify (signed by
+             * A) with seq+1 and deliver it to B. */
+            int notify_before = g_notify_calls;
+            uint64_t seq_after = 0;
+            iw_path_notify nt;
+            uint8_t bs[512];
+            size_t n;
+            memset(&nt, 0, sizeof nt);
+            iw_path_init(&nt.path);
+            iw_path_init(&nt.info.path);
+            memcpy(nt.source, keyA.publicKey.b, 32);
+            memcpy(nt.dest, keyB.publicKey.b, 32);
+            nt.watermark = UINT64_MAX;
+            nt.info.seq = stored_seq + 1;
+            {
+                size_t i;
+                for (i = 0; i < stored.len; i++)
+                    iw_path_push(&nt.info.path, stored.ports[i]);
+            }
+            n = iw_notify_info_bytes_for_sig(&nt.info, bs);
+            CHECK(n > 0 && n <= sizeof bs);
+            iw_crypto_sign(&keyA.privateKey, bs, n,
+                           (iw_signature *)nt.info.sig);
+            iw_router_handle_notify(rB, &pB.base, &nt);
+            CHECK(g_notify_calls == notify_before);  /* no replay */
+            CHECK(iw_router_get_path(rB, &keyA.publicKey, NULL, &seq_after,
+                                     NULL) == 1);
+            CHECK(seq_after == stored_seq + 1);      /* seq advanced */
+            iw_notify_free(&nt);
+        }
+        iw_path_free(&stored);
+    }
+
     CHECK(iw_router_remove_peer(rA, &pB.base) == 0);
     CHECK(iw_router_remove_peer(rA, &pB.base) == IW_ERR_PEER_NOT_FOUND);
 

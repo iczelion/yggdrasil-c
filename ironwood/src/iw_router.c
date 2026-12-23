@@ -409,18 +409,29 @@ iw_peer *iw_router_lookup(iw_router *r, const iw_path *path,
     while ((n = (iw_rnode *)iw_pkey_map_next(r->nodes, &it, &k)) != NULL) {
         uint64_t dist = get_dist(r, path, &k);
         if (dist < best_dist) {
+            /* 0.5.16 (_lookup): keep only links with the lowest priority
+             * value for this peer. */
+            uint8_t prio = 0xff;
+            size_t start = ncand;
             size_t i;
             for (i = 0; i < n->len; i++) {
-                if (ncand == cap) {
-                    size_t ncap = cap ? cap * 2 : 16;
-                    iw_peer **na = (iw_peer **)realloc(candidates,
-                                                       ncap * sizeof *na);
-                    if (!na)
-                        goto done;
-                    candidates = na;
-                    cap = ncap;
+                iw_peer *p = n->peers[i];
+                if (p->prio < prio) {
+                    ncand = start;
+                    prio = p->prio;
                 }
-                candidates[ncand++] = n->peers[i];
+                if (p->prio == prio) {
+                    if (ncand == cap) {
+                        size_t ncap = cap ? cap * 2 : 16;
+                        iw_peer **na = (iw_peer **)realloc(candidates,
+                                                           ncap * sizeof *na);
+                        if (!na)
+                            goto done;
+                        candidates = na;
+                        cap = ncap;
+                    }
+                    candidates[ncand++] = p;
+                }
             }
         }
     }
@@ -439,12 +450,6 @@ iw_peer *iw_router_lookup(iw_router *r, const iw_path *path,
             dist = get_dist(r, path, &p->key);
             if (best == NULL) {
                 accept = 1;
-            } else if (iw_pubkey_equal(&p->key, &best->key) &&
-                       p->prio < best->prio) {
-                accept = 1;
-            } else if (iw_pubkey_equal(&p->key, &best->key) &&
-                       p->prio > best->prio) {
-                continue;
             } else if (cost * dist < best_cost * best_dist) {
                 accept = 1;
             } else if (cost * dist > best_cost * best_dist) {
@@ -485,6 +490,7 @@ static void fix_parent(iw_router *r)
     iw_pubkey pk;
     iw_sig_res *res;
     int done = 0;
+    int port_changed;
 
     if (selfp)
         self = *selfp;
@@ -555,10 +561,14 @@ static void fix_parent(iw_router *r)
         }
     }
 
+    /* 0.5.16: the same parent can assign us a different port after a
+     * reconnect, so our announced coordinates must follow even when the
+     * parent key itself has not changed. */
+    res = (iw_sig_res *)iw_pkey_map_get(r->ress, &best_parent);
+    port_changed = (res != NULL && res->port != self.res.port);
     if (r->refresh || r->do_root1 || r->do_root2 ||
-        !iw_pubkey_equal(&best_parent, &self.parent)) {
+        !iw_pubkey_equal(&best_parent, &self.parent) || port_changed) {
         /* case1: somebody else should be root */
-        res = (iw_sig_res *)iw_pkey_map_get(r->ress, &best_parent);
         if (res && !iw_pubkey_equal(&best_root, &selfk)) {
             iw_router_info info;
             iw_announce ann;
@@ -1074,34 +1084,38 @@ void iw_router_send_queued(iw_router *r, iw_peer *p, uint8_t wtype,
 
 /* ---- traffic ---- */
 
+/* Go 0.5.16 handleTraffic: the destination key remains valid even if the
+ * tree coordinates are stale, so traffic addressed to us is delivered
+ * locally BEFORE any next-hop lookup. Only traffic addressed elsewhere is
+ * forwarded, and only then reported broken. */
 void iw_router_deliver(iw_router *r, iw_traffic *tr)
 {
-    iw_peer *p = iw_router_lookup(r, &tr->path, &tr->watermark);
-    if (p) {
-        size_t n = iw_traffic_size(tr);
-        uint8_t *body = (uint8_t *)malloc(n);
-        if (body) {
-            iw_traffic_encode(tr, body);
-            p->ops->queued(p, IW_WT_TRAFFIC,
-                           (const iw_pubkey *)tr->source,
-                           (const iw_pubkey *)tr->dest, body, n);
+    iw_pubkey dest, src;
+    memcpy(dest.b, tr->dest, 32);
+    if (iw_pubkey_equal(&dest, &self_key(r))) {
+        memcpy(src.b, tr->source, 32);
+        iw_pf_reset_timeout(r, &src);
+        if (r->pconn_ops && r->pconn_ops->handle_traffic)
+            r->pconn_ops->handle_traffic(r->pconn_impl, tr);
+        else {
+            iw_traffic_free(tr);
+            free(tr);
         }
-        iw_traffic_free(tr);
-        free(tr);
         return;
     }
     {
-        iw_pubkey dest, src;
-        memcpy(dest.b, tr->dest, 32);
-        if (iw_pubkey_equal(&dest, &self_key(r))) {
-            memcpy(src.b, tr->source, 32);
-            iw_pf_reset_timeout(r, &src);
-            if (r->pconn_ops && r->pconn_ops->handle_traffic)
-                r->pconn_ops->handle_traffic(r->pconn_impl, tr);
-            else {
-                iw_traffic_free(tr);
-                free(tr);
+        iw_peer *p = iw_router_lookup(r, &tr->path, &tr->watermark);
+        if (p) {
+            size_t n = iw_traffic_size(tr);
+            uint8_t *body = (uint8_t *)malloc(n);
+            if (body) {
+                iw_traffic_encode(tr, body);
+                p->ops->queued(p, IW_WT_TRAFFIC,
+                               (const iw_pubkey *)tr->source,
+                               (const iw_pubkey *)tr->dest, body, n);
             }
+            iw_traffic_free(tr);
+            free(tr);
             return;
         }
     }
@@ -1302,6 +1316,28 @@ int iw_router_get_info(iw_router *r, const iw_pubkey *key, iw_pubkey *parent_out
         return 0;
     if (parent_out)
         *parent_out = info->parent;
+    return 1;
+}
+
+/* Test/diagnostic (0.5.16 regression tests): copy out the stored path
+ * info for a destination key. Any out pointer may be NULL. Returns 1 if
+ * an entry exists. */
+int iw_router_get_path(iw_router *r, const iw_pubkey *key, iw_path *path_out,
+                       uint64_t *seq_out, int *broken_out)
+{
+    iw_pathinfo *info = (iw_pathinfo *)iw_pkey_map_get(r->paths, key);
+    if (!info)
+        return 0;
+    if (path_out) {
+        size_t i;
+        iw_path_init(path_out);
+        for (i = 0; i < info->path.len; i++)
+            iw_path_push(path_out, info->path.ports[i]);
+    }
+    if (seq_out)
+        *seq_out = info->seq;
+    if (broken_out)
+        *broken_out = info->broken;
     return 1;
 }
 

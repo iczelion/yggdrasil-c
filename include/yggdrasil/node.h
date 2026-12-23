@@ -19,7 +19,10 @@ typedef enum ygg_node_result {
     YGG_NODE_ERR_CONFIG = -2,
     YGG_NODE_ERR_NOMEM = -3,
     YGG_NODE_ERR_RUNTIME = -4,
-    YGG_NODE_ERR_LIMIT = -5
+    YGG_NODE_ERR_LIMIT = -5,
+    /* 0.5.16: AddPeer on an already-configured peer kicks the existing
+     * link and reports "peer is already configured". */
+    YGG_NODE_ERR_EXISTS = -6
 } ygg_node_result;
 
 typedef struct ygg_node_error {
@@ -131,5 +134,12 @@ typedef struct ygg_link_info {
 void ygg_node_enum_links(ygg_node *node,
                          void (*fn)(void *ctx, const ygg_link_info *info),
                          void *ctx);
+
+/* 0.5.16 (SetPeersCallback): invoked with the current count of connected
+ * peers (link handshake completed, ironwood session registered) whenever
+ * it changes, and immediately with the current count when installed. */
+typedef void (*ygg_node_peers_callback_fn)(void *context, int peers);
+void ygg_node_set_peers_callback(ygg_node *node,
+                                 ygg_node_peers_callback_fn fn, void *context);
 
 #endif /* YGGDRASIL_NODE_H */

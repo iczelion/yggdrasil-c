@@ -291,6 +291,205 @@ static void test_scheme_guard(void)
     node_bundle_down(&a);
 }
 
+/* ---- 0.5.16 behaviour tests ---- */
+
+static int admin_addpeer(unsigned port, const char *uri)
+{
+    char req[1024];
+    char *resp;
+    int ok;
+    snprintf(req, sizeof req,
+             "{\"request\":\"addPeer\",\"arguments\":{\"uri\":\"%s\"}}\n",
+             uri);
+    resp = admin_query(port, req);
+    ok = resp != NULL && strstr(resp, "\"status\": \"error\"") == NULL;
+    free(resp);
+    return ok;
+}
+
+static int admin_addpeer_error(unsigned port, const char *uri,
+                               const char *want_substring)
+{
+    char req[1024];
+    char *resp;
+    int found;
+    snprintf(req, sizeof req,
+             "{\"request\":\"addPeer\",\"arguments\":{\"uri\":\"%s\"}}\n",
+             uri);
+    resp = admin_query(port, req);
+    found = resp != NULL && strstr(resp, "\"status\": \"error\"") != NULL &&
+            strstr(resp, want_substring) != NULL;
+    if (!found && resp != NULL)
+        fprintf(stderr, "addPeer(%s) response: %s\n", uri, resp);
+    free(resp);
+    return found;
+}
+
+static int admin_removepeer(unsigned port, const char *uri)
+{
+    char req[1024];
+    char *resp;
+    int ok;
+    snprintf(req, sizeof req,
+             "{\"request\":\"removePeer\",\"arguments\":{\"uri\":\"%s\"}}\n",
+             uri);
+    resp = admin_query(port, req);
+    ok = resp != NULL && strstr(resp, "\"status\": \"error\"") == NULL;
+    free(resp);
+    return ok;
+}
+
+/* 0.5.16 (a4dcd44): pinned keys must be exactly 32 bytes; a wrong-length
+ * ?key= is rejected instead of creating a dead link entry. */
+static void test_bad_pin_rejected(void)
+{
+    struct node_bundle a;
+    if (!node_bundle_up(&a, "pin-guard-a", "tcp", 47324, "[]")) {
+        ok(0, "pin-guard node up");
+        return;
+    }
+    ok(admin_addpeer_error(a.admin_port,
+                           "tcp://127.0.0.1:47399?key=abcd",
+                           "invalid peering URI"),
+       "wrong-length ?key= pin rejected with error");
+    ok(admin_addpeer_error(a.admin_port,
+                           "tcp://127.0.0.1:47399?key=zz",
+                           "invalid peering URI"),
+       "non-hex ?key= pin rejected with error");
+    ok(admin_addpeer(a.admin_port, "tcp://127.0.0.1:47325"),
+       "plain addPeer still accepted");
+    node_bundle_down(&a);
+}
+
+/* 0.5.16: adding an already-configured peer kicks the existing link and
+ * reports "peer is already configured". */
+static void test_duplicate_add_peer(void)
+{
+    struct node_bundle a;
+    if (!node_bundle_up(&a, "dup-add-a", "tcp", 47326, "[]")) {
+        ok(0, "dup-add node up");
+        return;
+    }
+    ok(admin_addpeer(a.admin_port, "tcp://127.0.0.1:47327"),
+       "first addPeer accepted");
+    ok(admin_addpeer_error(a.admin_port, "tcp://127.0.0.1:47327",
+                           "already configured"),
+       "duplicate addPeer reports 'peer is already configured'");
+    node_bundle_down(&a);
+}
+
+/* 0.5.16: SetPeersCallback — immediate report on install, 0 -> 1 -> 0
+ * as a peer connects and disconnects. */
+static int g_cb_calls = 0;
+static int g_cb_last = -1;
+static void peers_cb(void *ctx, int peers)
+{
+    (void)ctx;
+    g_cb_calls++;
+    g_cb_last = peers;
+}
+
+static void test_peers_callback(void)
+{
+    struct node_bundle a, b;
+    char peers[512];
+    char filled[512];
+    if (!node_bundle_up(&a, "cb-a", "tcp", 47328, "[]")) {
+        ok(0, "callback listener node up");
+        return;
+    }
+    g_cb_calls = 0;
+    g_cb_last = -1;
+    ygg_node_set_peers_callback(a.node, peers_cb, NULL);
+    ok(g_cb_calls == 1 && g_cb_last == 0,
+       "SetPeersCallback reports current count (0) immediately");
+    if (!node_bundle_up(&b, "cb-b", "tcp", 0, "[]")) {
+        ok(0, "callback dialer node up");
+        node_bundle_down(&a);
+        return;
+    }
+    snprintf(peers, sizeof peers, "[\"tcp://127.0.0.1:47328?key=%s\"]",
+             a.self_key_hex);
+    snprintf(filled, sizeof filled, "%s", peers);
+    /* add the peer at runtime so the count change is observed */
+    ok(admin_addpeer(b.admin_port, "tcp://127.0.0.1:47328"),
+       "callback: dialer adds listener peer");
+    {
+        unsigned waited = 0;
+        while (waited < 6000 && g_cb_last != 1) {
+            iw_sleep_ms(100);
+            waited += 100;
+        }
+    }
+    ok(g_cb_last == 1, "peers callback fires with 1 when peer connects");
+    node_bundle_down(&b);
+    {
+        unsigned waited = 0;
+        while (waited < 6000 && g_cb_last != 0) {
+            iw_sleep_ms(100);
+            waited += 100;
+        }
+    }
+    ok(g_cb_last == 0, "peers callback fires with 0 when peer disconnects");
+    node_bundle_down(&a);
+}
+
+/* 0.5.16: removePeer only removes configured (persistent) peers; an
+ * incoming connection reports "peer is not configured". */
+static void test_remove_semantics(void)
+{
+    struct node_bundle a, b;
+    char req[1024];
+    char *resp;
+    char inbound_uri[256];
+    size_t i;
+    if (!node_bundle_up(&a, "rm-a", "tcp", 47329, "[]")) {
+        ok(0, "remove-semantics listener node up");
+        return;
+    }
+    if (!node_bundle_up(&b, "rm-b", "tcp", 0, "[]")) {
+        ok(0, "remove-semantics dialer node up");
+        node_bundle_down(&a);
+        return;
+    }
+    ok(admin_addpeer(b.admin_port, "tcp://127.0.0.1:47329"),
+       "remove-semantics: dialer adds listener");
+    ok(wait_for_peer_key(b.admin_port, a.self_key_hex, 6000),
+       "remove-semantics: link established");
+    /* find A's inbound entry uri in A's getPeers */
+    inbound_uri[0] = '\0';
+    resp = admin_query(a.admin_port,
+                       "{\"request\":\"getPeers\",\"arguments\":{}}\n");
+    if (resp != NULL) {
+        const char *p = strstr(resp, "\"inbound\": true");
+        if (p != NULL) {
+            const char *u = strstr(resp, "\"remote\": \"");
+            if (u != NULL) {
+                u += strlen("\"remote\": \"");
+                i = 0;
+                while (*u != '\0' && *u != '\"' && i < sizeof inbound_uri - 1)
+                    inbound_uri[i++] = *u++;
+                inbound_uri[i] = '\0';
+            }
+        }
+        free(resp);
+    }
+    ok(inbound_uri[0] != '\0', "inbound connection visible in getPeers");
+    if (inbound_uri[0] != '\0') {
+        snprintf(req, sizeof req,
+                 "{\"request\":\"removePeer\",\"arguments\":{\"uri\":\"%s\"}}\n",
+                 inbound_uri);
+        resp = admin_query(a.admin_port, req);
+        ok(resp != NULL && strstr(resp, "not configured") != NULL,
+           "removePeer on incoming connection -> 'peer is not configured'");
+        free(resp);
+    }
+    ok(admin_removepeer(b.admin_port, "tcp://127.0.0.1:47329"),
+       "removePeer on configured peer succeeds");
+    node_bundle_down(&b);
+    node_bundle_down(&a);
+}
+
 int main(void)
 {
     if (iw_tcp_init() != 0) {
@@ -300,6 +499,10 @@ int main(void)
     test_tcp_loopback();
     test_tls_loopback();
     test_scheme_guard();
+    test_bad_pin_rejected();
+    test_duplicate_add_peer();
+    test_peers_callback();
+    test_remove_semantics();
     if (g_failed != 0) {
         printf("test_link_peering: %d/%d checks failed\n", g_failed, g_total);
         return 1;

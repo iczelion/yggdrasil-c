@@ -107,6 +107,9 @@ typedef struct link_record {
     int configured;   /* outbound persistent link: lives until remove */
     int want;         /* dial worker keeps trying while set */
     int removed;      /* unlinked from getPeers; freed at node stop */
+    /* 0.5.16: manual retry request (addPeer kick) and self-connect state. */
+    volatile int kick;
+    volatile int self_connected;
     /* guarded by owner->links_lock */
     iw_conn *conn;
     uint64_t up_since_ms;
@@ -151,6 +154,10 @@ struct ygg_node {
     /* link registry (admin getPeers / addPeer / removePeer) */
     link_record *links;
     iw_mutex *links_lock;
+    /* 0.5.16: SetPeersCallback state (connected peers count). */
+    ygg_node_peers_callback_fn peers_callback;
+    void *peers_callback_context;
+    int connected_peers;
     /* nodeinfo */
     char *nodeinfo_json;
     ni_waiter *ni_waiters;
@@ -765,6 +772,43 @@ static void link_set_down(link_record *rec)
     iw_mutex_unlock(rec->owner->links_lock);
 }
 
+/* 0.5.16 (cdc123b): register the fresh connection only if the record is
+ * still active (not removed) and still wants the link. Returns 1 when
+ * registered; 0 when the caller must close the new connection. */
+static int link_try_set_up(link_record *rec, iw_conn *connection)
+{
+    int ok;
+    iw_mutex_lock(rec->owner->links_lock);
+    ok = (!rec->removed && rec->want);
+    if (ok) {
+        rec->conn = connection;
+        rec->up = 1;
+        rec->up_since_ms = iw_now_ms();
+        rec->last_error[0] = '\0';
+        rec->last_error_ms = 0;
+    }
+    iw_mutex_unlock(rec->owner->links_lock);
+    return ok;
+}
+
+/* 0.5.16: SetPeersCallback counter, notified on every change. */
+static void node_peers_count_add(ygg_node *owner, int delta)
+{
+    ygg_node_peers_callback_fn fn;
+    void *ctx;
+    int count;
+    iw_mutex_lock(owner->links_lock);
+    owner->connected_peers += delta;
+    if (owner->connected_peers < 0)
+        owner->connected_peers = 0;
+    count = owner->connected_peers;
+    fn = owner->peers_callback;
+    ctx = owner->peers_callback_context;
+    iw_mutex_unlock(owner->links_lock);
+    if (fn != NULL)
+        fn(ctx, count);
+}
+
 static link_record *link_add(ygg_node *owner, const char *uri, const char *sintf,
                              int inbound, int configured)
 {
@@ -869,7 +913,7 @@ static int nodeinfo_build(ygg_node *node)
             count++;
             parts[count].name = "buildversion";
             parts[count].value = NULL;
-            parts[count].literal = "0.5.15";
+            parts[count].literal = "0.5.16";
             count++;
         }
         for (i = 0; i < obj->as.object.count && count < 64; i++) {
@@ -1287,7 +1331,7 @@ static int complete_peer_handshake(ygg_node *owner, iw_conn *connection,
     local_key = iw_packetconn_local_addr(owner->packetconn);
     if (iw_pubkey_equal(local_key, &remote.public_key)) {
         fprintf(stderr, "peer handshake rejected: node connected to itself\n");
-        return 0;
+        return 2; /* 0.5.16: distinct code for ErrLinkToSelf */
     }
     if (inbound && !inbound_key_allowed(owner, &remote.public_key)) {
         iw_pubkey_to_addr(&remote.public_key, &key_address);
@@ -1322,8 +1366,8 @@ static void *peer_worker(void *argument)
     int result;
     link_record *rec;
     free(context);
-    if (!complete_peer_handshake(owner, connection, &endpoint, 1,
-                                 &peer_key, &priority)) {
+    if (complete_peer_handshake(owner, connection, &endpoint, 1,
+                                &peer_key, &priority) != 1) {
         close_connection(connection);
         return NULL;
     }
@@ -1361,12 +1405,37 @@ static void *peer_worker(void *argument)
                          (unsigned)port);
             }
         }
+        /* 0.5.16: duplicate incoming connections to the same endpoint are
+         * dropped instead of creating a second link entry. */
+        {
+            link_record *dup;
+            int duplicate = 0;
+            iw_mutex_lock(owner->links_lock);
+            for (dup = owner->links; dup != NULL && uri[0] != '\0';
+                 dup = dup->next) {
+                if (dup->inbound && !dup->removed &&
+                    strcmp(dup->uri, uri) == 0) {
+                    duplicate = 1;
+                    break;
+                }
+            }
+            iw_mutex_unlock(owner->links_lock);
+            if (duplicate) {
+                fprintf(stderr,
+                        "inbound peer %s: duplicate connection dropped\n",
+                        key_hex);
+                close_connection(connection);
+                return NULL;
+            }
+        }
         rec = link_add(owner, uri, NULL, 1, 0);
         if (rec != NULL)
             link_set_up(rec, connection);
     }
+    node_peers_count_add(owner, 1);
     result = iw_packetconn_handle_conn(owner->packetconn, &peer_key,
                                        connection, priority);
+    node_peers_count_add(owner, -1);
     if (rec != NULL)
         link_forget(owner, rec);
     if (!owner->stopping)
@@ -1408,13 +1477,36 @@ static int start_peer_connection(ygg_node *owner, iw_conn *connection,
     return 1;
 }
 
-static void wait_before_retry(ygg_node *owner, uint32_t milliseconds)
+/* 0.5.16: backoff wait that a manual kick (addPeer) cuts short. */
+static void wait_before_retry_link(link_record *rec, uint32_t milliseconds)
 {
-    while (milliseconds != 0 && !owner->stopping &&
+    ygg_node *owner = rec->owner;
+    while (milliseconds != 0 && !owner->stopping && rec->want &&
            !iw_packetconn_is_closed(owner->packetconn)) {
-        uint32_t slice = milliseconds > 100u ? 100u : milliseconds;
+        uint32_t slice;
+        if (rec->kick) {
+            rec->kick = 0;
+            break; /* immediate retry */
+        }
+        slice = milliseconds > 100u ? 100u : milliseconds;
         iw_sleep_ms(slice);
         milliseconds -= slice;
+    }
+}
+
+/* 0.5.16 (c3a16d8): after connecting to ourselves, automatic retries are
+ * stopped; only a manual kick (addPeer) restores them. */
+static void wait_for_kick_only(link_record *rec)
+{
+    ygg_node *owner = rec->owner;
+    while (!owner->stopping && rec->want && rec->self_connected &&
+           !iw_packetconn_is_closed(owner->packetconn)) {
+        if (rec->kick) {
+            rec->kick = 0;
+            rec->self_connected = 0; /* manual retry restores auto-retry */
+            break;
+        }
+        iw_sleep_ms(100);
     }
 }
 
@@ -1461,9 +1553,11 @@ static void *dial_record_worker(void *argument)
         iw_pubkey peer_key;
         uint8_t priority = 0;
         int session_result;
+        int handshake_result;
+        int self_connect = 0;
         if (!rec->has_endpoint) {
             /* URI accepted but not dialable: keep the record, retry slowly. */
-            wait_before_retry(owner, 20000u);
+            wait_before_retry_link(rec, 20000u);
             continue;
         }
         if (endpoint_connect(&endpoint, &owner->stopping, &connection) != 0) {
@@ -1483,17 +1577,36 @@ static void *dial_record_worker(void *argument)
         } else if (owner->stopping) {
             close_connection(connection);
             break;
-        } else if (!complete_peer_handshake(owner, connection, &endpoint, 0,
-                                            &peer_key, &priority)) {
-            snprintf(message, sizeof message,
-                     "dial tcp %s: link handshake failed", hostport);
-            link_set_error(rec, message);
-            close_connection(connection);
+        } else if ((handshake_result =
+                        complete_peer_handshake(owner, connection, &endpoint, 0,
+                                                &peer_key, &priority)) != 1) {
+            if (handshake_result == 2) {
+                /* 0.5.16 (c3a16d8): ErrLinkToSelf is permanent — stop
+                 * automatic retries for this peer. */
+                self_connect = 1;
+                snprintf(message, sizeof message,
+                         "dial tcp %s: connected to itself, "
+                         "automatic retries stopped", hostport);
+                link_set_error(rec, message);
+                close_connection(connection);
+            } else {
+                snprintf(message, sizeof message,
+                         "dial tcp %s: link handshake failed", hostport);
+                link_set_error(rec, message);
+                close_connection(connection);
+            }
         } else {
-            link_set_up(rec, connection);
+            /* 0.5.16 (cdc123b): don't register a connection whose record
+             * was removed while the dial was in flight. */
+            if (!link_try_set_up(rec, connection)) {
+                close_connection(connection);
+                break; /* record removed: this worker must exit */
+            }
+            node_peers_count_add(owner, 1);
             session_result = iw_packetconn_handle_conn(owner->packetconn,
                                                        &peer_key, connection,
                                                        priority);
+            node_peers_count_add(owner, -1);
             link_set_down(rec);
             if (owner->stopping ||
                 iw_packetconn_is_closed(owner->packetconn))
@@ -1509,7 +1622,13 @@ static void *dial_record_worker(void *argument)
             }
             backoff_ms = 2000u;
         }
-        wait_before_retry(owner, backoff_ms);
+        if (self_connect) {
+            rec->self_connected = 1;
+            wait_for_kick_only(rec);
+            backoff_ms = 2000u;
+            continue;
+        }
+        wait_before_retry_link(rec, backoff_ms);
         if (backoff_ms < endpoint.max_backoff_ms) {
             if (backoff_ms > endpoint.max_backoff_ms / 2u)
                 backoff_ms = endpoint.max_backoff_ms;
@@ -2276,25 +2395,32 @@ ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
         if (rec->configured && !rec->inbound && !rec->removed &&
             strcmp(rec->uri, uri) == 0 &&
             strcmp(rec->sintf, sintf != NULL ? sintf : "") == 0) {
+            /* 0.5.16: already configured — kick the existing link for an
+             * immediate retry instead of adding a duplicate, and report
+             * "peer is already configured". */
+            rec->kick = 1;
             iw_mutex_unlock(node->links_lock);
-            return YGG_NODE_OK; /* already peered: idempotent */
+            set_error(error, "uri", "peer is already configured");
+            return YGG_NODE_ERR_EXISTS;
         }
     }
     iw_mutex_unlock(node->links_lock);
     has_endpoint = parse_peer_uri(uri, 0, &parsed);
+    if (!has_endpoint) {
+        /* 0.5.16 (a4dcd44): reject invalid peering URIs — including a
+         * pinned key of the wrong length — instead of accepting a dead
+         * link entry. */
+        set_error(error, "uri",
+                  "invalid peering URI (bad host/port or pinned public key)");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
     rec = link_add(node, uri, sintf, 0, 1);
     if (rec == NULL) {
         set_error(error, "uri", "out of memory for peer link");
         return YGG_NODE_ERR_NOMEM;
     }
-    if (has_endpoint) {
-        rec->endpoint = parsed;
-        rec->has_endpoint = 1;
-    } else {
-        snprintf(rec->last_error, sizeof rec->last_error,
-                 "dial tcp %s: unsupported peering URI", uri);
-        rec->last_error_ms = iw_now_ms();
-    }
+    rec->endpoint = parsed;
+    rec->has_endpoint = 1;
     if (node->packetconn != NULL &&
         !iw_packetconn_is_closed(node->packetconn)) {
         if (!start_worker(node, dial_record_worker, rec, WORKER_DIAL)) {
@@ -2362,4 +2488,21 @@ void ygg_node_enum_links(ygg_node *node,
         fn(ctx, &info);
     }
     iw_mutex_unlock(node->links_lock);
+}
+
+/* 0.5.16 (SetPeersCallback): install the callback and report the current
+ * connected-peers count immediately (Go _notifyPeers on set). */
+void ygg_node_set_peers_callback(ygg_node *node,
+                                 ygg_node_peers_callback_fn fn, void *context)
+{
+    int count;
+    if (node == NULL)
+        return;
+    iw_mutex_lock(node->links_lock);
+    node->peers_callback = fn;
+    node->peers_callback_context = context;
+    count = node->connected_peers;
+    iw_mutex_unlock(node->links_lock);
+    if (fn != NULL)
+        fn(context, count);
 }

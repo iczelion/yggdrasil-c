@@ -93,6 +93,18 @@ static iw_traffic *traffic_clone(const iw_traffic *src)
     return t;
 }
 
+/* 0.5.16: Go slices.Equal(info.path, notify.info.path) */
+static int paths_equal(const iw_path *a, const iw_path *b)
+{
+    size_t i;
+    if (a->len != b->len)
+        return 0;
+    for (i = 0; i < a->len; i++)
+        if (a->ports[i] != b->ports[i])
+            return 0;
+    return 1;
+}
+
 static int info_equal(const iw_notify_info *a, const iw_notify_info *b)
 {
     size_t i;
@@ -225,115 +237,119 @@ void iw_pf_handle_lookup(iw_router *r, const iw_pubkey *from,
     }
 }
 
+/* Go 0.5.16 _handleNotify. Changes vs 0.5.15:
+ * - a notify addressed to us is accepted even when its coordinates are
+ *   stale (the lookup/forward step only runs when it is addressed
+ *   elsewhere);
+ * - notify.check() (signature) runs in every accept case, before the
+ *   same-path comparison;
+ * - on a healthy path (!broken) an update with unchanged coordinates only
+ *   advances the seq: no timer reset, no traffic replay;
+ * - a broken path recovers even when the coordinates have not changed. */
 void iw_pf_handle_notify(iw_router *r, const iw_pubkey *from,
                          const iw_path_notify *nt)
 {
-    uint64_t wm;
-    iw_peer *p;
+    iw_pubkey dest, src;
+    iw_pathinfo *info;
     (void)from;
 
-    wm = nt->watermark;
-    p = iw_router_lookup(r, &nt->path, &wm);
-    if (p) {
-        iw_path_notify fwd = *nt;
-        size_t n;
-        uint8_t *body;
-        iw_pubkey src, dst;
-        fwd.watermark = wm;
-        n = iw_notify_size(&fwd);
-        body = (uint8_t *)malloc(n);
-        if (body) {
-            iw_notify_encode(&fwd, body);
-            memcpy(src.b, fwd.source, 32);
-            memcpy(dst.b, fwd.dest, 32);
-            p->ops->queued(p, IW_WT_PATH_NOTIFY, &src, &dst, body, n);
+    memcpy(dest.b, nt->dest, 32);
+    if (!iw_pubkey_equal(&dest, &pf_self(r))) {
+        /* Not addressed to us: forward one hop closer, if possible. */
+        uint64_t wm = nt->watermark;
+        iw_peer *p = iw_router_lookup(r, &nt->path, &wm);
+        if (p) {
+            iw_path_notify fwd = *nt;
+            size_t n;
+            uint8_t *body;
+            iw_pubkey fsrc, fdst;
+            fwd.watermark = wm;
+            n = iw_notify_size(&fwd);
+            body = (uint8_t *)malloc(n);
+            if (body) {
+                iw_notify_encode(&fwd, body);
+                memcpy(fsrc.b, fwd.source, 32);
+                memcpy(fdst.b, fwd.dest, 32);
+                p->ops->queued(p, IW_WT_PATH_NOTIFY, &fsrc, &fdst, body, n);
+            }
         }
         return;
     }
 
-    {
-        iw_pubkey dest, src;
-        iw_pathinfo *info;
-        memcpy(dest.b, nt->dest, 32);
-        if (!iw_pubkey_equal(&dest, &pf_self(r))) {
+    /* Addressed to us: the destination key stays valid even when the
+     * coordinates in the notify are stale. */
+    memcpy(src.b, nt->source, 32);
+    info = path_get(r, &src);
+    if (info) {
+        if (nt->info.seq <= info->seq) {
+            /* Not newer than the last seq we received: drop. */
             return;
         }
-        memcpy(src.b, nt->source, 32);
-        info = path_get(r, &src);
-        if (info) {
-            iw_notify_info nfo;
-            if (nt->info.seq <= info->seq) {
-                return;
-            }
-            memset(&nfo, 0, sizeof nfo);
-            iw_path_init(&nfo.path);
-            nfo.seq = nt->info.seq;
-            path_assign(&nfo.path, &info->path);
-            memcpy(nfo.sig, nt->info.sig, 64);
-            if (info_equal(&nfo, &nt->info)) {
-                iw_path_free(&nfo.path);
-                return;
-            }
-            iw_path_free(&nfo.path);
-            if (!notify_check(nt)) {
-                return;
-            }
-            iw_rt_cancel(r, IW_RT_PATH, &src);
-            iw_rt_add(r, IW_RT_PATH, &src,
-                      r->now_ms + r->cfg->path_timeout_ms);
-        } else {
-            iw_pubkey xform = iw_blm_xkey(r, &src);
-            iw_rumor *rumor = (iw_rumor *)iw_pkey_map_get(r->rumors, &xform);
-            iw_pathinfo ni;
-            if (!rumor) {
-                return;
-            }
-            if (!notify_check(nt)) {
-                return;
-            }
-            memset(&ni, 0, sizeof ni);
-            iw_path_init(&ni.path);
-            ni.req_time_ms = r->now_ms;
-            iw_rt_add(r, IW_RT_PATH, &src,
-                      r->now_ms + r->cfg->path_timeout_ms);
-            if (rumor->traffic) {
-                iw_pubkey rd;
-                memcpy(rd.b, rumor->traffic->dest, 32);
-                if (iw_pubkey_equal(&rd, &src)) {
-                    ni.traffic = rumor->traffic;
-                    rumor->traffic = NULL;
-                }
-            }
-            path_assign(&ni.path, &nt->info.path);
-            ni.seq = nt->info.seq;
-            ni.broken = 0;
-            {
-                iw_traffic *tr = ni.traffic;
-                ni.traffic = NULL;
-                path_store(r, &src, &ni);
-                if (r->cfg->path_notify)
-                    r->cfg->path_notify(r->cfg->path_notify_context, src.b);
-                if (tr) {
-                    iw_pf_handle_traffic(r, tr);
-                } else {
-                }
-            }
+        if (!notify_check(nt)) {
             return;
         }
-        /* common tail (existing-info branch) */
-        {
-            iw_traffic *tr;
-            path_assign(&info->path, &nt->info.path);
+        if (!info->broken && paths_equal(&info->path, &nt->info.path)) {
+            /* Reject delayed updates without replaying traffic on a
+             * healthy path; just advance the seq watermark. */
             info->seq = nt->info.seq;
-            info->broken = 0;
-            tr = info->traffic;
-            info->traffic = NULL;
-            path_store(r, &src, info);
+            return;
+        }
+        info->updated_ms = r->now_ms;
+        iw_rt_cancel(r, IW_RT_PATH, &src);
+        iw_rt_add(r, IW_RT_PATH, &src,
+                  r->now_ms + r->cfg->path_timeout_ms);
+    } else {
+        iw_pubkey xform = iw_blm_xkey(r, &src);
+        iw_rumor *rumor = (iw_rumor *)iw_pkey_map_get(r->rumors, &xform);
+        iw_pathinfo ni;
+        if (!rumor) {
+            return;
+        }
+        if (!notify_check(nt)) {
+            return;
+        }
+        memset(&ni, 0, sizeof ni);
+        iw_path_init(&ni.path);
+        ni.req_time_ms = r->now_ms;
+        ni.updated_ms = r->now_ms;
+        iw_rt_add(r, IW_RT_PATH, &src,
+                  r->now_ms + r->cfg->path_timeout_ms);
+        if (rumor->traffic) {
+            iw_pubkey rd;
+            memcpy(rd.b, rumor->traffic->dest, 32);
+            if (iw_pubkey_equal(&rd, &src)) {
+                ni.traffic = rumor->traffic;
+                rumor->traffic = NULL;
+            }
+        }
+        path_assign(&ni.path, &nt->info.path);
+        ni.seq = nt->info.seq;
+        ni.broken = 0;
+        {
+            iw_traffic *tr = ni.traffic;
+            ni.traffic = NULL;
+            path_store(r, &src, &ni);
             if (r->cfg->path_notify)
                 r->cfg->path_notify(r->cfg->path_notify_context, src.b);
             if (tr)
                 iw_pf_handle_traffic(r, tr);
         }
+        return;
+    }
+    /* common tail (existing-info branch): changed path or broken-path
+     * recovery. */
+    {
+        iw_traffic *tr;
+        path_assign(&info->path, &nt->info.path);
+        info->seq = nt->info.seq;
+        info->broken = 0;
+        tr = info->traffic;
+        info->traffic = NULL;
+        path_store(r, &src, info);
+        if (r->cfg->path_notify)
+            r->cfg->path_notify(r->cfg->path_notify_context, src.b);
+        if (tr)
+            iw_pf_handle_traffic(r, tr);
     }
 }
 
@@ -418,57 +434,67 @@ void iw_pf_do_broken(iw_router *r, const iw_traffic *tr)
     iw_broken_free(&br);
 }
 
+/* Go 0.5.16 _handleBroken: a broken report addressed elsewhere is
+ * forwarded; one addressed to us is accepted even when the coordinates in
+ * it are stale. */
 void iw_pf_handle_broken(iw_router *r, const iw_path_broken *br)
 {
-    uint64_t wm = br->watermark;
-    iw_peer *p = iw_router_lookup(r, &br->path, &wm);
-    if (p) {
-        iw_path_broken fwd = *br;
-        size_t n;
-        uint8_t *body;
-        iw_pubkey src, dst;
-        fwd.watermark = wm;
-        n = iw_broken_size(&fwd);
-        body = (uint8_t *)malloc(n);
-        if (body) {
-            iw_broken_encode(&fwd, body);
-            memcpy(src.b, fwd.source, 32);
-            memcpy(dst.b, fwd.dest, 32);
-            p->ops->queued(p, IW_WT_PATH_BROKEN, &src, &dst, body, n);
+    iw_pubkey src, dst;
+    memcpy(src.b, br->source, 32);
+    if (!iw_pubkey_equal(&src, &pf_self(r))) {
+        /* Not reported by us: forward one hop closer, if possible. */
+        uint64_t wm = br->watermark;
+        iw_peer *p = iw_router_lookup(r, &br->path, &wm);
+        if (p) {
+            iw_path_broken fwd = *br;
+            size_t n;
+            uint8_t *body;
+            iw_pubkey fsrc, fdst;
+            fwd.watermark = wm;
+            n = iw_broken_size(&fwd);
+            body = (uint8_t *)malloc(n);
+            if (body) {
+                iw_broken_encode(&fwd, body);
+                memcpy(fsrc.b, fwd.source, 32);
+                memcpy(fdst.b, fwd.dest, 32);
+                p->ops->queued(p, IW_WT_PATH_BROKEN, &fsrc, &fdst, body, n);
+            }
         }
         return;
     }
+    memcpy(dst.b, br->dest, 32);
     {
-        iw_pubkey src, dst;
-        memcpy(src.b, br->source, 32);
-        if (!iw_pubkey_equal(&src, &pf_self(r)))
-            return;
-        memcpy(dst.b, br->dest, 32);
-        {
-            iw_pathinfo *info = path_get(r, &dst);
-            if (info) {
-                info->broken = 1;
-                send_lookup(r, &dst);
-            }
+        iw_pathinfo *info = path_get(r, &dst);
+        if (info) {
+            info->broken = 1;
+            send_lookup(r, &dst);
         }
     }
 }
 
+/* Go 0.5.16 _resetTimeout: record the refresh time so a stale timer
+ * callback cannot remove the refreshed path. */
 void iw_pf_reset_timeout(iw_router *r, const iw_pubkey *key)
 {
     iw_pathinfo *info = path_get(r, key);
     if (info && !info->broken) {
+        info->updated_ms = r->now_ms;
         iw_rt_cancel(r, IW_RT_PATH, key);
         iw_rt_add(r, IW_RT_PATH, key, r->now_ms + r->cfg->path_timeout_ms);
     }
 }
 
+/* Go 0.5.16 timer callbacks: a path/rumor refreshed while this callback
+ * was pending must not be removed by the stale timer. Our timer wheel
+ * cancels exactly, so this guard is defensive parity with the Go fix. */
 void iw_pf_timer_fire(iw_router *r, int kind, const iw_pubkey *key)
 {
     if (kind == IW_RT_PATH) {
         iw_pathinfo *info = path_get(r, key);
         if (!info)
             return;
+        if (r->now_ms - info->updated_ms < r->cfg->path_timeout_ms)
+            return; /* refreshed: this callback is stale */
         iw_pkey_map_del(r->paths, key);
         if (info->traffic)
             traffic_destroy(info->traffic);
@@ -478,6 +504,8 @@ void iw_pf_timer_fire(iw_router *r, int kind, const iw_pubkey *key)
         iw_rumor *rumor = (iw_rumor *)iw_pkey_map_get(r->rumors, key);
         if (!rumor)
             return;
+        if (r->now_ms - rumor->send_time_ms < r->cfg->path_timeout_ms)
+            return; /* refreshed: this callback is stale */
         iw_pkey_map_del(r->rumors, key);
         if (rumor->traffic)
             traffic_destroy(rumor->traffic);
