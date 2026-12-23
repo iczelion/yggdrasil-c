@@ -331,7 +331,6 @@ static void mc_udp_join(mc_sock s, uint32_t ifindex)
     ret = setsockopt(s, IPPROTO_IPV6, IPV6_JOIN_GROUP,
                      (const char *)&mreq, sizeof mreq);
     (void)ret;
-    (void)fflush(stdout);
 }
 
 static int mc_udp_send(mc_sock s, uint32_t ifindex, const uint8_t *data,
@@ -596,8 +595,6 @@ static void mc_ensure_listener(ygg_multicast *m, mc_iface_state *state)
         return;
     if (iw_tcp_listen6(state->link_local, state->ifindex, state->config_port,
                        &state->listener) != 0) {
-        fprintf(stdout, "multicast: no TCP listener on %s\n", state->name);
-        (void)fflush(stdout);
         fprintf(stderr, "multicast: no TCP listener on %s\n", state->name);
         return;
     }
@@ -630,14 +627,7 @@ static void mc_rescan(ygg_multicast *m)
     size_t i, j;
     int seen[MC_MAX_IFACES];
     {
-        static int n = 0;
         int eret = mc_enum_ifaces(probes, MC_MAX_IFACES, &probe_count);
-        if (n++ < 12 || n % 30 == 0) {
-            fprintf(stdout, "multicast: rescan #%d enum_ret=%d probes=%u "
-                            "cfg=%u\n", n, eret, (unsigned)probe_count,
-                    (unsigned)m->config_count);
-            (void)fflush(stdout);
-        }
         if (eret != 0)
             return;
     }
@@ -653,15 +643,6 @@ static void mc_rescan(ygg_multicast *m)
                                   probes[i].alt_name)) {
                 match = &m->configs[j];
                 break;
-            }
-        }
-        {
-            static int pn = 0;
-            if (pn++ < 12) {
-                fprintf(stdout, "multicast: probe if=%u name=[%s] alt=[%s] "
-                                "match=%d\n", (unsigned)probes[i].ifindex,
-                        probes[i].name, probes[i].alt_name, match != NULL);
-                (void)fflush(stdout);
             }
         }
         if (match == NULL)
@@ -752,14 +733,7 @@ static void mc_send_beacon(ygg_multicast *m, mc_iface_state *state)
 static void *mc_announce_worker(void *argument)
 {
     ygg_multicast *m = (ygg_multicast *)argument;
-    int tick = 0;
-    fprintf(stdout, "multicast: announce worker up\n");
-    (void)fflush(stdout);
     while (m->running) {
-        if (tick++ < 10 || tick % 30 == 0) {
-            fprintf(stdout, "multicast: announce tick #%d\n", tick);
-            (void)fflush(stdout);
-        }
         size_t i;
         uint64_t now;
         iw_mutex_lock(m->lock);
@@ -940,8 +914,6 @@ ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,
         return YGG_NODE_ERR_RUNTIME;
     }
     g_mc_active = m;
-    fprintf(stdout, "multicast: discovery on [ff02::114]:9001\n");
-    (void)fflush(stdout);
     *out = m;
     return YGG_NODE_OK;
 }
