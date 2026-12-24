@@ -33,13 +33,17 @@ ifeq ($(OS),Windows_NT)
   YGG_PEERING_TEST := test_ygg_link_peering.exe
   YGG_LINKPROTO_TEST := test_ygg_linkproto.exe
   YGG_PEER_URI_TEST := test_ygg_peer_uri.exe
-  YGG_QUIC_TEST := test_ygg_quic.exe
+  YGG_QUIC_TEST := test_ygg_quic
+  YGG_CTL_TEST := test_ygg_yggdrasilctl.exe
+  YGG_CTL_TEST := test_ygg_yggdrasilctl.exe
   YGG_SESSION_PROBE := session_interop_probe.exe
   YGG_HOST_UDP_APP := host_udp_app.exe
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop.exe
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server.exe
   YGG_APP := yggdrasil-c.exe
-  YGG_STACK_APP := yggstack-c.exe
+  YGG_STACK_APP := yggstack-c
+  YGG_CTL_APP := yggdrasilctl-c.exe
+  YGG_CTL_APP := yggdrasilctl-c.exe
 else
   CFLAGS  += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
   LIBS    += -lpthread
@@ -86,7 +90,7 @@ release:
 	$(MAKE) -C ironwood clean all
 	@echo "release binaries in dist/: $(YGG_APP) $(YGG_STACK_APP) - dev ironwood restored"
 
-all: ironwood-build ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
+all: ironwood-build ygg-test-bin $(YGG_APP) $(YGG_STACK_APP) $(YGG_CTL_APP)
 
 ironwood-build:
 	$(MAKE) -C ironwood all
@@ -101,7 +105,7 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TE
               $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST) \
               $(YGG_ADMIN_TEST) $(YGG_MULTICAST_TEST) $(YGG_TLS_TEST) \
               $(YGG_PEERING_TEST) $(YGG_LINKPROTO_TEST) $(YGG_PEER_URI_TEST) \
-              $(YGG_QUIC_TEST)
+              $(YGG_QUIC_TEST) $(YGG_CTL_TEST)
 
 $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             src/ygg/json.c src/ygg/admin.c \
@@ -163,6 +167,25 @@ $(YGG_STACK_APP): src/yggstack/main.c $(YGG_STACK_SRC) $(YGG_CORE_SRC) \
                   include/yggdrasil/netif.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/yggstack/main.c $(YGG_STACK_SRC) \
 	    $(YGG_CORE_SRC) ironwood/libironwood.a $(LIBS)
+
+# Admin CLI client (yggdrasilctl port, contract 2.11): links only the JSON
+# and HJSON parsers, no node/ironwood code.
+YGG_CTL_SRC = src/yggdrasilctl/main.c src/yggdrasilctl/ctlcore.c
+
+$(YGG_CTL_APP): $(YGG_CTL_SRC) src/ygg/json.c src/ygg/hjson.c \
+                include/yggdrasil/json.h include/yggdrasil/hjson.h \
+                include/yggdrasil/ctlcore.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(YGG_CTL_SRC) src/ygg/json.c \
+	    src/ygg/hjson.c $(LIBS)
+
+yggdrasilctl: $(YGG_CTL_APP)
+
+$(YGG_CTL_TEST): tests/test_ygg_yggdrasilctl.c src/yggdrasilctl/ctlcore.c \
+                 src/ygg/json.c src/ygg/hjson.c include/yggdrasil/json.h \
+                 include/yggdrasil/hjson.h include/yggdrasil/ctlcore.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_ygg_yggdrasilctl.c \
+	    src/yggdrasilctl/ctlcore.c src/ygg/json.c src/ygg/hjson.c $(LIBS)
+
 
 $(YGG_ADDR_TEST): tests/test_addr.c src/ygg/addr.c include/yggdrasil/addr.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_addr.c src/ygg/addr.c $(LIBS)
@@ -403,6 +426,7 @@ clean:
 	      test_ygg_tcp_stack test_ygg_tcp_stack.exe test_ygg_hjson test_ygg_hjson.exe test_ygg_keyseed test_ygg_keyseed.exe \
 	      test_ygg_config test_ygg_config.exe test_ygg_socks5 test_ygg_socks5.exe \
 	      yggdrasil-c yggdrasil-c.exe yggstack-c yggstack-c.exe \
+      yggdrasilctl-c yggdrasilctl-c.exe $(YGG_CTL_TEST) \
 	      test_ygg_event_loop test_ygg_event_loop.exe test_ygg_socks5_server test_ygg_socks5_server.exe test_ygg_dns test_ygg_dns.exe \
 	      test_ygg_peer_handshake test_ygg_peer_handshake.exe \
 	      test_session_crypto test_session_crypto.exe \
@@ -417,7 +441,7 @@ clean:
 	      session_interop_probe session_interop_probe.exe \
       host_udp_app host_udp_app.exe
 
-.PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean \
+.PHONY: all ironwood-build ygg-test-bin ygg-test ironwood-test test clean yggdrasilctl \
         session-interop-probe session-interop-go-core-udp host-udp-app \
         socks5-interop-yggstack-tcp yggstack-bridge-test \
         cnode-forward-interop cnode-udp-forward-interop
