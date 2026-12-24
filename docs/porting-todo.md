@@ -84,10 +84,12 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
   лупбеки, up:true с обеих сторон). Девиация (задокументирована в
   peer-transport-compatibility.md): ~~`quic://` принимается addPeer, но
   dial/listen отвечают «QUIC transport is not supported by this C port»~~
-  **ЗАКРЫТО 2026-12-24**: quic:// реализован (src/ygg/quic.c + quic_tls.c),
+  **ЗАКРЫТО 2026-12-24, XP-верифицировано**: quic:// реализован
+  (src/ygg/quic.c + quic_tls.c),
   dial/listen/accept/close работают, совместимость с Go 0.5.16 / quic-go
   v0.66.0 проверена живым стендом в обе стороны (HTTP 200, up:true,
-  стабильно минутами), tests/test_quic.c (echo до 60000, key update,
+  стабильно минутами; WinXP: BUILD_RC=0, test_ygg_quic 99-120/0 стабильно,
+  test_ygg_peer_uri RC=0 включая quic:// loopback), tests/test_quic.c (echo до 60000, key update,
   zero-length SCID).
 - [x] **B8. handshake** (Я-2.3): `peer_handshake.c:22` — `total = 123u`,
   преамбула "meta" + TLV + подпись BLAKE2b-512(password)/Ed25519; ошибки

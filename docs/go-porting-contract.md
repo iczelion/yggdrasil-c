@@ -321,7 +321,9 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
    дозвон/листening); per-interface binding (`sintf` → InterfacePeers) —
    реальная привязка к интерфейсу (`ygg_sintf_source`). QUIC — ЗАКРЫТО
    2026-12-24: quic:// dial/listen реализованы (quic.c/quic_tls.c),
-   совместимы с Go 0.5.16 / quic-go v0.66.0.
+   совместимы с Go 0.5.16 / quic-go v0.66.0. WinXP-верификация: сборка и
+   тесты зелёные (test_ygg_quic 99-120/0, peer_uri RC=0, quic:// loopback
+   между нодами на XP работает).
    Go-дословный отказ (единственная транспортная девиация, задокументировано
    `docs/peer-transport-compatibility.md`). Тесты (проверено прогоном
    2026-12-24): `test_linkproto` 38/38 (ws_loopback, ws_health_and_rejections,
