@@ -132,7 +132,23 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
   как альтернатива без драйвера. В оригинале контракта — wintun/TAP;
   на XP выбран TAP (wintun не поддерживает XP).
 - [x] **B13. CLI** (Я-2.10): `main.c` (-genconf/-json/-c/--config/-host-udp) и
-  `yggstack/main.c` повторяют словарь Go.
+  `yggstack/main.c` повторяют словарь Go (CLI демона).
+- [ ] **B14. yggdrasilctl — админ-клиент** (Я-2.11): **НЕ ПОРТИРОВАН,
+  добавлено в контракт 2026-12-24.** В Go 0.5.16 это отдельная программа
+  `cmd/yggdrasilctl` (431 строка: main.go + cmd_line_env.go), в C-порт не
+  перенесена — §2.10 контракта раньше неточно подразумевал обратное
+  (исправлено). Что УЖЕ готово: админ-сервер admin.c покрывает весь
+  словарь 0.5.16 (list/getself/getpeers/gettree/getpaths/getsessions/
+  getnodeinfo/getmulticastinterfaces/gettun/addpeer/removepeer + 3
+  debug_*), wire-формат совпадает с Go (живая проба релизным
+  yggdrasilctl 0.5.16 против C-ноды 2026-12-24: getself/getpeers/gettree/
+  list печатаются корректно, -json и ошибки работают). Что сделать:
+  бинарь `yggdrasilctl-c` (Linux + WinXP/MinGW) по спецификации Я-2.11.1–
+  2.11.8 (флаги, резолв endpoint с дефолтами релиза, wire-формат,
+  таблицы с юникод-рамками как tablewriter v1.1.5, -json/-borders/-version,
+  коды возврата, лог-буфер при panic) + unit/live тесты + байтовая сверка
+  с эталоном — официальный релизный `yggdrasilctl` 0.5.16
+  (yggdrasil-0.5.16-amd64.deb; пробные прогоны против стенда уже сняты).
 
 ## C. yggstack
 
@@ -207,8 +223,10 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
 
 ---
 Итого сверки (обновлено 2026-12-24, после закрытия C6):
-**[x] 30, [~] 3, [ ] 1**.
+**[x] 30, [~] 3, [ ] 2**.
 Остатки: A12 (signed, опционально — в yggdrasil не используется);
+B14 (yggdrasilctl — админ-клиент, Я-2.11 — НЕ ПОРТИРОВАН, добавлено в
+контракт 2026-12-24);
 наблюдаемые
 девиации: B4 (фиксированная таблица команд вместо динамической
 регистрации — на wire не влияет), C1 (свой TCP вместо gVisor —

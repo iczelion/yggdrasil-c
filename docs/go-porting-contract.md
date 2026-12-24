@@ -272,12 +272,38 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
   attach нулевой датаграммой) — семантический эквивалент rwc; см.
   `tests/interop_xp_host_udp_echo.bat` (30/30).
 
-### 2.10. cmd/yggdrasil + yggdrasilctl  [OK по CLI-контракту]
-`yggdrasil -genconf [-json] -useconffile/-c -autoconf …`; `yggdrasilctl` —
-админ-клиент. C-CLI (`yggdrasil-c`, `yggstack-c`) повторяет этот словарь.
+### 2.10. cmd/yggdrasil — CLI демона  [OK → src/main.c, src/yggstack/]
+`yggdrasil -genconf [-json] -useconffile/-c -autoconf …`. C-CLI
+(`yggdrasil-c --config FILE [-host-udp HOST:PORT] [-genconf [-json]]`,
+`yggstack-c`) повторяет словарь демона. **Админ-клиент `yggdrasilctl` —
+ОТДЕЛЬНАЯ программа и в C-порт НЕ ПЕРЕНЕСЕНА — см. §2.11.**
 
 ---
 
+### 2.11. cmd/yggdrasilctl — админ-клиент  [Н — НЕ ПОРТИРОВАН; добавлено в контракт 2026-12-24]
+
+Референс: `cmd/yggdrasilctl/main.go` + `cmd_line_env.go` yggdrasil-go
+v0.5.16 (тег `acedffb`), эталон поведения — официальный релизный бинарь
+`yggdrasilctl` из `yggdrasil-0.5.16-amd64.deb` (дефолты релиза задаются
+ldflags и отличаются от дефолтов исходников — контракт фиксирует ПОВЕДЕНИЕ
+релиза). Назначение: CLI-клиент админ-сокета работающей ноды. В C-порту
+админ-СЕРВЕР уже полностью покрывает словарь 0.5.16 (admin.c: 14 команд,
+имена регистронезависимы, wire-формат совпадает — проверено живыми пробами
+Go-эталона против C-ноды 2026-12-24), но КЛИЕНТА нет: НУЖЕН новый бинарь
+`yggdrasilctl-c` (по конвенции `yggdrasil-c`/`yggstack-c`), Linux + WinXP.
+
+| Пункт | Контракт |
+|---|---|
+| Я-2.11.1 | CLI: `Usage: <argv0> [options] command [key=value] [key=value] ...`. Опции: `-endpoint string` ( Admin socket endpoint), `-json` ("Output in JSON format (as opposed to pretty-print)"), `-borders` (default true, "Output borders on tables"), `-version` ("Prints the version of this build"). Формат справки — `flag.PrintDefaults()` (две пробелы + таб перед описанием, дефолт в скобках). Опции обязаны идти ДО команды; «флаг» в позиции команды → игнорируется с сообщением `Ignoring flag X as it should be specified before other parameters`. Exit codes: 0 — успех/справка/версия; 1 — ошибка админ-сокета, дозвона, panic. |
+| Я-2.11.2 | Резолв endpoint: если `-endpoint` не задан — читается DefaultConfigFile как HJSON/JSON (поддержка UTF-16 BOM `FF FE`/`FE FF`), берётся `AdminListen` (значения `none`/пусто → fallback); иначе fallback на платформенный дефолт. Дефолты РЕЛИЗА 0.5.16 (ldflags `-X …config.defaultConfig=/etc/yggdrasil/yggdrasil.conf -X …config.defaultAdminListen=unix:///var/run/yggdrasil/yggdrasil.sock`): Linux — конфиг `/etc/yggdrasil/yggdrasil.conf`, сокет `unix:///var/run/yggdrasil/yggdrasil.sock`; Windows — конфиг `C:\\Program Files\\Yggdrasil\\yggdrasil.conf`, сокет `tcp://localhost:9001` (исходники без ldflags дают `/etc/yggdrasil.conf` и `unix:///var/run/yggdrasil.sock` — релиз важнее). Диагностические строки (точный текст, попадают в лог-буфер): `Found platform default config file <path>` + `Using endpoint <ep> from AdminListen`; `Configuration file doesn't contain appropriate AdminListen option` + `Falling back to platform default <ep>`; `Can't open config file from default location <path>` + `Falling back to platform default <ep>`; при заданном `-endpoint`: `Using endpoint <ep> from command line`. |
+| Я-2.11.3 | Транспорт: `url.Parse(endpoint)`; `unix://PATH` → dial AF_UNIX по `PATH` (после `unix://`), лог `Connecting to UNIX socket <PATH>`; `tcp://HOST:PORT` → dial `HOST:PORT` (localhost Go резолвит сначала в `[::1]` — наблюдено `dial tcp [::1]:PORT: connect: connection refused`), лог `Connecting to TCP socket <HOST:PORT>`; прочая схема → `Unknown protocol or malformed address - check your endpoint` + ошибка `protocol not supported`; не-URL строка → трактуется как TCP-адрес. Обрыв/отказ дозвона → panic → печать ВСЕГО лог-буфера в stdout + `Fatal error: <err>` → rc=1. Диагностика копется в bytes.Buffer и в норме НЕ печатается (только при panic). |
+| Я-2.11.4 | Wire-формат (байт-в-байт): запрос — одна JSON-строка с `\n` (json.Encoder): `{"request":<command>,"arguments":{<k>:<v>,…}}`; command отправляется КАК НАБРАН (регистр сохраняется, сервер регистронезависим); arguments — `map[string]string` из токенов после команды, разбор `SplitN(token,"=",2)`, токен без `=` → `Ignoring invalid argument: <tok>` (в лог-буфер). Ответ — `AdminSocketResponse{status, error?, request(эхо запроса), response}`; `status=="error"` → в stdout `Admin socket returned an error: <error>` (или `Admin socket returned an error but didn't specify any error text`) → rc=1. |
+| Я-2.11.5 | Режим `-json`: ответ печатается как `json.MarshalIndent(recv.Response, "", "  ")` (2 пробела) в stdout → rc=0. |
+| Я-2.11.6 | Pretty-print (по умолчанию, tablewriter v1.1.5): таблицы с ЮНИКОД-рамками `┌─┬┐│├┼┤└┴┘`, заголовки по центру, значения влево; `-borders=false` — те же колонки без рамок, выравнивание пробелами (см. эталонный прогон). Наборы колонок (точные заголовки): `list` — Command/Arguments/Description (поля аргументов с суффиксом `=...`); `getself` — пары строк Build name:/Build version:/IPv6 address:/IPv6 subnet:/Routing table size:/Public key:; `getpeers` — URI/State/Dir/IP Address/Uptime/RTT/RX/TX/Down/Up/Pr/Cost/Last Error (State Up/Down, Dir In/Out, Uptime=`time.Duration(s).String()`, RTT=`%.02fms` или `-`, RX/TX=`DataUnit.String()` вида `5.3KB`, скорости `…/s` или `-`, Last Error=`<duration> ago: <text>` или `-`, URI без query); `gettree` — Public Key/IP Address/Parent/Sequence; `getpaths` — Public Key/IP Address/Path/Seq; `getsessions` — Public Key/IP Address/Uptime/RX/TX; `getnodeinfo` — печатает ПЕРВОЕ значение response-map как есть (сырой JSON); `getmulticastinterfaces` — Name/Listen Address/Beacon/Listen/Password (bool → `Yes`/`-`); `gettun` — `TUN enabled: %#v` + (если true) Interface name:/Interface MTU:; `addpeer`/`removepeer` — БЕЗ вывода; иная команда — сырой `recv.Response` в stdout. Диспетчеризация по `strings.ToLower(command)`. |
+| Я-2.11.7 | `-version`: три строки — `Build name: yggdrasil`, `Build version: 0.5.16`, `To get the version number of the running Yggdrasil node, run <argv0> getSelf`. |
+| Я-2.11.8 | Сборка/тесты: цель Makefile `yggdrasilctl-c`/`yggdrasilctl-c.exe` (Linux + WinXP/MinGW, Winsock2; на XP без IPv6 localhost обязан резолвиться в 127.0.0.1). Тесты: unit (разбор флагов/аргументов, формат таблиц и JSON, коды возврата на локальном стаб-сервере) + live против C-ноды (все 11 команд + `-json` + `-borders=false` + неизвестная команда + отказ дозвона) + байтовая сверка вывода с Go-эталоном (релизный `yggdrasilctl` 0.5.16, живые пробы 2026-12-24 уже сняты: getself/getpeers/gettree/list/-json/-borders=false/ошибки). |
+
+---
 ## 3. yggstack-go — контракт
 
 ### 3.1. netstack (gVisor)  [Ч — в C заменён собственным стеком]
@@ -363,6 +389,13 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
     ?maxbackoff=, ?sni=, дубль-кик, #fragment — эталоны ошибок Go-дословно),
     `test_hjson_conformance.c` 105/105 против hjson-go v4.7.1 на
     дельта-фикстурах (tests/fixtures/hjson/, 42 файла) + фиксы hjson.c/json.c.
+
+11. [ ] **Я-2.11 yggdrasilctl (админ-клиент)** — НЕ ПОРТИРОВАН
+    (добавлено в контракт 2026-12-24). Спецификация §2.11. Сделать:
+    `yggdrasilctl-c` (Linux + WinXP) с полным CLI-контрактом 0.5.16,
+    unit+live тесты, байтовая сверка с релизным Go `yggdrasilctl`
+    0.5.16. Админ-серверная сторона в C уже готова (§2.5) — клиент
+    пишется поверх существующего wire-формата.
 
 **Правила сверки (контракт процесса)**
 - Каждый пункт закрывается тестом (unit или live) + коммитом на XP.
