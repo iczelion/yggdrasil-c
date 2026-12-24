@@ -421,21 +421,23 @@ static void test_uri_accept_contract(void)
         ok(seen, "tcp://example dials with Go missing-port last_error");
     }
 
-    /* quic:// dials with the documented deviation message */
+    /* quic:// dial: accepted and attempted (0.5.16 parity, link_quic.go) */
     {
         char *resp = NULL;
-        int seen = 0, tries;
-        for (tries = 0; tries < 30 && !seen; tries++) {
+        int seen_quic = 0, seen_err = 0, tries;
+        for (tries = 0; tries < 30 && !seen_quic; tries++) {
             iw_sleep_ms(200);
             resp = admin_query(port,
                                "{\"request\":\"getPeers\",\"arguments\":{}}\n");
-            seen = resp != NULL &&
-                   strstr(resp, "QUIC transport is not supported by this "
-                                "C port") != NULL;
+            if (resp != NULL) {
+                seen_quic = strstr(resp, "\"remote\": \"quic://") != NULL;
+                seen_err = strstr(resp, "QUIC transport is not supported") != NULL;
+            }
             free(resp);
             resp = NULL;
         }
-        ok(seen, "quic:// dial reports the documented deviation");
+        ok(seen_quic && !seen_err,
+           "quic:// dial accepted, no not-supported deviation");
     }
 
     (void)n;
@@ -560,6 +562,39 @@ static int node_up_expect_error(const char *seed_text, const char *listen_json,
     return 0;
 }
 
+static int node_up_expect_success(const char *seed_text, const char *listen_json)
+{
+    struct node_bundle b;
+    char text[4096];
+    ygg_node_error nerr;
+    memset(&b, 0, sizeof b);
+    if (!make_config(seed_text, listen_json, "[]", text, sizeof text))
+        return 0;
+    ygg_config_init(&b.config);
+    {
+        ygg_config_error cerr;
+        if (!ygg_config_parse_text(text, strlen(text), &b.config, &cerr)) {
+            fprintf(stderr, "config parse failed: %s\n", cerr.message);
+            ygg_config_free(&b.config);
+            return 0;
+        }
+    }
+    if (ygg_node_create(&b.config, &b.node, &nerr) != YGG_NODE_OK) {
+        fprintf(stderr, "node create failed: %s\n", nerr.message);
+        ygg_config_free(&b.config);
+        return 0;
+    }
+    if (ygg_node_start(b.node, &nerr) != YGG_NODE_OK) {
+        fprintf(stderr, "node start failed: %s\n", nerr.message);
+        ygg_node_destroy(b.node);
+        ygg_config_free(&b.config);
+        return 0;
+    }
+    ygg_node_destroy(b.node);
+    ygg_config_free(&b.config);
+    return 1;
+}
+
 static void test_listen_uri_contract(void)
 {
     /* Go listener rejection messages (links.add listen path) */
@@ -576,10 +611,9 @@ static void test_listen_uri_contract(void)
     ok(node_up_expect_error("listen-badscheme", "[\"bogus://127.0.0.1:0\"]",
                             "link schema unknown"),
        "unknown listen scheme rejected");
-    /* quic:// listen: documented C deviation */
-    ok(node_up_expect_error("listen-quic", "[\"quic://127.0.0.1:0\"]",
-                            "QUIC transport is not supported"),
-       "quic:// listen rejected with the documented deviation");
+    /* quic:// listen: accepted (0.5.16 parity, link_quic.go) */
+    ok(node_up_expect_success("listen-quic", "[\"quic://127.0.0.1:0\"]"),
+       "quic:// listen accepted");
 }
 
 /* ---- B7: scheme loopbacks ------------------------------------------- */
@@ -632,6 +666,46 @@ static void test_ws_loopback(void)
                    strstr(resp, "\"up\": true") != NULL;
         free(resp);
         ok(seen, "ws:// loopback: listener getPeers shows inbound ws link");
+    }
+    node_bundle_down(&b);
+    node_bundle_down(&a);
+}
+
+static void test_quic_loopback(void)
+{
+    struct node_bundle a, b;
+    char listen_json[128];
+    char peers_json[256];
+    char remote[128];
+    unsigned quic_port;
+    if (!node_bundle_up(&a, "quic-loop-a", "[\"quic://127.0.0.1:0\"]", "[]")) {
+        ok(0, "quic listener node up");
+        return;
+    }
+    quic_port = ygg_node_listener_port(a.node, 0);
+    if (quic_port == 0) {
+        ok(0, "quic listener port known");
+        node_bundle_down(&a);
+        return;
+    }
+    snprintf(listen_json, sizeof listen_json, "[\"tcp://127.0.0.1:0\"]");
+    snprintf(peers_json, sizeof peers_json,
+             "[\"quic://127.0.0.1:%u\"]", quic_port);
+    if (!node_bundle_up(&b, "quic-loop-b", listen_json, peers_json)) {
+        ok(0, "quic dialer node up");
+        node_bundle_down(&a);
+        return;
+    }
+    snprintf(remote, sizeof remote, "quic://127.0.0.1:%u", quic_port);
+    ok(wait_remote_up(b.admin_port, remote, 8000),
+       "quic:// loopback: dialer getPeers shows quic link up");
+    {
+        char *resp = admin_query(a.admin_port,
+                                 "{\"request\":\"getPeers\",\"arguments\":{}}\n");
+        int seen = resp != NULL && strstr(resp, "\"remote\": \"quic://") != NULL &&
+                   strstr(resp, "\"up\": true") != NULL;
+        free(resp);
+        ok(seen, "quic:// loopback: listener getPeers shows inbound quic link");
     }
     node_bundle_down(&b);
     node_bundle_down(&a);
@@ -787,6 +861,7 @@ int main(void)
     test_uri_remove_contract();
     test_listen_uri_contract();
     test_ws_loopback();
+    test_quic_loopback();
     test_getpeers_sort_contract();
 #ifndef _WIN32
     test_unix_loopback();

@@ -10,6 +10,7 @@
 #include "yggdrasil/peer_handshake.h"
 #include "yggdrasil/tls13.h"
 #include "yggdrasil/linkproto.h"
+#include "yggdrasil/quic.h"
 #include "yggdrasil/json.h"
 #include "yggdrasil/session_crypto.h"
 #include "ironwood/iw_conn.h"
@@ -84,10 +85,11 @@ typedef struct node_listener {
     ygg_node *owner;
     peer_endpoint endpoint;
     iw_tcp_listener *socket;   /* TCP/TLS listen socket (kind 0) */
-    int kind;                  /* 0 = tcp/tls, 1 = ws, 2 = unix */
+    int kind;                  /* 0 = tcp/tls, 1 = ws, 2 = unix, 3 = quic */
     ygg_ws_listener *ws;       /* kind 1 */
     ygg_unix_listener *unix_l; /* kind 2 */
     char unix_path[128];
+    ygg_quic_listener *quic;   /* kind 3 */
 } node_listener;
 
 typedef enum worker_kind {
@@ -1061,10 +1063,6 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
             scheme_error = "WSS listener not supported, use WS listener "
                            "behind reverse proxy instead";
             break;
-        case YGG_LINK_QUIC:
-            scheme_error = "QUIC transport is not supported by this C port "
-                           "(documented deviation)";
-            break;
         default:
             break;
         }
@@ -1277,6 +1275,12 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
                          "%s", host);
                 goto have_host;
             }
+            /* Remember the hostname even when the address resolved: the
+             * quic:// transport passes it as TLS ServerName (Go:
+             * ServerName = URI hostname, ?sni= overrides). */
+            if (host[0] != '\0')
+                snprintf(endpoint_out->ws_host, sizeof endpoint_out->ws_host,
+                         "%s", host);
         } else {
             /* "tcp://" — Go accepts; the dial reports the error later. */
             endpoint_out->family = 0;
@@ -2372,6 +2376,7 @@ static void *peer_worker(void *argument)
         case YGG_LINK_WS:   scheme = "ws"; break;
         case YGG_LINK_WSS:  scheme = "wss"; break;
         case YGG_LINK_UNIX: scheme = "unix"; break;
+        case YGG_LINK_QUIC: scheme = "quic"; break;
         default:            scheme = endpoint.use_tls ? "tls" : "tcp"; break;
         }
         if (endpoint.scheme == YGG_LINK_UNIX) {
@@ -2384,6 +2389,9 @@ static void *peer_worker(void *argument)
                 endpoint.scheme == YGG_LINK_WSS)
                 got_addr = ygg_ws_conn_peer_addr6(addr_source, &is_v6, addr,
                                                   &scope, &port) == 0;
+            else if (endpoint.scheme == YGG_LINK_QUIC)
+                got_addr = ygg_quic_conn_peer_addr6(addr_source, &is_v6, addr,
+                                                    &scope, &port) == 0;
             else
                 got_addr = iw_tcp_conn_peer_addr6(addr_source, &is_v6, addr,
                                                   &scope, &port) == 0;
@@ -2720,13 +2728,55 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
         *conn_out = connection;
         return 0;
     }
-    case YGG_LINK_QUIC:
-        /* Documented deviation: quic:// peers are accepted at addPeer but
-         * not dialable in this C port. */
-        if (err_out != NULL)
-            snprintf(err_out, errcap,
-                     "QUIC transport is not supported by this C port");
-        return -1;
+    case YGG_LINK_QUIC: {
+        /* quic://HOST:PORT — QUIC v1 + TLS 1.3, one bidirectional stream
+         * carrying the yggdrasil link (Go link_quic.go dial). */
+        uint8_t addr16[16];
+        int is_v6;
+        char qerr[192];
+        char hostport[80];
+        const char *sni = NULL;
+        link_format_hostport(endpoint, hostport, sizeof hostport);
+        if (endpoint->family == 6) {
+            memcpy(addr16, endpoint->ipv6_addr, 16);
+            is_v6 = 1;
+        } else if (endpoint->family == 4) {
+            memset(addr16, 0, 10);
+            addr16[10] = 0xff;
+            addr16[11] = 0xff;
+            addr16[12] = (uint8_t)(endpoint->ipv4_host_order >> 24);
+            addr16[13] = (uint8_t)(endpoint->ipv4_host_order >> 16);
+            addr16[14] = (uint8_t)(endpoint->ipv4_host_order >> 8);
+            addr16[15] = (uint8_t)endpoint->ipv4_host_order;
+            is_v6 = 0;
+        } else {
+            if (err_out != NULL)
+                snprintf(err_out, errcap,
+                         "dial quic %s: no such host", hostport);
+            return -1;
+        }
+        if (endpoint->port == 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap,
+                         "dial quic %s: missing port in address", hostport);
+            return -1;
+        }
+        if (endpoint->sni[0] != '\0')
+            sni = endpoint->sni;
+        else if (endpoint->ws_host[0] != '\0')
+            sni = endpoint->ws_host;
+        qerr[0] = '\0';
+        if (ygg_quic_dial(owner->tls_cfg, is_v6, addr16,
+                          endpoint->scope_id, endpoint->port, sni,
+                          &connection, qerr, sizeof qerr) != 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap, "dial quic %s: %s", hostport,
+                         qerr[0] != '\0' ? qerr : "handshake failed");
+            return -1;
+        }
+        *conn_out = connection;
+        return 0;
+    }
     default:
         break;
     }
@@ -2877,6 +2927,13 @@ static void *listener_worker(void *argument)
                 continue; /* timeout — re-check stopping */
         } else if (listener->kind == 2) {
             int r = ygg_unix_listener_accept(listener->unix_l, &connection,
+                                             200);
+            if (r < 0)
+                break;
+            if (r == 0)
+                continue;
+        } else if (listener->kind == 3) {
+            int r = ygg_quic_listener_accept(listener->quic, &connection,
                                              200);
             if (r < 0)
                 break;
@@ -3114,6 +3171,8 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                 snprintf(owner->listeners[i].unix_path,
                          sizeof owner->listeners[i].unix_path, "%s",
                          parsed.unix_path);
+        } else if (parsed.scheme == YGG_LINK_QUIC) {
+            owner->listeners[i].kind = 3;
         }
         owner->listeners[i].owner = owner;
         owner->listeners[i].endpoint = parsed;
@@ -3310,6 +3369,40 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
             }
             continue;
         }
+        if (listener->kind == 3) {
+            char qerr[192];
+            const uint8_t *addr16 = listener->endpoint.family == 6 ?
+                listener->endpoint.ipv6_addr : NULL;
+            uint8_t v4mapped[16];
+            if (addr16 == NULL) {
+                memset(v4mapped, 0, 10);
+                v4mapped[10] = 0xff;
+                v4mapped[11] = 0xff;
+                v4mapped[12] = (uint8_t)(listener->endpoint.ipv4_host_order >> 24);
+                v4mapped[13] = (uint8_t)(listener->endpoint.ipv4_host_order >> 16);
+                v4mapped[14] = (uint8_t)(listener->endpoint.ipv4_host_order >> 8);
+                v4mapped[15] = (uint8_t)listener->endpoint.ipv4_host_order;
+                addr16 = v4mapped;
+            }
+            if (ygg_quic_listen(node->tls_cfg,
+                                listener->endpoint.family == 6, addr16,
+                                listener->endpoint.scope_id,
+                                listener->endpoint.port, &listener->quic,
+                                qerr, sizeof qerr) != 0) {
+                set_error(error, "Listen", qerr[0] != '\0' ? qerr :
+                          "could not start configured QUIC peer listener");
+                return YGG_NODE_ERR_RUNTIME;
+            }
+            listener->endpoint.port = ygg_quic_listener_port(listener->quic);
+            if (listener->endpoint.port == 0 ||
+                !start_worker(node, listener_worker, listener,
+                              WORKER_LISTENER)) {
+                set_error(error, "Listen",
+                          "could not start QUIC peer accept worker");
+                return YGG_NODE_ERR_RUNTIME;
+            }
+            continue;
+        }
         if (endpoint_listen(&listener->endpoint, &listener->socket) != 0) {
             set_error(error, "Listen",
                       "could not start configured TCP peer listener");
@@ -3380,6 +3473,10 @@ ygg_node_result ygg_node_stop(ygg_node *node)
         if (node->listeners[i].unix_l != NULL) {
             ygg_unix_listener_close(node->listeners[i].unix_l);
             node->listeners[i].unix_l = NULL;
+        }
+        if (node->listeners[i].quic != NULL) {
+            ygg_quic_listener_close(node->listeners[i].quic);
+            node->listeners[i].quic = NULL;
         }
     }
     /* Closing PacketConn terminates active Ironwood streams. Outbound workers

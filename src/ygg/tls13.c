@@ -378,6 +378,14 @@ static int extract_spki_pub(const uint8_t *der, size_t der_len, uint8_t pub[32])
     return 0;
 }
 
+/* Public wrapper (quic_tls.c reuses the SPKI walker for the quic://
+ * transport's CertificateVerify check). */
+int ygg_tls_cert_spki_pub(const uint8_t *der, size_t der_len, uint8_t pub[32])
+{
+    return extract_spki_pub(der, der_len, pub);
+}
+
+
 /* ---------------- key schedule ---------------- */
 
 static void hkdf_expand_label(uint8_t *out, size_t out_len,
@@ -443,6 +451,21 @@ struct ygg_tls_config {
     uint8_t cert_der[768];
     size_t cert_len;
 };
+
+void ygg_tls_config_cert(const ygg_tls_config *cfg, const uint8_t **der,
+                         size_t *len)
+{
+    if (der != NULL)
+        *der = cfg->cert_der;
+    if (len != NULL)
+        *len = cfg->cert_len;
+}
+
+void ygg_tls_config_key(const ygg_tls_config *cfg, iw_privkey *out)
+{
+    if (out != NULL)
+        *out = cfg->key;
+}
 
 struct ygg_tls {
     iw_conn conn;

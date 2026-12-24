@@ -23,6 +23,15 @@ void ygg_tls_config_free(ygg_tls_config *cfg);
 int ygg_tls_cert_build(const iw_privkey *key, uint8_t *der, size_t capacity,
                        size_t *length_out);
 
+/* Extract the Ed25519 public key from a DER certificate's SPKI (used by
+ * the quic:// transport's CertificateVerify check). 0 ok, -1 error. */
+int ygg_tls_cert_spki_pub(const uint8_t *der, size_t der_len, uint8_t pub[32]);
+
+/* Accessors for the opaque config (used by the quic:// transport). */
+void ygg_tls_config_cert(const ygg_tls_config *cfg, const uint8_t **der,
+                         size_t *len);
+void ygg_tls_config_key(const ygg_tls_config *cfg, iw_privkey *out);
+
 typedef struct ygg_tls ygg_tls;
 
 /* Run the handshake over `raw` (blocking, 6 s deadline). On success the
