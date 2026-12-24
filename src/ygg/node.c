@@ -9,15 +9,20 @@
 #include "yggdrasil/keystore.h"
 #include "yggdrasil/peer_handshake.h"
 #include "yggdrasil/tls13.h"
+#include "yggdrasil/linkproto.h"
 #include "yggdrasil/json.h"
 #include "yggdrasil/session_crypto.h"
 #include "ironwood/iw_conn.h"
+#include "ironwood/iw_debug.h"
 #include "ironwood/iw_packetconn.h"
 #include "ironwood/iw_platform.h"
 #include "ironwood/iw_session.h"
 
 #include <signal.h>
 #include <ctype.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +52,7 @@
 #define NODE_PACKET_CAPACITY (65535u + 1u)
 
 typedef struct peer_endpoint {
+    ygg_link_scheme scheme;
     int family;                 /* 4 or 6; 0 when unresolved */
     uint32_t ipv4_host_order;
     uint8_t ipv6_addr[16];      /* network byte order (family 6) */
@@ -60,12 +66,28 @@ typedef struct peer_endpoint {
     size_t password_length;
     int use_tls;
     char sni[128];
+    /* unix:// */
+    char unix_path[128];
+    /* socks:// [user:pass@]proxy:port/target:port */
+    char proxy_user[64];
+    char proxy_pass[64];
+    char target_host[256];
+    uint16_t target_port;
+    /* ws:// request target and Host header */
+    char ws_path[320];          /* "path[?query]", "/" default */
+    char ws_host[256];
+    char ws_origins[4][128];    /* ?origin= listener patterns */
+    size_t ws_origin_count;
 } peer_endpoint;
 
 typedef struct node_listener {
     ygg_node *owner;
     peer_endpoint endpoint;
-    iw_tcp_listener *socket;
+    iw_tcp_listener *socket;   /* TCP/TLS listen socket (kind 0) */
+    int kind;                  /* 0 = tcp/tls, 1 = ws, 2 = unix */
+    ygg_ws_listener *ws;       /* kind 1 */
+    ygg_unix_listener *unix_l; /* kind 2 */
+    char unix_path[128];
 } node_listener;
 
 typedef enum worker_kind {
@@ -95,6 +117,13 @@ typedef struct dial_worker_context {
 #define NODE_SESSION_PACKET_PROTO 2u
 #define NODE_PROTO_NODEINFO_REQUEST 1u
 #define NODE_PROTO_NODEINFO_RESPONSE 2u
+#define NODE_PROTO_DEBUG 255u
+#define NODE_DEBUG_GETSELF_REQUEST 1u
+#define NODE_DEBUG_GETSELF_RESPONSE 2u
+#define NODE_DEBUG_GETPEERS_REQUEST 3u
+#define NODE_DEBUG_GETPEERS_RESPONSE 4u
+#define NODE_DEBUG_GETTREE_REQUEST 5u
+#define NODE_DEBUG_GETTREE_RESPONSE 6u
 
 typedef struct link_record {
     struct link_record *next;
@@ -127,6 +156,18 @@ typedef struct ni_waiter {
     int got;
     iw_queue *signal;
 } ni_waiter;
+
+/* Remote debug request waiter (debug_remoteGetSelf/Peers/Tree). */
+typedef struct dbg_waiter {
+    struct dbg_waiter *next;
+    iw_pubkey key;
+    uint8_t dtype;             /* expected response dType 2/4/6 */
+    uint8_t *buf;
+    size_t cap;
+    size_t len;
+    int got;
+    iw_queue *signal;
+} dbg_waiter;
 
 struct ygg_node {
     const ygg_config *config;
@@ -162,6 +203,8 @@ struct ygg_node {
     char *nodeinfo_json;
     ni_waiter *ni_waiters;
     iw_mutex *ni_lock;
+    /* remote debug requests */
+    dbg_waiter *dbg_waiters;
     /* TUN/TAP interface (OpenVPN TAP-Windows backend) */
     ygg_tuntap *tun;
     ygg_netif *tun_netif;
@@ -208,6 +251,19 @@ static int parse_public_key(const char *hex, iw_pubkey *key)
         key->b[i] = (uint8_t)((hi << 4) | lo);
     }
     return iw_pubkey_valid(key->b);
+}
+
+static int ascii_strcmp_public(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb)
+            return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
 }
 
 static int parse_port(const char *text, int allow_zero, uint16_t *port_out)
@@ -356,14 +412,36 @@ static int endpoint_socket_nonblock(int fd, int enable)
 #endif
 }
 
+static int endpoint_connect_bound(const peer_endpoint *endpoint,
+                                  const volatile int *stop_flag,
+                                  const char *sintf, iw_conn **out,
+                                  char *err, size_t errcap);
+
 static int endpoint_connect(const peer_endpoint *endpoint,
                             const volatile int *stop_flag, iw_conn **out)
+{
+    return endpoint_connect_bound(endpoint, stop_flag, NULL, out, NULL, 0);
+}
+
+static int endpoint_connect_bound(const peer_endpoint *endpoint,
+                                  const volatile int *stop_flag,
+                                  const char *sintf, iw_conn **out,
+                                  char *err, size_t errcap)
 {
     struct sockaddr_storage ss;
     socklen_t slen;
     uint64_t start_ms;
     int fd, rc;
 
+    if (err != NULL && errcap != 0)
+        err[0] = '\0';
+    /* Go-style missing-port dial error (live-probed contract). */
+    if (endpoint->port == 0 && endpoint->scheme != YGG_LINK_UNIX) {
+        if (err != NULL)
+            snprintf(err, errcap, "address %s: missing port in address",
+                     endpoint->ws_host);
+        return -1;
+    }
     memset(&ss, 0, sizeof ss);
     if (endpoint->family == 6) {
         struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)&ss;
@@ -372,12 +450,16 @@ static int endpoint_connect(const peer_endpoint *endpoint,
         memcpy(&sa6->sin6_addr, endpoint->ipv6_addr, 16);
         sa6->sin6_scope_id = endpoint->scope_id;
         slen = (socklen_t)sizeof *sa6;
-    } else {
+    } else if (endpoint->family == 4) {
         struct sockaddr_in *sa4 = (struct sockaddr_in *)&ss;
         sa4->sin_family = AF_INET;
         sa4->sin_port = htons(endpoint->port);
         sa4->sin_addr.s_addr = htonl(endpoint->ipv4_host_order);
         slen = (socklen_t)sizeof *sa4;
+    } else {
+        if (err != NULL)
+            snprintf(err, errcap, "no such host");
+        return -1;
     }
     if (iw_tcp_init() != 0)
         return -1;
@@ -389,6 +471,58 @@ static int endpoint_connect(const peer_endpoint *endpoint,
     if (fd < 0)
         return -1;
 #endif
+    /* Go dials from the interface's source address when one was set. */
+    if (sintf != NULL && sintf[0] != '\0') {
+        uint8_t dst16[16];
+        uint8_t src16[16];
+        int src_family = 0;
+        uint32_t src_scope = 0;
+        int dst_ll = 0;
+        if (endpoint->family == 6) {
+            memcpy(dst16, endpoint->ipv6_addr, 16);
+            dst_ll = IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)
+                                           endpoint->ipv6_addr) ? 1 : 0;
+        } else {
+            uint32_t n = htonl(endpoint->ipv4_host_order);
+            memset(dst16, 0, 10);
+            dst16[10] = 0xff;
+            dst16[11] = 0xff;
+            memcpy(dst16 + 12, &n, 4);
+        }
+        if (ygg_sintf_source(sintf, endpoint->family == 6 ? 6 : 4, dst16,
+                             dst_ll, src16, &src_family, &src_scope, err,
+                             errcap) != 0) {
+            endpoint_socket_close(fd);
+            return -1;
+        }
+        if (endpoint->family == 6) {
+            struct sockaddr_in6 b6;
+            memset(&b6, 0, sizeof b6);
+            b6.sin6_family = AF_INET6;
+            memcpy(&b6.sin6_addr, src16, 16);
+            b6.sin6_scope_id = src_scope;
+            if (bind(fd, (struct sockaddr *)&b6, sizeof b6) != 0) {
+                endpoint_socket_close(fd);
+                if (err != NULL)
+                    snprintf(err, errcap, "bind to interface failed");
+                return -1;
+            }
+        } else {
+            struct sockaddr_in b4;
+            memset(&b4, 0, sizeof b4);
+            b4.sin_family = AF_INET;
+            b4.sin_addr.s_addr = htonl(((uint32_t)src16[12] << 24) |
+                                       ((uint32_t)src16[13] << 16) |
+                                       ((uint32_t)src16[14] << 8) |
+                                       (uint32_t)src16[15]);
+            if (bind(fd, (struct sockaddr *)&b4, sizeof b4) != 0) {
+                endpoint_socket_close(fd);
+                if (err != NULL)
+                    snprintf(err, errcap, "bind to interface failed");
+                return -1;
+            }
+        }
+    }
     if (endpoint_socket_nonblock(fd, 1) != 0) {
         endpoint_socket_close(fd);
         return -1;
@@ -397,13 +531,17 @@ static int endpoint_connect(const peer_endpoint *endpoint,
     rc = connect(fd, (struct sockaddr *)&ss, slen);
     if (rc != 0) {
 #ifdef _WIN32
-        int err = WSAGetLastError();
-        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+        int wserr = WSAGetLastError();
+        if (wserr != WSAEWOULDBLOCK && wserr != WSAEINPROGRESS) {
+            if (err != NULL && err[0] == '\0')
+                snprintf(err, errcap, "connect failed (error %d)", wserr);
             endpoint_socket_close(fd);
             return -1;
         }
 #else
         if (errno != EINPROGRESS) {
+            if (err != NULL && err[0] == '\0')
+                snprintf(err, errcap, "connect: %s", strerror(errno));
             endpoint_socket_close(fd);
             return -1;
         }
@@ -601,72 +739,623 @@ static int parse_max_backoff(const char *text, uint32_t *milliseconds_out)
     return 1;
 }
 
-/* Parse upstream tcp://HOST:PORT URIs plus 0.5.x link options. The old
- * #<hex-key> pin remains accepted only as a C-runtime extension. */
-static int parse_peer_uri(const char *text, int allow_zero,
-                          peer_endpoint *endpoint_out)
-{
-    static const char scheme_tcp[] = "tcp://";
-    static const char scheme_tls[] = "tls://";
-    const char *start, *query, *fragment, *authority_end;
-    size_t i, address_length, scheme_length;
-    char host_port[320];
-    int seen_priority = 0, seen_password = 0, seen_backoff = 0;
-    int seen_sni = 0;
-    int is_tls = 0;
+/* ---- peering URI parsing (Go url.Parse + links.add contract) ----
+ *
+ * Supports tcp://, tls://, unix://, socks://, sockstls://, ws://, wss://
+ * and quic:// (the latter accepted but not dialable — documented
+ * deviation). Query options key/priority/password/maxbackoff/sni/origin
+ * and the C-runtime #<hex-key> pin extension are parsed exactly like
+ * yggdrasil-go 0.5.15/0.5.16 links.add; error strings match Go.
+ *
+ * URI_ERR_PARSE: err_out carries a Go net/url error text ("parse ...").
+ * URI_ERR_LINK:  err_out carries a Go linkError text ("link schema unknown",
+ *                "pinned public key is invalid", ...). */
+typedef enum uri_parse_result {
+    URI_OK = 0,
+    URI_ERR_PARSE,
+    URI_ERR_LINK
+} uri_parse_result;
 
-    if (text == NULL || endpoint_out == NULL)
+static int uri_is_hex_digit(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+/* Reproduce Go net/url getScheme: [a-zA-Z][a-zA-Z0-9+.-]* followed by ':'.
+ * Returns the scheme length (0 when absent) and the scheme characters. */
+static size_t uri_get_scheme(const char *text, char *scheme_out,
+                             size_t scheme_cap)
+{
+    size_t i = 0;
+    if (text == NULL || !isalpha((unsigned char)text[0]))
         return 0;
-    scheme_length = 0;
-    if (strlen(text) >= sizeof scheme_tcp - 1) {
-        for (i = 0; i < sizeof scheme_tcp - 1; i++) {
-            if (tolower((unsigned char)text[i]) != scheme_tcp[i])
-                break;
-        }
-        if (i == sizeof scheme_tcp - 1)
-            scheme_length = sizeof scheme_tcp - 1;
+    while (text[i] != '\0' && text[i] != ':') {
+        char c = text[i];
+        if (i + 1 >= scheme_cap)
+            return 0;
+        if (!(isalnum((unsigned char)c) || c == '+' || c == '-' || c == '.'))
+            return 0;
+        scheme_out[i] = (char)tolower((unsigned char)c);
+        i++;
     }
-    if (scheme_length == 0 && strlen(text) >= sizeof scheme_tls - 1) {
-        for (i = 0; i < sizeof scheme_tls - 1; i++) {
-            if (tolower((unsigned char)text[i]) != scheme_tls[i])
-                break;
-        }
-        if (i == sizeof scheme_tls - 1) {
-            scheme_length = sizeof scheme_tls - 1;
-            is_tls = 1;
-        }
-    }
-    if (scheme_length == 0)
+    if (text[i] != ':' || i == 0)
         return 0;
+    scheme_out[i] = '\0';
+    return i + 1; /* includes the ':' */
+}
+
+/* Reproduce Go net/url parseHost validation: find the offending character
+ * and produce `invalid character "x" in host name`. */
+static int uri_host_char_invalid(char c)
+{
+    unsigned char u = (unsigned char)c;
+    if (u < 0x21 || u == 0x7F)
+        return 1; /* space, control characters */
+    if (c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' ||
+        c == '`' || c == '{' || c == '|' || c == '}')
+        return 1;
+    return 0;
+}
+
+static uri_parse_result uri_parse_hostport(const char *text, size_t len,
+                                           int allow_empty_port,
+                                           char *host_out, size_t hostcap,
+                                           int *has_port, uint16_t *port_out,
+                                           char *err, size_t errcap)
+{
+    /* text[0..len) is [userinfo@]host[:port] with bracketed IPv6. */
+    const char *start = text;
+    const char *end = text + len;
+    const char *at = NULL;
+    const char *p;
+    const char *hoststart, *hostend;
+    const char *colon = NULL;
+    char hostbuf[320];
+    size_t hostlen;
+
+    /* userinfo: everything before the LAST '@' */
+    for (p = start; p < end; p++)
+        if (*p == '@')
+            at = p;
+    if (at != NULL)
+        start = at + 1;
+
+    if (start < end && *start == '[') {
+        const char *close_bracket = NULL;
+        for (p = start + 1; p < end; p++) {
+            if (*p == ']') {
+                close_bracket = p;
+                break;
+            }
+        }
+        if (close_bracket == NULL) {
+            snprintf(err, errcap, "missing ']' in host");
+            return URI_ERR_PARSE;
+        }
+        hoststart = start + 1;
+        hostend = close_bracket;
+        if (close_bracket + 1 < end && close_bracket[1] == ':')
+            colon = close_bracket + 1;
+        else if (close_bracket + 1 != end) {
+            snprintf(err, errcap, "invalid port \"%s\" after host",
+                     close_bracket + 1);
+            return URI_ERR_PARSE;
+        }
+    } else {
+        /* Go url.parseAuthority splits at the FIRST colon. */
+        hoststart = start;
+        hostend = end;
+        for (p = start; p < end; p++) {
+            if (*p == ':') {
+                colon = p;
+                break;
+            }
+        }
+        if (colon != NULL)
+            hostend = colon;
+    }
+    hostlen = (size_t)(hostend - hoststart);
+    if (hostlen >= sizeof hostbuf) {
+        snprintf(err, errcap, "host name too long");
+        return URI_ERR_PARSE;
+    }
+    memcpy(hostbuf, hoststart, hostlen);
+    hostbuf[hostlen] = '\0';
+    for (p = hostbuf; *p != '\0'; p++) {
+        if (uri_host_char_invalid(*p)) {
+            /* Go: fmt.Errorf("invalid character %q in host name", c) —
+             * printable characters appear literally (space included),
+             * control/non-ASCII ones as \xNN. */
+            char quoted[8];
+            unsigned char u = (unsigned char)*p;
+            if (u < 0x20 || u >= 0x7F)
+                snprintf(quoted, sizeof quoted, "\\x%02x", (unsigned)u);
+            else
+                snprintf(quoted, sizeof quoted, "%c", *p);
+            snprintf(err, errcap, "invalid character \"%s\" in host name",
+                     quoted);
+            return URI_ERR_PARSE;
+        }
+    }
+    if (colon != NULL) {
+        char portbuf[16];
+        size_t plen = (size_t)(end - colon - 1);
+        if (plen == 0 || plen >= sizeof portbuf) {
+            snprintf(err, errcap, "invalid port \"%.*s\" after host",
+                     (int)(end - colon), colon);
+            return URI_ERR_PARSE;
+        }
+        memcpy(portbuf, colon + 1, plen);
+        portbuf[plen] = '\0';
+        for (p = portbuf; *p != '\0'; p++) {
+            if (!isdigit((unsigned char)*p)) {
+                /* Go quotes the colon-port including the colon itself. */
+                snprintf(err, errcap, "invalid port \"%.*s\" after host",
+                         (int)(end - colon), colon);
+                return URI_ERR_PARSE;
+            }
+        }
+        {
+            unsigned long v = strtoul(portbuf, NULL, 10);
+            if (v > 65535u) {
+                /* Go url.Parse accepts any digits in the port text. */
+                *port_out = (uint16_t)(v & 0xFFFFu);
+            } else {
+                *port_out = (uint16_t)v;
+            }
+        }
+        *has_port = 1;
+    } else {
+        *has_port = 0;
+        if (!allow_empty_port) {
+            /* Go links.add accepts this; the dial fails later with
+             * "address HOST: missing port in address". */
+        }
+    }
+    if (host_out != NULL) {
+        if (hostlen >= hostcap) {
+            snprintf(err, errcap, "host name too long");
+            return URI_ERR_PARSE;
+        }
+        memcpy(host_out, hostbuf, hostlen + 1);
+    }
+    return URI_OK;
+}
+
+static int uri_decode_component(const char *input, size_t input_length,
+                                char *output, size_t output_capacity);
+
+/* Validate percent-escapes in the whole URI like Go url.Parse. */
+static uri_parse_result uri_check_escapes(const char *text, char *err,
+                                          size_t errcap)
+{
+    const char *p;
+    for (p = text; *p != '\0'; p++) {
+        if ((unsigned char)*p < 0x20 || (unsigned char)*p == 0x7F) {
+            snprintf(err, errcap,
+                     "net/url: invalid control character in URL");
+            return URI_ERR_PARSE;
+        }
+        if (*p == '%') {
+            if (!(uri_is_hex_digit(p[1]) && uri_is_hex_digit(p[2]))) {
+                char esc[4];
+                esc[0] = '%';
+                esc[1] = p[1] != '\0' ? p[1] : '\0';
+                esc[2] = p[2] != '\0' ? p[2] : '\0';
+                esc[3] = '\0';
+                snprintf(err, errcap, "invalid URL escape \"%s\"", esc);
+                return URI_ERR_PARSE;
+            }
+            p += 2;
+        }
+    }
+    return URI_OK;
+}
+
+/* XP-safe dotted-quad parser (inet_pton is absent from the XP headers). */
+static int uri_parse_ipv4(const char *s, uint8_t out[4])
+{
+    int part;
+    unsigned long v;
+    const char *p = s;
+    char *end;
+    if (s == NULL || *s == '\0')
+        return 0;
+    for (part = 0; part < 4; part++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+        v = strtoul(p, &end, 10);
+        if (v > 255 || end == p)
+            return 0;
+        if (end - p > 1 && *p == '0')
+            return 0; /* no leading zeros, like inet_pton */
+        out[part] = (uint8_t)v;
+        p = end;
+        if (part < 3) {
+            if (*p != '.')
+                return 0;
+            p++;
+        }
+    }
+    return *p == '\0';
+}
+
+static int uri_str_is_ip_literal(const char *host)
+{
+    uint8_t a4[4];
+    uint8_t a6[16];
+    if (host == NULL || *host == '\0')
+        return 0;
+    if (strchr(host, ':') != NULL) {
+        char buf[128];
+        const char *pct;
+        snprintf(buf, sizeof buf, "%s", host);
+        pct = strchr(buf, '%');
+        if (pct != NULL)
+            buf[pct - buf] = '\0';
+        return ygg_addr_parse(buf, a6);
+    }
+    return uri_parse_ipv4(host, a4);
+}
+
+/* Parse a complete peering URI. for_listen selects listen-side rules
+ * (socks/sockstls/wss rejected with the Go listener messages). */
+static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
+                                          int allow_zero,
+                                          peer_endpoint *endpoint_out,
+                                          char *stripped_out,
+                                          size_t stripped_cap,
+                                          char *err, size_t errcap)
+{
+    char scheme[16];
+    size_t scheme_len;
+    const char *rest, *authority_end, *path_start, *path_end;
+    const char *query, *fragment;
+    const char *authority_start, *authority_stop;
+    char host[320];
+    int has_port = 0;
+    uint16_t port = 0;
+    uri_parse_result pr;
+    const char *scheme_error = NULL;
+    char userinfo[192];
+    (void)allow_zero;
+
+    if (text == NULL || endpoint_out == NULL || err == NULL || errcap == 0)
+        return URI_ERR_LINK;
+    err[0] = '\0';
+    scheme_len = uri_get_scheme(text, scheme, sizeof scheme);
+    if (scheme_len == 0) {
+        snprintf(err, errcap, "missing protocol scheme");
+        return URI_ERR_PARSE;
+    }
     memset(endpoint_out, 0, sizeof *endpoint_out);
     endpoint_out->max_backoff_ms = NODE_DEFAULT_MAX_BACKOFF_MS;
-    endpoint_out->use_tls = is_tls;
-    start = text + scheme_length;
-    query = strchr(start, '?');
-    fragment = strchr(start, '#');
-    if (fragment != NULL && strchr(fragment + 1, '#') != NULL)
-        return 0;
-    if (query != NULL && fragment != NULL && query > fragment)
-        return 0;
-    authority_end = text + strlen(text);
+    if (ascii_strcmp_public(scheme, "tcp") == 0)
+        endpoint_out->scheme = YGG_LINK_TCP;
+    else if (ascii_strcmp_public(scheme, "tls") == 0)
+        endpoint_out->scheme = YGG_LINK_TLS;
+    else if (ascii_strcmp_public(scheme, "unix") == 0)
+        endpoint_out->scheme = YGG_LINK_UNIX;
+    else if (ascii_strcmp_public(scheme, "socks") == 0)
+        endpoint_out->scheme = YGG_LINK_SOCKS;
+    else if (ascii_strcmp_public(scheme, "sockstls") == 0)
+        endpoint_out->scheme = YGG_LINK_SOCKSTLS;
+    else if (ascii_strcmp_public(scheme, "ws") == 0)
+        endpoint_out->scheme = YGG_LINK_WS;
+    else if (ascii_strcmp_public(scheme, "wss") == 0)
+        endpoint_out->scheme = YGG_LINK_WSS;
+    else if (ascii_strcmp_public(scheme, "quic") == 0)
+        endpoint_out->scheme = YGG_LINK_QUIC;
+    else {
+        snprintf(err, errcap, "link schema unknown");
+        return URI_ERR_LINK;
+    }
+    if (for_listen) {
+        switch (endpoint_out->scheme) {
+        case YGG_LINK_SOCKS:
+        case YGG_LINK_SOCKSTLS:
+            scheme_error = "SOCKS listener not supported";
+            break;
+        case YGG_LINK_WSS:
+            scheme_error = "WSS listener not supported, use WS listener "
+                           "behind reverse proxy instead";
+            break;
+        case YGG_LINK_QUIC:
+            scheme_error = "QUIC transport is not supported by this C port "
+                           "(documented deviation)";
+            break;
+        default:
+            break;
+        }
+        if (scheme_error != NULL) {
+            snprintf(err, errcap, "%s", scheme_error);
+            return URI_ERR_LINK;
+        }
+    }
+
+    endpoint_out->use_tls = endpoint_out->scheme == YGG_LINK_TLS ||
+                            endpoint_out->scheme == YGG_LINK_SOCKSTLS ||
+                            endpoint_out->scheme == YGG_LINK_WSS;
+
+    rest = text + scheme_len;
+    if (rest[0] == '/' && rest[1] == '/')
+        rest += 2;   /* hierarchical URI: authority follows "//" */
+    query = strchr(rest, '?');
+    fragment = strchr(rest, '#');
+    if (fragment != NULL && strchr(fragment + 1, '#') != NULL) {
+        snprintf(err, errcap, "invalid URI");
+        return URI_ERR_PARSE;
+    }
+    if (query != NULL && fragment != NULL && query > fragment) {
+        snprintf(err, errcap, "invalid URI");
+        return URI_ERR_PARSE;
+    }
+    authority_end = rest + strlen(rest);
     if (query != NULL && query < authority_end)
         authority_end = query;
     if (fragment != NULL && fragment < authority_end)
         authority_end = fragment;
-    address_length = (size_t)(authority_end - start);
-    if (address_length == 0 || address_length >= sizeof host_port ||
-        memchr(start, '/', address_length) != NULL)
-        return 0;
-    memcpy(host_port, start, address_length);
-    host_port[address_length] = '\0';
-    if (!parse_host_port(host_port, allow_zero, endpoint_out))
-        return 0;
 
-    if (fragment != NULL && !add_peer_pin(endpoint_out, fragment + 1))
-        return 0;
+    /* authority ends at the first '/' (path start) */
+    path_start = NULL;
+    for (path_end = rest; path_end < authority_end; path_end++) {
+        if (*path_end == '/') {
+            path_start = path_end;
+            break;
+        }
+    }
+    if (path_start == NULL) {
+        authority_start = rest;
+        authority_stop = authority_end;
+        path_end = authority_end;
+    } else {
+        authority_start = rest;
+        authority_stop = path_start;
+        path_end = authority_end;
+    }
+
+    /* percent-escape validation over the whole URI (Go url.Parse) */
+    pr = uri_check_escapes(text, err, errcap);
+    if (pr != URI_OK)
+        return pr;
+
+    /* --- authority: [userinfo@]host[:port] --- */
+    if (authority_start < authority_stop) {
+        const char *at = NULL;
+        const char *q;
+        for (q = authority_start; q < authority_stop; q++)
+            if (*q == '@')
+                at = q;
+        if (at != NULL) {
+            size_t ulen = (size_t)(at - authority_start);
+            const char *colon = (const char *)memchr(authority_start, ':', ulen);
+            if (ulen >= sizeof userinfo) {
+                snprintf(err, errcap, "userinfo too long");
+                return URI_ERR_PARSE;
+            }
+            memcpy(userinfo, authority_start, ulen);
+            userinfo[ulen] = '\0';
+            if (endpoint_out->scheme == YGG_LINK_SOCKS ||
+                endpoint_out->scheme == YGG_LINK_SOCKSTLS) {
+                const char *u = userinfo;
+                const char *c = colon != NULL ? userinfo + (colon - authority_start) : NULL;
+                size_t userlen = c != NULL ? (size_t)(c - u) : strlen(u);
+                size_t passlen = c != NULL ? strlen(c + 1) : 0;
+                if (!uri_decode_component(u, userlen,
+                                          endpoint_out->proxy_user,
+                                          sizeof endpoint_out->proxy_user)) {
+                    snprintf(err, errcap, "invalid userinfo escape");
+                    return URI_ERR_PARSE;
+                }
+                if (c != NULL &&
+                    !uri_decode_component(c + 1, passlen,
+                                          endpoint_out->proxy_pass,
+                                          sizeof endpoint_out->proxy_pass)) {
+                    snprintf(err, errcap, "invalid userinfo escape");
+                    return URI_ERR_PARSE;
+                }
+            }
+            authority_start = at + 1;
+        }
+    }
+    host[0] = '\0';
+    if (authority_start < authority_stop) {
+        pr = uri_parse_hostport(authority_start,
+                                (size_t)(authority_stop - authority_start), 1,
+                                host, sizeof host, &has_port, &port, err,
+                                errcap);
+        if (pr != URI_OK)
+            return pr;
+    }
+    endpoint_out->port = port;
+
+    switch (endpoint_out->scheme) {
+    case YGG_LINK_UNIX: {
+        /* unix://PATH — Go url.Path is the socket path. An empty path is
+         * accepted at addPeer (Go url.Parse succeeds); the dial reports
+         * the failure later. */
+        size_t plen;
+        const char *pstart = path_start != NULL ? path_start : path_end;
+        plen = (size_t)(path_end - pstart);
+        if (plen >= sizeof endpoint_out->unix_path) {
+            snprintf(err, errcap, "unix socket path too long");
+            return URI_ERR_PARSE;
+        }
+        memcpy(endpoint_out->unix_path, pstart, plen);
+        endpoint_out->unix_path[plen] = '\0';
+        break;
+    }
+    case YGG_LINK_SOCKS:
+    case YGG_LINK_SOCKSTLS: {
+        /* authority = proxy host:port; path = /target:port (Go uses the
+         * first path token). */
+        size_t plen;
+        const char *tstart, *tend, *slash;
+        if (host[0] != '\0') {
+            if (!parse_host_port(host, 1, endpoint_out)) {
+                /* not resolvable as a literal yet — resolve_ipv4 handles
+                 * names; failure here means malformed bracket syntax. */
+            }
+            /* re-parse the proxy host:port via the shared helper so the
+             * endpoint carries family/address for the TCP connect. */
+        }
+        {
+            char hp[336];
+            size_t hlen = (size_t)(authority_stop - authority_start);
+            if (hlen >= sizeof hp) {
+                snprintf(err, errcap, "proxy host too long");
+                return URI_ERR_PARSE;
+            }
+            memcpy(hp, authority_start, hlen);
+            hp[hlen] = '\0';
+            if (!parse_host_port(hp, 1, endpoint_out)) {
+                snprintf(err, errcap, "invalid proxy address in URI");
+                return URI_ERR_PARSE;
+            }
+        }
+        tstart = path_start != NULL ? path_start : path_end;
+        tend = path_end;
+        slash = (const char *)memchr(tstart, '/', (size_t)(tend - tstart));
+        if (slash != NULL)
+            tstart = slash + 1;
+        else
+            tstart = tend; /* no path → empty target (Go dials "") */
+        {
+            const char *t2 = tstart;
+            while (t2 < tend && *t2 == '/')
+                t2++;
+            tstart = t2;
+            while (tend > tstart && tend[-1] == '/')
+                tend--;
+        }
+        plen = (size_t)(tend - tstart);
+        if (plen >= sizeof endpoint_out->target_host) {
+            snprintf(err, errcap, "socks target too long");
+            return URI_ERR_PARSE;
+        }
+        memcpy(endpoint_out->target_host, tstart, plen);
+        endpoint_out->target_host[plen] = '\0';
+        if (endpoint_out->target_host[0] != '\0') {
+            char thost[256];
+            int thas_port = 0;
+            uint16_t tport = 0;
+            char terr[128];
+            if (uri_parse_hostport(endpoint_out->target_host,
+                                   strlen(endpoint_out->target_host), 1,
+                                   thost, sizeof thost, &thas_port, &tport,
+                                   terr, sizeof terr) == URI_OK) {
+                snprintf(endpoint_out->target_host,
+                         sizeof endpoint_out->target_host, "%s", thost);
+                endpoint_out->target_port = tport;
+            } else {
+                /* keep raw; ygg_socks5_client reports the parse error at
+                 * dial time like Go's proxy.Dial does */
+                endpoint_out->target_port = 0;
+            }
+        }
+        break;
+    }
+    default: {
+        /* tcp/tls/ws/wss/quic: host[:port][/path] */
+        char hp[336];
+        size_t hlen = (size_t)(authority_stop - authority_start);
+        if (hlen >= sizeof hp) {
+            snprintf(err, errcap, "host too long");
+            return URI_ERR_PARSE;
+        }
+        memcpy(hp, authority_start, hlen);
+        hp[hlen] = '\0';
+        if (hp[0] != '\0') {
+            if (!parse_host_port(hp, 1, endpoint_out)) {
+                /* hostname that does not resolve is fine at addPeer time
+                 * (Go accepts); keep has_endpoint = 0 and let the dial
+                 * worker report "missing port"/lookup errors. */
+                endpoint_out->family = 0;
+                endpoint_out->port = port;
+                snprintf(endpoint_out->ws_host, sizeof endpoint_out->ws_host,
+                         "%s", host);
+                goto have_host;
+            }
+        } else {
+            /* "tcp://" — Go accepts; the dial reports the error later. */
+            endpoint_out->family = 0;
+        }
+have_host:
+        if (endpoint_out->scheme == YGG_LINK_WS ||
+            endpoint_out->scheme == YGG_LINK_WSS) {
+            size_t plen;
+            const char *pstart = path_start != NULL ? path_start : path_end;
+            /* request target = path + raw query, default "/" (Go dials
+             * u.String() which includes the query) */
+            if (stripped_out != NULL && stripped_cap > 0) {
+                (void)stripped_out;
+            }
+            plen = (size_t)(authority_end - pstart);
+            if (plen == 0) {
+                snprintf(endpoint_out->ws_path,
+                         sizeof endpoint_out->ws_path, "/");
+            } else if (plen < sizeof endpoint_out->ws_path) {
+                memcpy(endpoint_out->ws_path, pstart, plen);
+                endpoint_out->ws_path[plen] = '\0';
+            } else {
+                snprintf(err, errcap, "ws path too long");
+                return URI_ERR_PARSE;
+            }
+            if (query != NULL) {
+                size_t qlen = (size_t)(authority_end - query);
+                size_t cur = strlen(endpoint_out->ws_path);
+                if (qlen + cur < sizeof endpoint_out->ws_path) {
+                    memcpy(endpoint_out->ws_path + cur, query, qlen);
+                    endpoint_out->ws_path[cur + qlen] = '\0';
+                }
+            }
+            if (endpoint_out->ws_host[0] == '\0') {
+                if (host[0] != '\0')
+                    snprintf(endpoint_out->ws_host,
+                             sizeof endpoint_out->ws_host, "%s", host);
+                else
+                    snprintf(endpoint_out->ws_host,
+                             sizeof endpoint_out->ws_host, "localhost");
+                if (has_port) {
+                    size_t hl = strlen(endpoint_out->ws_host);
+                    snprintf(endpoint_out->ws_host + hl,
+                             sizeof endpoint_out->ws_host - hl, ":%u",
+                             (unsigned)port);
+                }
+            }
+        }
+        break;
+    }
+    }
+
+    /* --- fragment --- Go 0.5.15 ignores the fragment entirely but keeps
+     * it in the URI string (dedup/getPeers). A fragment of exactly 64 hex
+     * chars is additionally the C-runtime #<hex-key> pin extension. --- */
+    if (fragment != NULL) {
+        const char *f = fragment + 1;
+        size_t flen = strlen(f);
+        int all_hex = flen == 64;
+        size_t fi;
+        for (fi = 0; fi < flen && all_hex; fi++) {
+            if (!uri_is_hex_digit(f[fi]))
+                all_hex = 0;
+        }
+        if (all_hex) {
+            if (!add_peer_pin(endpoint_out, f)) {
+                snprintf(err, errcap, "pinned public key is invalid");
+                return URI_ERR_LINK;
+            }
+        }
+        /* non-64-hex fragment: accepted and kept, like Go */
+    }
+
+    /* --- query options (Go links.add order) --- */
     if (query != NULL) {
         const char *qend = fragment != NULL ? fragment : text + strlen(text);
         const char *pair = query + 1;
+        int seen_priority = 0, seen_password = 0, seen_backoff = 0;
+        int seen_sni = 0;
         while (pair < qend) {
             const char *amp = (const char *)memchr(pair, '&',
                                                    (size_t)(qend - pair));
@@ -678,46 +1367,109 @@ static int parse_peer_uri(const char *text, int allow_zero,
             char name[64], value[512];
             if (!uri_decode_component(pair, name_length, name, sizeof name) ||
                 !uri_decode_component(equals != NULL ? equals + 1 : pair_end,
-                                      value_length, value, sizeof value))
-                return 0;
+                                      value_length, value, sizeof value)) {
+                snprintf(err, errcap, "invalid URL escape in query");
+                return URI_ERR_PARSE;
+            }
             if (strcmp(name, "key") == 0) {
-                if (value[0] != '\0' && !add_peer_pin(endpoint_out, value))
-                    return 0;
+                if (value[0] != '\0' && !add_peer_pin(endpoint_out, value)) {
+                    snprintf(err, errcap, "pinned public key is invalid");
+                    return URI_ERR_LINK;
+                }
             } else if (strcmp(name, "priority") == 0 && !seen_priority) {
                 if (value[0] != '\0') {
                     char *end = NULL;
                     unsigned long number = strtoul(value, &end, 10);
-                    if (end == value || *end != '\0' || number > 255u)
-                        return 0;
+                    if (end == value || *end != '\0' || number > 255u) {
+                        snprintf(err, errcap, "priority value is invalid");
+                        return URI_ERR_LINK;
+                    }
                     endpoint_out->priority = (uint8_t)number;
                 }
                 seen_priority = 1;
             } else if (strcmp(name, "password") == 0 && !seen_password) {
                 size_t length = strlen(value);
-                if (length > YGG_PEER_PASSWORD_MAX)
-                    return 0;
+                if (length > YGG_PEER_PASSWORD_MAX) {
+                    snprintf(err, errcap, "invalid password supplied");
+                    return URI_ERR_LINK;
+                }
                 if (length != 0)
                     memcpy(endpoint_out->password, value, length);
                 endpoint_out->password_length = length;
                 seen_password = 1;
             } else if (strcmp(name, "sni") == 0 && !seen_sni) {
                 size_t length = strlen(value);
-                if (length >= sizeof endpoint_out->sni)
-                    return 0;
+                if (length >= sizeof endpoint_out->sni) {
+                    snprintf(err, errcap, "SNI value too long");
+                    return URI_ERR_LINK;
+                }
                 memcpy(endpoint_out->sni, value, length);
                 endpoint_out->sni[length] = '\0';
                 seen_sni = 1;
             } else if (strcmp(name, "maxbackoff") == 0 && !seen_backoff) {
                 if (value[0] != '\0' &&
-                    !parse_max_backoff(value, &endpoint_out->max_backoff_ms))
-                    return 0;
+                    !parse_max_backoff(value, &endpoint_out->max_backoff_ms)) {
+                    snprintf(err, errcap, "max backoff duration invalid");
+                    return URI_ERR_LINK;
+                }
                 seen_backoff = 1;
+            } else if (strcmp(name, "origin") == 0 && value[0] != '\0') {
+                /* ws listener origin patterns (Go wsAcceptOptions) */
+                if (endpoint_out->ws_origin_count <
+                    sizeof endpoint_out->ws_origins /
+                        sizeof endpoint_out->ws_origins[0]) {
+                    snprintf(endpoint_out->ws_origins
+                                 [endpoint_out->ws_origin_count],
+                             sizeof endpoint_out->ws_origins[0], "%s", value);
+                    endpoint_out->ws_origin_count++;
+                }
             }
             pair = amp != NULL ? amp + 1 : qend;
         }
     }
-    return 1;
+
+    /* --- SNI defaulting (Go links.add): ?sni= wins unless it is an IP
+     * literal; otherwise the URI hostname when it is not an IP literal. */
+    if (endpoint_out->sni[0] != '\0') {
+        if (uri_str_is_ip_literal(endpoint_out->sni))
+            endpoint_out->sni[0] = '\0';
+    }
+    if (endpoint_out->sni[0] == '\0' && host[0] != '\0' &&
+        !uri_str_is_ip_literal(host) &&
+        (endpoint_out->scheme == YGG_LINK_TLS ||
+         endpoint_out->scheme == YGG_LINK_SOCKSTLS ||
+         endpoint_out->scheme == YGG_LINK_WSS)) {
+        snprintf(endpoint_out->sni, sizeof endpoint_out->sni, "%s", host);
+    }
+
+    /* stripped URI (Go urlForLinkInfo: RawQuery removed, fragment kept) */
+    if (stripped_out != NULL && stripped_cap > 0) {
+        ptrdiff_t prefix_off = query != NULL ? query - text
+                                             : (ptrdiff_t)strlen(text);
+        size_t prefix = (size_t)prefix_off;
+        /* lowercase scheme for a canonical Go-style String() */
+        size_t si;
+        if (prefix >= stripped_cap)
+            prefix = stripped_cap - 1;
+        for (si = 0; si < prefix && text[si] != ':'; si++)
+            stripped_out[si] = (char)tolower((unsigned char)text[si]);
+        for (; si < prefix; si++)
+            stripped_out[si] = text[si];
+        stripped_out[prefix] = '\0';
+    }
+    return URI_OK;
 }
+
+/* Legacy wrapper kept for the node-create paths (no error detail). */
+static int parse_peer_uri(const char *text, int allow_zero,
+                          peer_endpoint *endpoint_out)
+{
+    char err[128];
+    return parse_peer_uri_ex(text, 0, allow_zero, endpoint_out, NULL, 0,
+                             err, sizeof err) == URI_OK;
+}
+
+static void uri_strip_query(const char *uri, char *out, size_t cap);
 
 static void node_path_notify(void *context, const uint8_t key[32])
 {
@@ -965,6 +1717,147 @@ static void ni_deliver(ygg_node *node, const iw_pubkey *from,
     iw_mutex_unlock(node->ni_lock);
 }
 
+/* ---- remote debug protocol (Go core/proto.go wire format) ----
+ * session packet: [2][255][dType][payload]
+ *   dType 1 getSelf req / 2 getSelf resp (JSON)
+ *   dType 3 getPeers req / 4 getPeers resp (raw 32-byte keys)
+ *   dType 5 getTree req / 6 getTree resp (raw 32-byte keys) */
+
+static void dbg_deliver(ygg_node *node, const iw_pubkey *from, uint8_t dtype,
+                        const uint8_t *body, size_t len)
+{
+    dbg_waiter *w;
+    iw_mutex_lock(node->ni_lock);
+    for (w = node->dbg_waiters; w != NULL; w = w->next) {
+        if (!w->got && w->dtype == dtype && iw_pubkey_equal(&w->key, from)) {
+            size_t n = len < w->cap ? len : w->cap;
+            if (n != 0)
+                memcpy(w->buf, body, n);
+            w->len = n;
+            w->got = 1;
+            iw_queue_push(w->signal, iw_msg_new(0, NULL, 0, NULL));
+            break;
+        }
+    }
+    iw_mutex_unlock(node->ni_lock);
+}
+
+typedef struct dbg_key_acc {
+    uint8_t *keys;
+    size_t count;
+    size_t max_count;
+} dbg_key_acc;
+
+/* append key unless already present (Go GetTree is a set of nodes) */
+static void dbg_acc_add_unique(dbg_key_acc *acc, const uint8_t key[32])
+{
+    size_t i;
+    for (i = 0; i < acc->count; i++)
+        if (memcmp(acc->keys + i * 32u, key, 32) == 0)
+            return;
+    if (acc->count >= acc->max_count)
+        return;
+    memcpy(acc->keys + acc->count * 32u, key, 32);
+    acc->count++;
+}
+
+static void dbg_collect_peer_cb(void *ctx, const iw_debug_peer *ent)
+{
+    dbg_key_acc *acc = (dbg_key_acc *)ctx;
+    if (acc->count >= acc->max_count)
+        return;
+    memcpy(acc->keys + acc->count * 32u, ent->key.b, 32);
+    acc->count++;
+}
+
+static void dbg_collect_tree_cb(void *ctx, const iw_debug_tree_ent *ent)
+{
+    dbg_key_acc *acc = (dbg_key_acc *)ctx;
+    dbg_acc_add_unique(acc, ent->key.b);
+}
+
+/* Answer a debug request from a remote node. */
+static void dbg_respond(ygg_node *node, const iw_pubkey *from, uint8_t dtype)
+{
+    uint8_t resp[NODE_PACKET_CAPACITY];
+    size_t payload_len = 0;
+    resp[0] = NODE_SESSION_PACKET_PROTO;
+    resp[1] = NODE_PROTO_DEBUG;
+    switch (dtype) {
+    case NODE_DEBUG_GETSELF_REQUEST: {
+        const iw_pubkey *self_key = ygg_node_public_key(node);
+        char hex[65];
+        uint64_t routing_entries = 0;
+        char json[160];
+        size_t jl;
+        if (self_key == NULL)
+            return;
+        {
+            iw_debug_get_self((iw_core *)node->packetconn, NULL, &routing_entries);
+        }
+        {
+            static const char digits[] = "0123456789abcdef";
+            int i;
+            for (i = 0; i < 32; i++) {
+                hex[2 * i] = digits[(self_key->b[i] >> 4) & 15];
+                hex[2 * i + 1] = digits[self_key->b[i] & 15];
+            }
+            hex[64] = '\0';
+        }
+        snprintf(json, sizeof json,
+                 "{\"key\":\"%s\",\"routing_entries\":\"%llu\"}",
+                 hex, (unsigned long long)routing_entries);
+        jl = strlen(json);
+        resp[2] = NODE_DEBUG_GETSELF_RESPONSE;
+        memcpy(resp + 3u, json, jl);
+        payload_len = 3u + jl;
+        break;
+    }
+    case NODE_DEBUG_GETPEERS_REQUEST:
+    case NODE_DEBUG_GETTREE_REQUEST: {
+        /* Concatenated 32-byte keys, MTU-limited (Go proto.go: stop when
+         * len(keys)+overhead > MTU). getTree: own key first (Go GetTree
+         * lists the self entry at the root). */
+        dbg_key_acc acc;
+        acc.keys = resp + 3u;
+        acc.count = 0;
+        acc.max_count = (node->mtu > 8u ? node->mtu - 8u : 0u) / 32u;
+        if (dtype == NODE_DEBUG_GETPEERS_REQUEST) {
+            iw_debug_enum_peers((iw_core *)node->packetconn,
+                                dbg_collect_peer_cb, &acc);
+        } else {
+            iw_debug_enum_tree((iw_core *)node->packetconn,
+                               dbg_collect_tree_cb, &acc);
+            {
+                /* own key first, no duplicates (Go GetTree) */
+                const iw_pubkey *self_key = ygg_node_public_key(node);
+                if (self_key != NULL && acc.count > 1) {
+                    size_t i;
+                    for (i = 1; i < acc.count; i++) {
+                        if (memcmp(acc.keys + i * 32u, self_key->b, 32) == 0) {
+                            uint8_t tmp[32];
+                            memcpy(tmp, acc.keys, 32);
+                            memcpy(acc.keys, acc.keys + i * 32u, 32);
+                            memcpy(acc.keys + i * 32u, tmp, 32);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (dtype == NODE_DEBUG_GETPEERS_REQUEST)
+            resp[2] = NODE_DEBUG_GETPEERS_RESPONSE;
+        else
+            resp[2] = NODE_DEBUG_GETTREE_RESPONSE;
+        payload_len = 3u + acc.count * 32u;
+        break;
+    }
+    default:
+        return;
+    }
+    (void)iw_sessionconn_write_to(node->sessions, resp, payload_len, from);
+}
+
 /* ---- TUN/TAP interface (OpenVPN TAP-Windows backend) ---- */
 
 static int tun_route_cb(void *context, const uint8_t destination[16],
@@ -1178,6 +2071,16 @@ static void *proto_pump_worker(void *argument)
                 }
             } else if (buf[1] == NODE_PROTO_NODEINFO_RESPONSE) {
                 ni_deliver(node, &from, (const char *)buf + 2, (size_t)n - 2u);
+            } else if (buf[1] == NODE_PROTO_DEBUG && n >= 3) {
+                uint8_t dtype = buf[2];
+                if (dtype == NODE_DEBUG_GETSELF_REQUEST ||
+                    dtype == NODE_DEBUG_GETPEERS_REQUEST ||
+                    dtype == NODE_DEBUG_GETTREE_REQUEST)
+                    dbg_respond(node, &from, dtype);
+                else if (dtype == NODE_DEBUG_GETSELF_RESPONSE ||
+                         dtype == NODE_DEBUG_GETPEERS_RESPONSE ||
+                         dtype == NODE_DEBUG_GETTREE_RESPONSE)
+                    dbg_deliver(node, &from, dtype, buf + 3u, (size_t)n - 3u);
             }
         }
     }
@@ -1234,6 +2137,88 @@ int ygg_node_nodeinfo_request(ygg_node *node, const uint8_t key[32],
     {
         ni_waiter **it;
         for (it = &node->ni_waiters; *it != NULL; it = &(*it)->next) {
+            if (*it == &waiter) {
+                *it = waiter.next;
+                break;
+            }
+        }
+    }
+    iw_mutex_unlock(node->ni_lock);
+    iw_queue_close(waiter.signal);
+    iw_queue_destroy(waiter.signal);
+    return result;
+}
+
+uint16_t ygg_node_listener_port(const ygg_node *node, size_t index)
+{
+    if (node == NULL || index >= node->listener_count)
+        return 0;
+    return node->listeners[index].endpoint.port;
+}
+
+int ygg_node_debug_request(ygg_node *node, const uint8_t key[32], int kind,
+                           uint8_t *buf, size_t cap, size_t *len_out,
+                           uint64_t timeout_ms)
+{
+    dbg_waiter waiter;
+    uint8_t request[3];
+    int result = -1;
+    if (len_out != NULL)
+        *len_out = 0;
+    if (node == NULL || key == NULL || buf == NULL || cap == 0 ||
+        node->sessions == NULL)
+        return -1;
+    memset(&waiter, 0, sizeof waiter);
+    memcpy(waiter.key.b, key, sizeof waiter.key.b);
+    waiter.buf = buf;
+    waiter.cap = cap;
+    switch (kind) {
+    case 1:
+        request[2] = NODE_DEBUG_GETSELF_REQUEST;
+        waiter.dtype = NODE_DEBUG_GETSELF_RESPONSE;
+        break;
+    case 2:
+        request[2] = NODE_DEBUG_GETPEERS_REQUEST;
+        waiter.dtype = NODE_DEBUG_GETPEERS_RESPONSE;
+        break;
+    case 3:
+        request[2] = NODE_DEBUG_GETTREE_REQUEST;
+        waiter.dtype = NODE_DEBUG_GETTREE_RESPONSE;
+        break;
+    default:
+        return -1;
+    }
+    waiter.signal = iw_queue_create();
+    if (waiter.signal == NULL)
+        return -1;
+    iw_mutex_lock(node->ni_lock);
+    waiter.next = node->dbg_waiters;
+    node->dbg_waiters = &waiter;
+    iw_mutex_unlock(node->ni_lock);
+    request[0] = NODE_SESSION_PACKET_PROTO;
+    request[1] = NODE_PROTO_DEBUG;
+    if (iw_sessionconn_write_to(node->sessions, request, sizeof request,
+                                &waiter.key) != (int)sizeof request) {
+        result = -1;
+    } else {
+        iw_msg *m = iw_queue_pop_timeout(waiter.signal, timeout_ms);
+        if (m != NULL) {
+            iw_msg_free(m);
+            if (waiter.got) {
+                if (len_out != NULL)
+                    *len_out = waiter.len;
+                result = 0;
+            } else {
+                result = -1;
+            }
+        } else {
+            result = 1; /* timed out waiting for response */
+        }
+    }
+    iw_mutex_lock(node->ni_lock);
+    {
+        dbg_waiter **it;
+        for (it = &node->dbg_waiters; *it != NULL; it = &(*it)->next) {
             if (*it == &waiter) {
                 *it = waiter.next;
                 break;
@@ -1376,33 +2361,54 @@ static void *peer_worker(void *argument)
     /* Register the accepted link (uri = <scheme>://<remote-addr>, like Go). */
     {
         char uri[256];
-        const char *scheme = endpoint.use_tls ? "tls" : "tcp";
+        const char *scheme = "tcp";
         int is_v6 = 0;
         uint8_t addr[16];
         uint32_t scope = 0;
         uint16_t port = 0;
         uri[0] = '\0';
-        if (iw_tcp_conn_peer_addr6(raw != NULL ? raw : connection,
-                                   &is_v6, addr, &scope, &port) == 0) {
-            if (is_v6) {
-                struct sockaddr_in6 sa;
-                char host[80];
-                char service[16];
-                memset(&sa, 0, sizeof sa);
-                sa.sin6_family = AF_INET6;
-                sa.sin6_scope_id = scope;
-                memcpy(&sa.sin6_addr, addr, 16);
-                if (getnameinfo((struct sockaddr *)&sa, (socklen_t)sizeof sa,
-                                host, (socklen_t)sizeof host, service,
-                                (socklen_t)sizeof service,
-                                NI_NUMERICHOST | NI_NUMERICSERV) == 0)
-                    snprintf(uri, sizeof uri, "%s://[%s]:%u", scheme, host,
+        switch (endpoint.scheme) {
+        case YGG_LINK_TLS:  scheme = "tls"; break;
+        case YGG_LINK_WS:   scheme = "ws"; break;
+        case YGG_LINK_WSS:  scheme = "wss"; break;
+        case YGG_LINK_UNIX: scheme = "unix"; break;
+        default:            scheme = endpoint.use_tls ? "tls" : "tcp"; break;
+        }
+        if (endpoint.scheme == YGG_LINK_UNIX) {
+            /* Go reports incoming unix links as "unix://". */
+            snprintf(uri, sizeof uri, "unix://");
+        } else {
+            iw_conn *addr_source = raw != NULL ? raw : connection;
+            int got_addr = 0;
+            if (endpoint.scheme == YGG_LINK_WS ||
+                endpoint.scheme == YGG_LINK_WSS)
+                got_addr = ygg_ws_conn_peer_addr6(addr_source, &is_v6, addr,
+                                                  &scope, &port) == 0;
+            else
+                got_addr = iw_tcp_conn_peer_addr6(addr_source, &is_v6, addr,
+                                                  &scope, &port) == 0;
+            if (got_addr) {
+                if (is_v6) {
+                    struct sockaddr_in6 sa;
+                    char host[80];
+                    char service[16];
+                    memset(&sa, 0, sizeof sa);
+                    sa.sin6_family = AF_INET6;
+                    sa.sin6_scope_id = scope;
+                    memcpy(&sa.sin6_addr, addr, 16);
+                    if (getnameinfo((struct sockaddr *)&sa,
+                                    (socklen_t)sizeof sa, host,
+                                    (socklen_t)sizeof host, service,
+                                    (socklen_t)sizeof service,
+                                    NI_NUMERICHOST | NI_NUMERICSERV) == 0)
+                        snprintf(uri, sizeof uri, "%s://[%s]:%u", scheme, host,
+                                 (unsigned)port);
+                } else {
+                    snprintf(uri, sizeof uri, "%s://%u.%u.%u.%u:%u", scheme,
+                             (unsigned)addr[0], (unsigned)addr[1],
+                             (unsigned)addr[2], (unsigned)addr[3],
                              (unsigned)port);
-            } else {
-                snprintf(uri, sizeof uri, "%s://%u.%u.%u.%u:%u", scheme,
-                         (unsigned)addr[0], (unsigned)addr[1],
-                         (unsigned)addr[2], (unsigned)addr[3],
-                         (unsigned)port);
+                }
             }
         }
         /* 0.5.16: duplicate incoming connections to the same endpoint are
@@ -1538,6 +2544,223 @@ static void link_format_hostport(const peer_endpoint *endpoint, char *out,
              (unsigned)endpoint->port);
 }
 
+/* Wrap `connection` into a client-side TLS stream using the node TLS
+ * config and optional SNI. Consumes the raw connection on every path. */
+static int link_wrap_tls_client(ygg_node *owner, iw_conn *connection,
+                                const char *sni, iw_conn **out)
+{
+    ygg_tls *tls = NULL;
+    if (owner->tls_cfg == NULL) {
+        close_connection(connection);
+        return -1;
+    }
+    if (ygg_tls_start(connection, owner->tls_cfg, 1,
+                      (sni != NULL && sni[0] != '\0') ? sni : NULL,
+                      &tls) != 0)
+        return -1; /* ygg_tls_start destroyed the raw connection */
+    *out = ygg_tls_io(tls);
+    return *out != NULL ? 0 : -1;
+}
+
+/* Dial one outbound connection according to the endpoint scheme. On
+ * success fills *conn_out (TLS/WS/SOCKS layers already applied) and
+ * returns 0; on failure fills err_out with a Go-style message. */
+static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
+                          const char *sintf, iw_conn **conn_out,
+                          char *err_out, size_t errcap)
+{
+    struct iw_conn *raw = NULL;
+    iw_conn *connection = NULL;
+    char dial_err[224];
+    *conn_out = NULL;
+    if (err_out != NULL && errcap != 0)
+        err_out[0] = '\0';
+    dial_err[0] = '\0';
+
+    switch (endpoint->scheme) {
+    case YGG_LINK_UNIX: {
+        char uerr[192];
+        if (ygg_unix_connect(endpoint->unix_path, &connection, uerr,
+                             sizeof uerr) != 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap, "%s", uerr);
+            return -1;
+        }
+        *conn_out = connection;
+        return 0;
+    }
+    case YGG_LINK_SOCKS:
+    case YGG_LINK_SOCKSTLS: {
+        char target[300];
+        char serr[192];
+        if (endpoint->family == 0) {
+            /* try resolving the proxy host:port recorded in ws_host */
+            peer_endpoint resolved = *endpoint;
+            if (resolved.ws_host[0] != '\0') {
+                char hp[300];
+                snprintf(hp, sizeof hp, "%s", resolved.ws_host);
+                if (parse_host_port(hp, 1, &resolved))
+                    raw = NULL;
+            }
+            if (resolved.family == 0) {
+                if (err_out != NULL)
+                    snprintf(err_out, errcap, "no such host");
+                return -1;
+            }
+            if (endpoint_connect_bound(&resolved, &owner->stopping, sintf,
+                                       &connection, dial_err,
+                                       sizeof dial_err) != 0) {
+                if (err_out != NULL)
+                    snprintf(err_out, errcap, "%s",
+                             dial_err[0] != '\0' ? dial_err : "dial failed");
+                return -1;
+            }
+        } else if (endpoint_connect_bound(endpoint, &owner->stopping, sintf,
+                                          &connection, dial_err,
+                                          sizeof dial_err) != 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap, "%s",
+                         dial_err[0] != '\0' ? dial_err : "dial failed");
+            return -1;
+        }
+        (void)raw;
+        if (endpoint->target_host[0] != '\0' &&
+            strchr(endpoint->target_host, ':') != NULL &&
+            endpoint->target_port != 0)
+            snprintf(target, sizeof target, "[%s]:%u", endpoint->target_host,
+                     (unsigned)endpoint->target_port);
+        else if (endpoint->target_host[0] != '\0')
+            snprintf(target, sizeof target, "%s:%u", endpoint->target_host,
+                     (unsigned)endpoint->target_port);
+        else
+            target[0] = '\0';
+        if (ygg_socks5_client(connection,
+                              endpoint->proxy_user[0] != '\0'
+                                  ? endpoint->proxy_user : NULL,
+                              endpoint->proxy_pass[0] != '\0'
+                                  ? endpoint->proxy_pass : NULL,
+                              target, serr, sizeof serr) != 0) {
+            /* ygg_socks5_client destroys the stream on failure. */
+            if (err_out != NULL)
+                snprintf(err_out, errcap, "%s", serr);
+            return -1;
+        }
+        /* On success `connection` itself is the tunnelled stream. */
+        if (endpoint->scheme == YGG_LINK_SOCKSTLS) {
+            struct iw_conn *tls_conn = NULL;
+            if (link_wrap_tls_client(owner, connection,
+                                     endpoint->sni, &tls_conn) != 0) {
+                if (err_out != NULL)
+                    snprintf(err_out, errcap, "TLS handshake failed");
+                return -1;
+            }
+            connection = tls_conn;
+        }
+        *conn_out = connection;
+        return 0;
+    }
+    case YGG_LINK_WS:
+    case YGG_LINK_WSS: {
+        peer_endpoint resolved = *endpoint;
+        if (resolved.family == 0 && resolved.ws_host[0] != '\0') {
+            char hp[300];
+            snprintf(hp, sizeof hp, "%s", resolved.ws_host);
+            (void)parse_host_port(hp, 1, &resolved);
+        }
+        if (resolved.family == 0 && resolved.port == 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap,
+                         "address %s: missing port in address",
+                         endpoint->ws_host);
+            return -1;
+        }
+        if (resolved.family == 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap, "no such host");
+            return -1;
+        }
+        if (endpoint_connect_bound(&resolved, &owner->stopping, sintf,
+                                   &connection, dial_err,
+                                   sizeof dial_err) != 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap, "%s",
+                         dial_err[0] != '\0' ? dial_err : "dial failed");
+            return -1;
+        }
+        if (endpoint->scheme == YGG_LINK_WSS) {
+            struct iw_conn *tls_conn = NULL;
+            char sni[160];
+            snprintf(sni, sizeof sni, "%s",
+                     endpoint->sni[0] != '\0' ? endpoint->sni
+                                               : endpoint->ws_host);
+            {
+                char *colon = strrchr(sni, ':');
+                if (colon != NULL && strchr(sni, ':') == colon)
+                    *colon = '\0'; /* strip :port from SNI */
+            }
+            if (link_wrap_tls_client(owner, connection, sni, &tls_conn) != 0) {
+                if (err_out != NULL)
+                    snprintf(err_out, errcap, "TLS handshake failed");
+                return -1;
+            }
+            connection = tls_conn;
+        }
+        {
+            struct iw_conn *ws_conn = NULL;
+            if (ygg_ws_client(connection, endpoint->ws_host,
+                              endpoint->ws_path[0] != '\0' ? endpoint->ws_path
+                                                            : "/",
+                              &ws_conn) != 0) {
+                if (err_out != NULL)
+                    snprintf(err_out, errcap, "websocket handshake failed");
+                return -1;
+            }
+            connection = ws_conn;
+        }
+        *conn_out = connection;
+        return 0;
+    }
+    case YGG_LINK_QUIC:
+        /* Documented deviation: quic:// peers are accepted at addPeer but
+         * not dialable in this C port. */
+        if (err_out != NULL)
+            snprintf(err_out, errcap,
+                     "QUIC transport is not supported by this C port");
+        return -1;
+    default:
+        break;
+    }
+    /* tcp/tls */
+    if (endpoint_connect_bound(endpoint, &owner->stopping, sintf, &connection,
+                               dial_err, sizeof dial_err) != 0) {
+        if (err_out != NULL) {
+            char hostport[80];
+            const char *reason = dial_err[0] != '\0' ? dial_err : "connect failed";
+            char reason_low[192];
+            /* Go: dial tcp 127.0.0.1:1: connect: connection refused */
+            snprintf(reason_low, sizeof reason_low, "%s", reason);
+            if (reason_low[0] >= 'A' && reason_low[0] <= 'Z')
+                reason_low[0] = (char)(reason_low[0] - 'A' + 'a');
+            link_format_hostport(endpoint, hostport, sizeof hostport);
+            snprintf(err_out, errcap, "dial %s %s: %s",
+                     endpoint->use_tls ? "tls" : "tcp", hostport, reason_low);
+        }
+        return -1;
+    }
+    if (endpoint->use_tls) {
+        struct iw_conn *tls_conn = NULL;
+        if (link_wrap_tls_client(owner, connection, endpoint->sni,
+                                 &tls_conn) != 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap, "TLS handshake failed");
+            return -1;
+        }
+        connection = tls_conn;
+    }
+    *conn_out = connection;
+    return 0;
+}
+
 static void *dial_record_worker(void *argument)
 {
     link_record *rec = (link_record *)argument;
@@ -1560,20 +2783,20 @@ static void *dial_record_worker(void *argument)
             wait_before_retry_link(rec, 20000u);
             continue;
         }
-        if (endpoint_connect(&endpoint, &owner->stopping, &connection) != 0) {
-            snprintf(message, sizeof message,
-                     "dial %s %s: connect failed",
-                     endpoint.use_tls ? "tls" : "tcp", hostport);
-            link_set_error(rec, message);
-            fprintf(stderr, "peer %s connect failed: %s\n",
-                    endpoint.use_tls ? "TLS" : "TCP", hostport);
-        } else if (endpoint.use_tls &&
-                   !connection_start_tls(owner, connection, 1, &endpoint,
-                                         &connection)) {
-            snprintf(message, sizeof message,
-                     "dial tls %s: TLS handshake failed", hostport);
-            link_set_error(rec, message);
-            fprintf(stderr, "peer TLS handshake failed: %s\n", hostport);
+        {
+            char dial_error[224];
+            dial_error[0] = '\0';
+            if (link_dial_once(owner, &endpoint, rec->sintf, &connection,
+                               dial_error, sizeof dial_error) != 0) {
+                snprintf(message, sizeof message, "%s",
+                         dial_error[0] != '\0' ? dial_error : "connect failed");
+                link_set_error(rec, message);
+                fprintf(stderr, "peer %s connect failed: %s\n",
+                        rec->uri, message);
+            }
+        }
+        if (connection == NULL) {
+            /* dial failed — fall through to backoff below */
         } else if (owner->stopping) {
             close_connection(connection);
             break;
@@ -1645,11 +2868,27 @@ static void *listener_worker(void *argument)
     ygg_node *owner = listener->owner;
     while (!owner->stopping) {
         iw_conn *connection = NULL;
-        if (iw_tcp_accept(listener->socket, &connection) != 0) {
-            if (owner->stopping)
+        if (listener->kind == 1) {
+            /* ws:// listener: the accept call performs the HTTP upgrade */
+            int r = ygg_ws_listener_accept(listener->ws, &connection, 200);
+            if (r < 0)
+                break;   /* listener closed */
+            if (r == 0)
+                continue; /* timeout — re-check stopping */
+        } else if (listener->kind == 2) {
+            int r = ygg_unix_listener_accept(listener->unix_l, &connection,
+                                             200);
+            if (r < 0)
                 break;
-            iw_sleep_ms(50);
-            continue;
+            if (r == 0)
+                continue;
+        } else {
+            if (iw_tcp_accept(listener->socket, &connection) != 0) {
+                if (owner->stopping)
+                    break;
+                iw_sleep_ms(50);
+                continue;
+            }
         }
         if (owner->stopping) {
             close_connection(connection);
@@ -1683,7 +2922,8 @@ static void wake_listeners(ygg_node *owner)
         node_listener *listener = &owner->listeners[i];
         peer_endpoint wake = listener->endpoint;
         iw_conn *connection = NULL;
-        if (listener->socket == NULL || listener->endpoint.port == 0)
+        if (listener->kind != 0 || listener->socket == NULL ||
+            listener->endpoint.port == 0)
             continue;
         if (wake.family == 6) {
             static const uint8_t loop6[16] = {
@@ -1703,6 +2943,18 @@ static void wake_listeners(ygg_node *owner)
     }
 }
 
+/* POSIX: writing to a socket the peer already closed must fail with
+ * EPIPE, never kill the process. The Go runtime ignores SIGPIPE for
+ * network fds; on Windows there is no SIGPIPE at all. Without this,
+ * np_writer/tls close_notify during node shutdown terminates the whole
+ * process on Linux (observed as RC=141 in test_ygg_link_peering). */
+static void node_ignore_sigpipe(void)
+{
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
 ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                                 ygg_node_error *error)
 {
@@ -1710,6 +2962,7 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
     size_t i;
     uint64_t packet_mtu;
 
+    node_ignore_sigpipe();
     if (config == NULL || node_out == NULL) {
         set_error(error, "node", "invalid node creation arguments");
         return YGG_NODE_ERR_ARGUMENT;
@@ -1807,6 +3060,12 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
         for (i = 0; i < config->peers.count; i++, peer_index++) {
             link_record *rec = link_add(owner, config->peers.items[i], NULL,
                                         0, 1);
+            if (rec != NULL) {
+                char stripped[256];
+                uri_strip_query(config->peers.items[i], stripped,
+                                sizeof stripped);
+                snprintf(rec->uri, sizeof rec->uri, "%s", stripped);
+            }
             if (rec == NULL) {
                 set_error(error, "Peers", "out of memory for link registry");
                 goto fail;
@@ -1835,10 +3094,26 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
     }
     for (i = 0; i < owner->listener_count; i++) {
         peer_endpoint parsed;
-        if (!parse_peer_uri(config->listen.items[i], 1, &parsed)) {
-            set_error(error, "Listen", "unsupported Listen entry; expected "
-                      "tcp://HOST:PORT or tls://HOST:PORT");
+        char lerr[160];
+        uri_parse_result lpr = parse_peer_uri_ex(config->listen.items[i], 1,
+                                                 1, &parsed, NULL, 0, lerr,
+                                                 sizeof lerr);
+        if (lpr != URI_OK) {
+            if (lpr == URI_ERR_PARSE)
+                set_error(error, "Listen",
+                          "unable to parse listen URI");
+            else
+                set_error(error, "Listen", lerr);
             goto fail;
+        }
+        if (parsed.scheme == YGG_LINK_WS ||
+            parsed.scheme == YGG_LINK_UNIX) {
+            owner->listeners[i].kind =
+                parsed.scheme == YGG_LINK_WS ? 1 : 2;
+            if (parsed.scheme == YGG_LINK_UNIX)
+                snprintf(owner->listeners[i].unix_path,
+                         sizeof owner->listeners[i].unix_path, "%s",
+                         parsed.unix_path);
         }
         owner->listeners[i].owner = owner;
         owner->listeners[i].endpoint = parsed;
@@ -1984,6 +3259,57 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
     }
     for (i = 0; i < node->listener_count; i++) {
         node_listener *listener = &node->listeners[i];
+        if (listener->kind == 1) {
+            /* ws:// listener */
+            int lrc;
+            const char *origin_ptrs[4];
+            size_t oi;
+            for (oi = 0; oi < listener->endpoint.ws_origin_count && oi < 4;
+                 oi++)
+                origin_ptrs[oi] = listener->endpoint.ws_origins[oi];
+            if (listener->endpoint.family == 6)
+                lrc = ygg_ws_listen6(listener->endpoint.ipv6_addr,
+                                     listener->endpoint.scope_id,
+                                     listener->endpoint.port,
+                                     origin_ptrs,
+                                     listener->endpoint.ws_origin_count,
+                                     &listener->ws);
+            else
+                lrc = ygg_ws_listen(listener->endpoint.ipv4_host_order,
+                                    listener->endpoint.port,
+                                    origin_ptrs,
+                                    listener->endpoint.ws_origin_count,
+                                    &listener->ws);
+            if (lrc != 0) {
+                set_error(error, "Listen",
+                          "could not start configured WS peer listener");
+                return YGG_NODE_ERR_RUNTIME;
+            }
+            listener->endpoint.port = ygg_ws_listener_port(listener->ws);
+            if (listener->endpoint.port == 0 ||
+                !start_worker(node, listener_worker, listener,
+                              WORKER_LISTENER)) {
+                set_error(error, "Listen",
+                          "could not start WS peer accept worker");
+                return YGG_NODE_ERR_RUNTIME;
+            }
+            continue;
+        }
+        if (listener->kind == 2) {
+            char uerr[192];
+            if (ygg_unix_listen(listener->unix_path, &listener->unix_l,
+                                uerr, sizeof uerr) != 0) {
+                set_error(error, "Listen", uerr);
+                return YGG_NODE_ERR_RUNTIME;
+            }
+            if (!start_worker(node, listener_worker, listener,
+                              WORKER_LISTENER)) {
+                set_error(error, "Listen",
+                          "could not start unix peer accept worker");
+                return YGG_NODE_ERR_RUNTIME;
+            }
+            continue;
+        }
         if (endpoint_listen(&listener->endpoint, &listener->socket) != 0) {
             set_error(error, "Listen",
                       "could not start configured TCP peer listener");
@@ -2046,6 +3372,14 @@ ygg_node_result ygg_node_stop(ygg_node *node)
         if (node->listeners[i].socket != NULL) {
             iw_tcp_listener_close(node->listeners[i].socket);
             node->listeners[i].socket = NULL;
+        }
+        if (node->listeners[i].ws != NULL) {
+            ygg_ws_listener_close(node->listeners[i].ws);
+            node->listeners[i].ws = NULL;
+        }
+        if (node->listeners[i].unix_l != NULL) {
+            ygg_unix_listener_close(node->listeners[i].unix_l);
+            node->listeners[i].unix_l = NULL;
         }
     }
     /* Closing PacketConn terminates active Ironwood streams. Outbound workers
@@ -2361,7 +3695,7 @@ struct iw_sessionconn *ygg_node_sessions(ygg_node *node)
 
 int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
                          uint8_t priority, const uint8_t *password,
-                         size_t password_length)
+                         size_t password_length, int use_tls)
 {
     peer_endpoint endpoint;
     if (node == NULL || connection == NULL || node->stopping) {
@@ -2371,6 +3705,8 @@ int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
     }
     memset(&endpoint, 0, sizeof endpoint);
     endpoint.priority = priority;
+    endpoint.use_tls = use_tls;
+    endpoint.scheme = use_tls ? YGG_LINK_TLS : YGG_LINK_TCP;
     if (password != NULL && password_length > 0) {
         if (password_length > sizeof endpoint.password)
             password_length = sizeof endpoint.password;
@@ -2380,20 +3716,58 @@ int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
     return start_peer_connection(node, connection, &endpoint);
 }
 
+/* Strip the query from a peering URI for link-registry keys and
+ * getPeers "remote" output (Go urlForLinkInfo: RawQuery removed,
+ * fragment kept). Result is always NUL-terminated. */
+static void uri_strip_query(const char *uri, char *out, size_t cap)
+{
+    const char *q = strchr(uri, '?');
+    const char *h = strchr(uri, '#');
+    size_t n;
+    if (q != NULL && (h == NULL || q < h))
+        n = (size_t)(q - uri);
+    else
+        n = strlen(uri);
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, uri, n);
+    out[n] = '\0';
+}
+
 ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
                                   const char *sintf, ygg_node_error *error)
 {
     link_record *rec;
     peer_endpoint parsed;
-    int has_endpoint;
+    char stripped[256];
+    char perr[192];
+    uri_parse_result pr;
     if (node == NULL || uri == NULL) {
         set_error(error, "uri", "invalid arguments");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    memset(&parsed, 0, sizeof parsed);
+    pr = parse_peer_uri_ex(uri, 0, 0, &parsed, stripped, sizeof stripped,
+                           perr, sizeof perr);
+    if (pr != URI_OK) {
+        /* Live-probed Go 0.5.15 contract:
+         *   "unable to parse peering URI: parse \"...\": <url error>"
+         *   "link schema unknown" / "pinned public key is invalid" / ... */
+        if (pr == URI_ERR_PARSE) {
+            char full[320];
+            snprintf(full, sizeof full,
+                     "unable to parse peering URI: parse \"%s\": %s",
+                     uri, perr);
+            set_error(error, "uri", full);
+        } else {
+            set_error(error, "uri", perr);
+        }
         return YGG_NODE_ERR_ARGUMENT;
     }
     iw_mutex_lock(node->links_lock);
     for (rec = node->links; rec != NULL; rec = rec->next) {
         if (rec->configured && !rec->inbound && !rec->removed &&
-            strcmp(rec->uri, uri) == 0 &&
+            strcmp(rec->uri, stripped) == 0 &&
             strcmp(rec->sintf, sintf != NULL ? sintf : "") == 0) {
             /* 0.5.16: already configured — kick the existing link for an
              * immediate retry instead of adding a duplicate, and report
@@ -2405,21 +3779,14 @@ ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
         }
     }
     iw_mutex_unlock(node->links_lock);
-    has_endpoint = parse_peer_uri(uri, 0, &parsed);
-    if (!has_endpoint) {
-        /* 0.5.16 (a4dcd44): reject invalid peering URIs — including a
-         * pinned key of the wrong length — instead of accepting a dead
-         * link entry. */
-        set_error(error, "uri",
-                  "invalid peering URI (bad host/port or pinned public key)");
-        return YGG_NODE_ERR_ARGUMENT;
-    }
-    rec = link_add(node, uri, sintf, 0, 1);
+    rec = link_add(node, stripped, sintf, 0, 1);
     if (rec == NULL) {
         set_error(error, "uri", "out of memory for peer link");
         return YGG_NODE_ERR_NOMEM;
     }
     rec->endpoint = parsed;
+    /* Go accepts every parseable URI; unreachable targets surface their
+     * Go-style dial error via getPeers last_error instead. */
     rec->has_endpoint = 1;
     if (node->packetconn != NULL &&
         !iw_packetconn_is_closed(node->packetconn)) {
@@ -2436,14 +3803,38 @@ ygg_node_result ygg_node_remove_peer(ygg_node *node, const char *uri,
 {
     link_record *rec;
     const char *want_sintf = sintf != NULL ? sintf : "";
+    char stripped[256];
+    char perr[192];
+    peer_endpoint scratch;
     if (node == NULL || uri == NULL) {
         set_error(error, "uri", "invalid arguments");
         return YGG_NODE_ERR_ARGUMENT;
     }
+    /* Go removePeer parses the URI first ("unable to parse peering URI:
+     * ..."), then matches on the query-stripped form. */
+    memset(&scratch, 0, sizeof scratch);
+    {
+        uri_parse_result pr = parse_peer_uri_ex(uri, 0, 0, &scratch, stripped,
+                                                sizeof stripped, perr,
+                                                sizeof perr);
+        if (pr == URI_ERR_PARSE) {
+            /* Go admin removePeerHandler: url.Parse failure. */
+            char full[300];
+            snprintf(full, sizeof full,
+                     "unable to parse peering URI: parse \"%s\": %s",
+                     uri, perr);
+            set_error(error, "uri", full);
+            return YGG_NODE_ERR_ARGUMENT;
+        }
+        if (pr == URI_ERR_LINK)
+            /* url.Parse succeeded (e.g. unknown scheme); Go then looks in
+             * the link registry and reports "peer is not configured". */
+            uri_strip_query(uri, stripped, sizeof stripped);
+    }
     iw_mutex_lock(node->links_lock);
     for (rec = node->links; rec != NULL; rec = rec->next) {
         if (rec->configured && !rec->inbound && !rec->removed &&
-            strcmp(rec->uri, uri) == 0 &&
+            strcmp(rec->uri, stripped) == 0 &&
             strcmp(rec->sintf, want_sintf) == 0)
             break;
     }

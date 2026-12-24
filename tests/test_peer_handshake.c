@@ -130,9 +130,128 @@ static void test_handshake(void)
     CHECK("password mismatch rejected", ra == YGG_PEER_HANDSHAKE_ERR_SIGNATURE &&
           rb == YGG_PEER_HANDSHAKE_ERR_SIGNATURE);
 }
+/* D1: every negative handshake case as its own check — corrupted preamble,
+ * corrupted length field, corrupted signature, corrupted key field, wrong
+ * password, truncated input, empty input, over-long length declaration,
+ * wrong protocol version, argument guards. */
+static void test_handshake_negatives(void)
+{
+    uint8_t seed[32], packet[256], scratch[256];
+    size_t n = 0, i;
+    iw_crypto a; ygg_peer_metadata remote;
+    const uint8_t pw[] = "peer-secret";
+    const uint8_t *wrong_pw = (const uint8_t *)"not-the-secret";
+    for (i = 0; i < 32; i++) seed[i] = (uint8_t)(i + 7);
+    CHECK("D1 derive key", iw_crypto_from_seed(&a, seed) == 0);
+    CHECK("D1 encode baseline", ygg_peer_metadata_encode(a.privateKey.b, 9,
+          pw, sizeof pw - 1, packet, sizeof packet, &n) == 0 && n == 123);
+    CHECK("D1 baseline decodes", ygg_peer_metadata_decode(packet, n, pw,
+          sizeof pw - 1, &remote) == 0);
+
+    /* corrupted preamble */
+    memcpy(scratch, packet, n); scratch[0] ^= 0x01u;
+    CHECK("D1 corrupted preamble (meta->neta) rejected",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_MALFORMED);
+    memcpy(scratch, packet, n); scratch[3] ^= 0xFFu;
+    CHECK("D1 corrupted preamble last byte rejected",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_MALFORMED);
+
+    /* corrupted length field */
+    memcpy(scratch, packet, n); scratch[5] ^= 0x01u;
+    CHECK("D1 corrupted length field rejected",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_MALFORMED);
+    memcpy(scratch, packet, n); scratch[4] = 0xFFu; scratch[5] = 0xFFu;
+    CHECK("D1 over-long length declaration rejected",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_MALFORMED);
+    memcpy(scratch, packet, n); scratch[4] = 0; scratch[5] = 0;
+    CHECK("D1 zero length field rejected",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_MALFORMED);
+
+    /* corrupted signature */
+    memcpy(scratch, packet, n); scratch[n - 1] ^= 0x01u;
+    CHECK("D1 corrupted signature (last byte) rejected",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_SIGNATURE);
+    memcpy(scratch, packet, n); scratch[n - 64] ^= 0x80u;
+    CHECK("D1 corrupted signature (first byte) rejected",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_SIGNATURE);
+
+    /* corrupted key field inside the signed metadata */
+    memcpy(scratch, packet, n); scratch[22] ^= 0x01u; /* key value[0] */
+    CHECK("D1 corrupted public key field rejected",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_SIGNATURE);
+
+    /* wrong protocol version: the Go decoder itself does not sign the
+     * version TLVs (signature covers blake2b512(publicKey) only), but
+     * meta.check() then rejects any version mismatch with "remote node
+     * incompatible version". The C decoder reports the same rejection as
+     * YGG_PEER_HANDSHAKE_ERR_VERSION. */
+    memcpy(scratch, packet, n); scratch[16] ^= 0x01u; /* minor version */
+    CHECK("D1 wrong minor version rejected (Go meta.check parity)",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_VERSION);
+    memcpy(scratch, packet, n); scratch[11] ^= 0x01u; /* major version */
+    CHECK("D1 wrong major version rejected (Go meta.check parity)",
+          ygg_peer_metadata_decode(scratch, n, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_VERSION);
+
+    /* wrong passwords */
+    CHECK("D1 wrong password rejected",
+          ygg_peer_metadata_decode(packet, n, wrong_pw, 14, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_SIGNATURE);
+    CHECK("D1 empty password against signed-with-password rejected",
+          ygg_peer_metadata_decode(packet, n, NULL, 0, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_SIGNATURE);
+
+    /* truncation */
+    CHECK("D1 truncated by one byte rejected",
+          ygg_peer_metadata_decode(packet, n - 1, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_MALFORMED);
+    CHECK("D1 truncated mid-preamble rejected",
+          ygg_peer_metadata_decode(packet, 3, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_MALFORMED);
+    CHECK("D1 empty input rejected",
+          ygg_peer_metadata_decode(packet, 0, pw, sizeof pw - 1, &remote)
+              == YGG_PEER_HANDSHAKE_ERR_MALFORMED);
+
+    /* argument guards */
+    CHECK("D1 NULL output rejected",
+          ygg_peer_metadata_encode(a.privateKey.b, 0, pw, sizeof pw - 1,
+                                   NULL, 0, &n) == YGG_PEER_HANDSHAKE_ERR_ARGUMENT);
+    CHECK("D1 short output buffer rejected",
+          ygg_peer_metadata_encode(a.privateKey.b, 0, pw, sizeof pw - 1,
+                                   scratch, 122, &n) == YGG_PEER_HANDSHAKE_ERR_ARGUMENT);
+    CHECK("D1 over-long password rejected",
+          ygg_peer_metadata_encode(a.privateKey.b, 0, pw, 65, scratch,
+                                   sizeof scratch, &n) == YGG_PEER_HANDSHAKE_ERR_ARGUMENT);
+    CHECK("D1 NULL metadata out rejected",
+          ygg_peer_metadata_decode(packet, n, pw, sizeof pw - 1, NULL)
+              == YGG_PEER_HANDSHAKE_ERR_ARGUMENT);
+
+    /* zero-password metadata still verifies against zero password */
+    {
+        uint8_t zero_packet[256]; size_t zn = 0;
+        CHECK("D1 encode with empty password",
+              ygg_peer_metadata_encode(a.privateKey.b, 1, NULL, 0, zero_packet,
+                                       sizeof zero_packet, &zn) == 0 && zn == 123);
+        CHECK("D1 decode with empty password",
+              ygg_peer_metadata_decode(zero_packet, zn, NULL, 0, &remote) == 0);
+        CHECK("D1 non-empty password against empty-password metadata rejected",
+              ygg_peer_metadata_decode(zero_packet, zn, pw, sizeof pw - 1,
+                                       &remote) == YGG_PEER_HANDSHAKE_ERR_SIGNATURE);
+    }
+}
+
 int main(void)
 {
-    test_blake2b(); test_handshake();
+    test_blake2b(); test_handshake(); test_handshake_negatives();
     if (failures) { fprintf(stderr, "%u/%u peer-handshake checks failed\n", failures, checks); return 1; }
     printf("%u peer-handshake checks passed\n", checks); return 0;
 }

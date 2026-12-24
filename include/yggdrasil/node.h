@@ -35,6 +35,18 @@ typedef struct ygg_node_error {
 typedef void (*ygg_node_path_notify_fn)(void *context, const uint8_t key[32],
                                         int newly_added);
 
+/* Peering URI schemes (Go contract Я-2.2.3). */
+typedef enum ygg_link_scheme {
+    YGG_LINK_TCP = 0,
+    YGG_LINK_TLS,
+    YGG_LINK_UNIX,
+    YGG_LINK_SOCKS,
+    YGG_LINK_SOCKSTLS,
+    YGG_LINK_WS,
+    YGG_LINK_WSS,
+    YGG_LINK_QUIC   /* accepted at addPeer; dialing is a documented deviation */
+} ygg_link_scheme;
+
 /* config is borrowed and must stay valid until ygg_node_destroy. */
 ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                                 ygg_node_error *error);
@@ -107,7 +119,7 @@ int ygg_node_nodeinfo_request(ygg_node *node, const uint8_t key[32],
  * already closed the connection). */
 int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
                          uint8_t priority, const uint8_t *password,
-                         size_t password_length);
+                         size_t password_length, int use_tls);
 
 /* Runtime peer management (admin addPeer/removePeer). uri is the peering
  * URI text ("tcp://HOST:PORT[?options]", also "[v6addr%zone]:PORT").
@@ -134,6 +146,19 @@ typedef struct ygg_link_info {
 void ygg_node_enum_links(ygg_node *node,
                          void (*fn)(void *ctx, const ygg_link_info *info),
                          void *ctx);
+
+/* Bound port of the configured listener at `index` (0 when that listener
+ * is not running or is a unix:// listener). C-runtime helper. */
+uint16_t ygg_node_listener_port(const ygg_node *node, size_t index);
+
+/* Remote debug protocol behind the admin debug_remoteGetSelf/Peers/Tree
+ * commands (Go core/proto.go). kind: 1 = getSelf, 2 = getPeers, 3 = getTree.
+ * On success the raw response payload (Go wire format: JSON for getSelf,
+ * concatenated 32-byte keys for getPeers/getTree) is copied into buf and
+ * *len_out set. Returns 0 ok, 1 timeout, -1 error. */
+int ygg_node_debug_request(ygg_node *node, const uint8_t key[32], int kind,
+                           uint8_t *buf, size_t cap, size_t *len_out,
+                           uint64_t timeout_ms);
 
 /* 0.5.16 (SetPeersCallback): invoked with the current count of connected
  * peers (link handshake completed, ironwood session registered) whenever

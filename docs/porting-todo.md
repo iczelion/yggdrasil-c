@@ -68,26 +68,34 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
 - [x] **B6. link TCP + URI** (Я-2.2.1–2.2.5, частично): TCP-транспорт +
   URI-параметры `key=HEX&priority=N&password=TEXT&maxbackoff=4m` (help
   yggdrasil-c/yggstack-c; `#<64-hex>` = C-pin-расширение).
-- [~] **B7. TLS/UNIX/SOCKS/QUIC/WS/WSS** (Я-2.2): **TLS 1.3 ГОТОВ
-  (`66d0d18`)** — собственный стек (X25519/Ed25519/ChaCha20-Poly1305/AES-GCM,
-  HRR, KeyUpdate; 123 проверки test_link_tls) + схема `tls://` (+`?sni=`) в
-  node.c (dial/accept-обёртка, getPeers) + node-level харнес
-  test_link_peering (tcp://, tls://, scheme-guard; 5/5). Осталось:
-  UNIX/SOCKS/QUIC/WS/WSS-транспорты (+ свои харнесы), multicast-автодозвон
-  `tls://` (сейчас `tcp://` — отклонение), SNI-конфиг Go-совместимо.
-  Ранее: отсутствуют (проба
-  `quic/websocket/wintun/tap-win` по src — 0 совпадений). Это гэп 5:
-  TLS+SNI, остальные носители, per-interface binding (sintf/InterfacePeers).
+- [x] **B7. TLS/UNIX/SOCKS/QUIC/WS/WSS** (Я-2.2): **ЗАКРЫТО 2026-12-23.**
+  TLS 1.3 (`66d0d18`, 123 проверки test_link_tls) + `tls://` с `?sni=`
+  (SNI по умолчанию из hostname, как Go 0.5.16). Все носители в
+  `linkproto.c`+`node.c`: tcp/tls/unix/socks/sockstls/ws (клиент и
+  listener); listener-отказы socks/sockstls/wss — Go-дословно
+  («SOCKS listener not supported», «WSS listener not supported, use WS
+  listener behind reverse proxy instead», «link schema unknown»).
+  Multicast: автодозвон И per-interface listener на `tls://` (Go 0.5.15
+  multicast-паритет). Per-interface binding `?sintf=`/InterfacePeers
+  («interface "name" not found»). Evidence: `test_linkproto` 38/38,
+  `test_link_peering` 19/19, `test_peer_uri` 57/57 (живые ws:// и unix://
+  лупбеки, up:true с обеих сторон). Девиация (задокументирована в
+  peer-transport-compatibility.md): `quic://` принимается addPeer, но
+  dial/listen отвечают «QUIC transport is not supported by this C port»
+  (в 0.5.16 QUIC есть).
 - [x] **B8. handshake** (Я-2.3): `peer_handshake.c:22` — `total = 123u`,
   преамбула "meta" + TLV + подпись BLAKE2b-512(password)/Ed25519; ошибки
   malformed. Tests: `test_peer_handshake.c` + live-интероп с Go.
-- [~] **B9. admin-протокол** (Я-2.5): 11 команд (addpeer,
-  getmulticastinterfaces, getnodeinfo, getpaths, getpeers, getself,
-  getsessions, gettree, gettun, list, removepeer) — все описания/fields
-  совпадают с Go; имена принимаются **регистронезависимо** (`find_command`
-  делает tolower) → camelCase Go-клиентов работает. Отклонение: `list`
-  отдаёт имена в нижнем регистре (Go — camelCase). Удалённые debug-команды
-  (debugGetSelf/Peers/Tree из core/proto.go) — не реализованы.
+- [x] **B9. admin-протокол** (Я-2.5): **ЗАКРЫТО 2026-12-23.** 11 команд
+  (addpeer, getmulticastinterfaces, getnodeinfo, getpaths, getpeers,
+  getself, getsessions, gettree, gettun, list, removepeer) + три
+  debug-команды `debug_remotegetself`/`debug_remotegetpeers`/
+  `debug_remotegettree` (wire `[2][255][dType][payload]`, dType 1/3/5 →
+  2/4/6, ответ `{"<ipv6>": msg}`, Go-дословные ошибки hex/длины/timeout;
+  live-интероп C↔Go в обе стороны). Имена регистронезависимы. Прежнее
+  «отклонение: list в нижнем регистре» — ЛОЖНОЕ: живая проба Go-эталона
+  2026-12-23 показала, что Go 0.5.15/0.5.16 сам отдаёт list в нижнем
+  регистре — наш C совпадает.
 - [x] **B10. address/ipv6rwc** (Я-2.7): `addr.c:42,92` — префикс `0x02`
   (200::/7), AddrForKey/GetKey(partial)/IsValid; `netif.c` + `keystore.c` —
   keystore-таблица, pending-очередь до lookup, MTU. Tests: `test_addr.c`,
@@ -139,19 +147,46 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
   tcp_forward/udp_forward (MTU, 8192-байтовая датаграмма в интеропе).
 - [x] **C5. CLI/UDPSession** (С-2.2.5): флаги совпадают; UDP-флоу учится из
   первой датаграммы, GC 60s (udp_forward.c).
-- [ ] **C6. Multi-hop SOCKS5 в реальной сети** (остаток гэпа 2): локально
-  покрыто `interop_cnode_udp_forward.py`; нужен XP-прогон через публичные
-  пиры (по образцу `tests/interop_xp_service_forward.bat`).
+- [x] **C6. Multi-hop SOCKS5 в реальной сети** (остаток гэпа 2) —
+  **ЗАКРЫТО 2026-12-24:** новый live-тест `tests/interop_xp_socks5_multihop.bat`
+  (+ `tests/socks5get.c` — минимальный SOCKS5 CONNECT-клиент, и
+  `tests/interop_xp_socks5_multihop_conf.pl` — патч конфига под публичные
+  пиры). Эфемерная C-нода на XP пирится ТОЛЬКО с публичными пирами
+  (waw01/sunsung/box.paulll.cc, без LAN-связи с демоном, multicast выключен,
+  IfName none), SOCKS5 CONNECT через неё к `-remote-tcp`-сервису демона
+  `[200:122f:5d33:15ac:8b84:d392:edf9:3522]:2222` — маршрут multi-hop через
+  публичную сеть. Прогон 2026-12-24: `==OK=10 of 10==`, баннер
+  `SSH-2.0-OpenSSH_7.3` на каждой пробе, `RN-TEST-PASS`
+  (log: C:\yggtemp\b48.log). Попутно восстановлен service-forward службы
+  yggstackd на XP (перезапущена с `-remote-tcp 2222:127.0.0.1:22`, как в
+  `interop_xp_service_forward.bat`). Локально по-прежнему покрыто
+  `interop_cnode_udp_forward.py`.
 
 ## D. Тесты поверх fixtures (гэп 6)
 
-- [ ] **D1. Отрицательные кейсы handshake**: частично (malformed в
-  `test_peer_handshake.c`); расширить: битая преамбула, длина, подпись,
-  неверный пароль — каждый как отдельный кейс.
-- [ ] **D2. URI-тесты**: все query-параметры (key/priority/password/
-  maxbackoff) + невалидные значения + `#<64-hex>`-пин.
-- [ ] **D3. HJSON-конформность**: дельта-фикстуры против поведения
-  hjson-go/v4 (кроме `tests/fixtures/genconf-0.5.15.hjson`).
+- [x] **D1. Отрицательные кейсы handshake** — **ЗАКРЫТО 2026-12-23:**
+  `test_peer_handshake.c` расширен до 49 проверок: битая преамбула ×2,
+  битая/over-long/zero длина, битая подпись ×2, битое поле ключа,
+  неверный пароль ×2, усечения ×3, argument guards, неверные
+  major/minor версии (Go meta.check паритет: «remote node incompatible
+  version»; подпись НЕ покрывает версию — сверено с version.go).
+- [x] **D2. URI-тесты** — **ЗАКРЫТО 2026-12-23:** `tests/test_peer_uri.c`
+  57/57: Go-дословные ошибки addPeer/removePeer, принятие Go-эквивалентных
+  URI (tcp://, :1, example, порт 99999, userinfo, unix://, ws/wss/socks/quic
+  схемы, все query-опции, #<64-hex> C-пин), дедуп по query-stripped URI
+  (фрагмент — часть ключа, как Go urlForLinkInfo), removePeer «peer is not
+  configured», listen-контракты, живые ws:// и unix:// лупбеки, sintf
+  «interface %q not found». Попутно исправлено: фрагмент не-64-hex теперь
+  принимается как в Go (игнорируется, хранится в URI).
+- [x] **D3. HJSON-конформность** — **ЗАКРЫТО 2026-12-23:**
+  `tests/fixtures/hjson/` — 21 фикстура + эталонные `*.expected.json`,
+  сгенерированные hjson-go/v4 (парсер yggdrasil-go; в 0.5.16 закреплён
+  v4.7.1): Unmarshal → encoding/json Marshal. `test_hjson_conformance.c`
+  105/105 байт-в-байт. Попутно исправлено под Go: дубли ключей в рендере
+  JSON — last-wins (AST хранит все, object_get возвращает последний),
+  принятие корневого массива и корневых скаляров, рендер чисел
+  байт-в-байт как Go encoding/json float64 (кратчайшая форма, 'f'/'e',
+  -0, субнормали; массовая фикстура 218 чисел).
 
 ## E. Контроль качества
 
@@ -163,11 +198,15 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
   (2/53 в одном прогоне, стабильно 51/51 одиночно). Наблюдать.
 
 ---
-Итого сверки (обновлено 2026-12-23): **[x] 24, [~] 4, [ ] 7**.
-Следующие пункты для работы: B7 (гэп 5: UNIX/SOCKS/QUIC/WS-носители +
-multicast-автодозвон tls:// + per-interface binding), C6 (гэп 2 остаток),
-D1–D3 (гэп 6). Опционально: A12 (signed), B9 отклонения (camelCase list,
-debug-команды).
+Итого сверки (обновлено 2026-12-24, после закрытия C6):
+**[x] 30, [~] 3, [ ] 1**.
+Остатки: A12 (signed, опционально — в yggdrasil не используется);
+наблюдаемые
+девиации: B4 (фиксированная таблица команд вместо динамической
+регистрации — на wire не влияет), C1 (свой TCP вместо gVisor —
+осознанная, постоянная), E3 (наблюдение за флаками test_admin).
+Единственная транспортная девиация: quic:// (в 0.5.16 есть, у нас
+Go-дословный отказ, задокументировано).
 
 ---
 

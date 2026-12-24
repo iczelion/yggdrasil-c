@@ -1,6 +1,7 @@
 /* JSON utilities: scanner (Go-style errors), writer, DOM serializer. */
 #include "yggdrasil/json.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -757,6 +758,157 @@ static int key_ref_cmp(const void *a, const void *b)
     return strcmp(x->m->key, y->m->key);
 }
 
+/* Render a number literal exactly like Go's encoding/json floatEncoder does
+ * for an interface{} decoded value (hjson-go decodes all numbers to float64
+ * and json.Marshal prints the shortest form: 'f' notation for
+ * 1e-6 <= |f| < 1e21, otherwise 'e' notation with a cleaned-up exponent).
+ * Falls back to the verbatim literal when the text is not a valid double. */
+static void write_number_go(ygg_json_writer *w, const char *text, size_t len)
+{
+    char lit[64];
+    char digits[32];
+    char out[64];
+    char shortest[64];
+    const char *p;
+    char *endp;
+    size_t nd = 0;
+    int exp10 = 0;         /* decimal exponent of the first digit */
+    int neg = 0;
+    int prec;
+    double f;
+    double absf;
+    int use_e;
+    size_t i;
+    if (len == 0 || len >= sizeof lit) {
+        ygg_json_val_raw(w, text, len);
+        return;
+    }
+    memcpy(lit, text, len);
+    lit[len] = '\0';
+    f = strtod(lit, &endp);
+    if (endp != lit + len || f != f) {  /* not fully parsed, or NaN */
+        ygg_json_val_raw(w, text, len);
+        return;
+    }
+    if (f == 0.0) {
+        ygg_json_val_raw(w, (signbit(f) ? "-0" : "0"),
+                         (size_t)(signbit(f) ? 2 : 1));
+        return;
+    }
+    absf = fabs(f);
+    use_e = (absf < 1e-6 || absf >= 1e21);
+    /* shortest representation that round-trips through double */
+    for (prec = 1; prec <= 17; prec++) {
+        snprintf(shortest, sizeof shortest, "%.*g", prec, f);
+        if (strtod(shortest, NULL) == f)
+            break;
+    }
+    /* decompose shortest into sign, digits and decimal exponent */
+    p = shortest;
+    if (*p == '-') {
+        neg = 1;
+        p++;
+    }
+    {
+        int seen_digit = 0, seen_dot = 0, epart = 0, esign = 1, eval = 0;
+        int frac_digits = 0;
+        for (; *p != '\0'; p++) {
+            if (*p == 'e' || *p == 'E') {
+                epart = 1;
+                continue;
+            }
+            if (epart) {
+                if (*p == '-')
+                    esign = -1;
+                else if (*p >= '0' && *p <= '9')
+                    eval = eval * 10 + (*p - '0');
+                continue;
+            }
+            if (*p == '.') {
+                seen_dot = 1;
+                continue;
+            }
+            if (*p >= '0' && *p <= '9') {
+                if (!seen_digit && *p == '0') {
+                    /* leading zeros before the value are handled via
+                     * frac_digits/exp below */
+                }
+                if (nd < sizeof digits - 1)
+                    digits[nd++] = *p;
+                if (seen_dot)
+                    frac_digits++;
+                if (!seen_digit) {
+                    seen_digit = 1;
+                    /* exponent of first significant digit decided below */
+                }
+            }
+        }
+        digits[nd] = '\0';
+        /* strip trailing zeros (no value change) */
+        while (nd > 1 && digits[nd - 1] == '0') {
+            digits[--nd] = '\0';
+            if (frac_digits > 0)
+                frac_digits--;
+        }
+        if (frac_digits > (int)nd)
+            frac_digits = (int)nd;
+        /* value = 0.digits * 10^(exp10) */
+        exp10 = esign * eval + ((int)nd - frac_digits);
+        (void)seen_dot;
+    }
+    i = 0;
+    if (neg)
+        out[i++] = '-';
+    if (!use_e) {
+        /* plain decimal, no exponent (Go 'f' form) */
+        if (exp10 >= (int)nd) {
+            /* integer, possibly with trailing zeros */
+            memcpy(out + i, digits, nd);
+            i += nd;
+            while (exp10 > (int)nd && i < sizeof out - 1) {
+                out[i++] = '0';
+                exp10--;
+            }
+        } else if (exp10 > 0) {
+            memcpy(out + i, digits, (size_t)exp10);
+            i += (size_t)exp10;
+            out[i++] = '.';
+            memcpy(out + i, digits + exp10, nd - (size_t)exp10);
+            i += nd - (size_t)exp10;
+        } else {
+            out[i++] = '0';
+            out[i++] = '.';
+            {
+                int z;
+                for (z = 0; z < -exp10 && i < sizeof out - 1; z++)
+                    out[i++] = '0';
+            }
+            memcpy(out + i, digits, nd);
+            i += nd;
+        }
+    } else {
+        /* 'e' form: d.dddde±dd with the exponent zero-padded to 2,
+         * then "e-0X" cleaned to "e-X" (Go floatEncoder). */
+        int e = exp10 - 1;
+        int ae;
+        out[i++] = digits[0];
+        if (nd > 1) {
+            out[i++] = '.';
+            memcpy(out + i, digits + 1, nd - 1);
+            i += nd - 1;
+        }
+        out[i++] = 'e';
+        out[i++] = (e < 0) ? '-' : '+';
+        ae = (e < 0) ? -e : e;
+        if (ae >= 100)
+            out[i++] = (char)('0' + ae / 100);
+        if (ae >= 10)
+            out[i++] = (char)('0' + (ae / 10) % 10);
+        out[i++] = (char)('0' + ae % 10);
+    }
+    ygg_json_val_raw(w, out, i);
+}
+
 static int write_dom(const ygg_hjson_value *v, ygg_json_writer *w)
 {
     size_t i;
@@ -772,7 +924,7 @@ static int write_dom(const ygg_hjson_value *v, ygg_json_writer *w)
         ygg_json_bool(w, v->as.boolean);
         return 0;
     case YGG_HJSON_NUMBER:
-        ygg_json_val_raw(w, v->as.scalar.text, v->as.scalar.length);
+        write_number_go(w, v->as.scalar.text, v->as.scalar.length);
         return 0;
     case YGG_HJSON_STRING:
         ygg_json_strn(w, v->as.scalar.text, v->as.scalar.length);
@@ -788,11 +940,25 @@ static int write_dom(const ygg_hjson_value *v, ygg_json_writer *w)
         key_ref *refs = NULL;
         size_t n = v->as.object.count;
         if (n != 0) {
+            size_t kept = 0;
             refs = (key_ref *)calloc(n, sizeof *refs);
             if (refs == NULL)
                 return -1;
-            for (i = 0; i < n; i++)
-                refs[i].m = &v->as.object.items[i];
+            /* Go parity (hjson-go -> map[string]interface{}): when a key is
+             * repeated only the last occurrence is rendered. */
+            for (i = 0; i < n; i++) {
+                size_t j;
+                int later_dup = 0;
+                for (j = i + 1; j < n; j++)
+                    if (strcmp(v->as.object.items[i].key,
+                               v->as.object.items[j].key) == 0) {
+                        later_dup = 1;
+                        break;
+                    }
+                if (!later_dup)
+                    refs[kept++].m = &v->as.object.items[i];
+            }
+            n = kept;
             qsort(refs, n, sizeof *refs, key_ref_cmp);
         }
         ygg_json_obj_begin(w);

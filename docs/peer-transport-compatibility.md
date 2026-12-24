@@ -146,10 +146,16 @@ temporary Go helper and logs; failures retain artifacts automatically.
   inbound traffic schedules a delayed keepalive reply (peer_keepalive_ms,
   default 1 s), and an expired deadline closes the conn so silent half-open
   peers are torn down. Covered by ironwood/tests/test_peer_monitor.c.
-- Add TLS and other configured link carriers, IPv6 transport, multicast
-  discovery, and actual per-interface binding for `InterfacePeers`.
-- Expand handshake/URI tests and broaden HJSON conformance beyond the existing
-  fixtures.
+- DONE (2026-12-23): all configured link carriers (tls/unix/socks/sockstls/
+  ws client+listener), IPv6 transport, multicast discovery over tls://, and
+  per-interface binding (`?sintf=` / InterfacePeers, error text
+  `interface "name" not found`). See "Link schemes and peering URI
+  contract" above; quic remains the single documented deviation.
+- DONE (2026-12-23): handshake negative cases (`test_peer_handshake.c`,
+  49 checks: bad preamble/length/signature/key field, wrong password,
+  truncated packets, wrong major/minor version) and the URI contract suite
+  (`test_peer_uri.c`, 57 checks). HJSON conformance is now fixture-tested
+  against hjson-go/v4 (`test_hjson_conformance.c`, 105 checks).
 
 ## UDP forwards and DNS over Yggdrasil (Milestone 3b5)
 
@@ -192,3 +198,57 @@ temporary Go YggStack peer. Multi-hop SOCKS5 over the real network and
 general 0.5.x edge compatibility remain unverified; TUN/host UDP delivery
 (Core.ReadFrom to a host application socket), multi-hop TCP, public-network
 convergence, and the Windows XP service-forward were verified on 2026-12-17.
+
+## Link schemes and peering URI contract (2026-12-23, B7 closed)
+
+`src/ygg/linkproto.c` + `src/ygg/node.c` implement the full Go 0.5.15/0.5.16
+peering-URI scheme set. Verified by `tests/test_linkproto.c` (38 checks,
+codec level) and `tests/test_peer_uri.c` (57 checks, live nodes + admin API,
+Go-verbatim error texts):
+
+Implemented carriers:
+
+- `tcp://` (IPv4/IPv6, `[v6%zone]:PORT`), `tls://` (own TLS 1.3 stack,
+  `?sni=` option; SNI defaults to the hostname when it is not an IP literal,
+  like Go 0.5.16), `unix://`, `socks://` and `sockstls://` (via
+  `ygg_socks5_client`), `ws://` (client and listener).
+- Listeners: tcp, tls, unix, ws. Live loopbacks between two C nodes over
+  `ws://` and `unix://` report `up:true` on both sides.
+- Multicast discovery uses `tls://` for both its per-interface listener
+  (TLS server per accepted connection) and the autodial URI, exactly like
+  Go 0.5.15 multicast.
+
+Go-verbatim contract points (asserted in test_peer_uri.c):
+
+- addPeer errors: `unable to parse peering URI: parse "tcp://example:1:2":
+  invalid port ":1:2" after host`, `...invalid character " " in host name`,
+  `...missing protocol scheme`, `...invalid URL escape "%zz"`,
+  `link schema unknown`, `priority value is invalid`,
+  `invalid password supplied`, `max backoff duration invalid`,
+  `pinned public key is invalid`.
+- removePeer of a non-configured URI: `peer is not configured` (Go 0.5.15
+  semantics). Duplicate addPeer is rejected; the dedupe key strips only
+  the query string and keeps any fragment, exactly like Go urlForLinkInfo.
+- Listener rejections in Go's own words: `SOCKS listener not supported`
+  for socks/sockstls listen, `WSS listener not supported, use WS listener
+  behind reverse proxy instead` for wss listen, `link schema unknown` for
+  unknown schemes.
+
+Documented deviations (deliberate, tested):
+
+- `quic://` is accepted at addPeer time but dialing fails with
+  `QUIC transport is not supported by this C port` and listening is
+  rejected (Go 0.5.16 ships QUIC links). This is the only missing link
+  carrier.
+- `unix://` dial failures report `unix: invalid socket path` / a C errno
+  string instead of Go's net.OpError formatting.
+- `?key=` requires exactly 64 hex characters. This matches Go 0.5.16
+  (ErrLinkPinnedKeyInvalid for wrong length); Go 0.5.15 accepted any
+  decodable hex length. Since this port tracks 0.5.16, the strict check
+  is conformance, and it is stricter than the 0.5.15 reference node.
+- `#<64-hex>` URI fragments remain a C pin extension: an exact 64-hex
+  fragment acts as an additional key pin. Any other fragment is accepted
+  and stored verbatim, which is Go behavior (Go ignores fragments but
+  keeps them in the stored URI string).
+- The ws listener performs the WebSocket upgrade inline without an Origin
+  allow-list unless `?origin=` options are configured.

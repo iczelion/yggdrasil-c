@@ -316,26 +316,49 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
 **yggdrasil core**
 4. [OK] Я-2.1.* API Core, Я-2.3 handshake (123 Б), Я-2.4 proto/nodeinfo,
    Я-2.5 admin, Я-2.6 config, Я-2.7 address/ipv6rwc.
-5. [Ч] Я-2.2 link: только TCP. **Остаток гэпа 5:** TLS (+SNI), UNIX-сокеты,
-   SOCKS-дозвон, QUIC, WS/WSS; per-interface binding (`sintf` →
-   InterfacePeers) — реальная привязка к интерфейсу.
-6. [ ] Я-2.8 multicast discovery (объявление `[ff02::114]:9001`, формат из
-   §2.8, опции MulticastInterfaces).
-7. [Ч] Я-2.9 tun: host-UDP endpoint есть (гэп 1 закрыт); настоящий TUN
-   (wintun/TAP) — не требуется для XP, зафиксировать как платформенную
-   опцию.
+5. [OK] Я-2.2 link: TCP, TLS (+SNI), UNIX-сокеты, SOCKS-дозвон,
+   WS/WSS — все схемы реализованы (`node.c` разбор схемы, `linkproto.c`
+   дозвон/листening); per-interface binding (`sintf` → InterfacePeers) —
+   реальная привязка к интерфейсу (`ygg_sintf_source`). QUIC —
+   Go-дословный отказ (единственная транспортная девиация, задокументировано
+   `docs/peer-transport-compatibility.md`). Тесты (проверено прогоном
+   2026-12-24): `test_linkproto` 38/38 (ws_loopback, ws_health_and_rejections,
+   socks5_client, unix_sockets, sintf_binding), `test_link_tls` 123.
+6. [OK] Я-2.8 multicast discovery: `src/ygg/multicast.c`, объявление
+   `[ff02::114]:9001`, формат из §2.8, опции MulticastInterfaces (Regex/
+   Beacon/Listen/Port/Priority/Password). Тест: `test_multicast` 59/59
+   (прогон 2026-12-24); живой пиринг DEV-PC ↔ XP по multicast подтверждён
+   (задачи 1–2, 2026-12-23).
+7. [OK] Я-2.9 tun: host-UDP endpoint (`hostudp.c`, гэп 1) + настоящий
+   TAP-Windows (`tuntap.c`, OpenVPN NDIS5, `\\.\Global\{GUID}.tap`) +
+   эхо-обработчик ICMPv6 из gVisor netstack внутри ноды — пинг ноды на XP
+   работает обоими способами (задача 5, 60ab024: «должно быть и так и так»).
+   wintun не поддерживает XP — выбран TAP (платформенная опция,
+   задокументировано `docs/porting-todo.md`). Тесты (прогон 2026-12-24):
+   `test_icmp6` 45/0, `test_ip6` 44/0; host-UDP 30/30 live (`3bf6659`).
 
 **yggstack**
 8. [OK] С-2.2.1–2.2.5 (маппинги, резолвер, прокси, CLI) — с C-девиацией С-1
    (собственный TCP вместо gVisor).
-9. [ ] Остаток гэпа 2: multi-hop SOCKS5 через реальную сеть
-   (`interop_cnode_udp_forward` покрывает локально; нужен XP-прогон в
-   стиле `interop_xp_service_forward.bat`).
+9. [OK] Остаток гэпа 2: multi-hop SOCKS5 через реальную сеть —
+   **ЗАКРЫТО 2026-12-24:** `tests/interop_xp_socks5_multihop.bat`
+   (+ `tests/socks5get.c`, `tests/interop_xp_socks5_multihop_conf.pl`):
+   эфемерная нода на XP только с публичными пирами, SOCKS5 CONNECT к
+   `-remote-tcp`-сервису демона через публичную сеть — `==OK=10 of 10==`,
+   баннер SSH на каждой пробе, `RN-TEST-PASS` (2026-12-24);
+   `interop_cnode_udp_forward` покрывает локально.
 
 **Доп. требования поверх fixtures (гэп 6)**
-10. [ ] Handshake-тесты: отрицательные кейсы метаданных (preamble/length/
+10. [OK] Handshake-тесты: отрицательные кейсы метаданных (preamble/length/
     подпись/пароль), расширение URI-тестов (все параметры query), HJSON:
-    строгая сверка с Go `hjson-go/v4` на дельта-фикстурах.
+    строгая сверка с Go `hjson-go/v4` на дельта-фикстурах. — **ЗАКРЫТО
+    2026-12-23 (задача 11):** `test_peer_handshake.c` 49 проверок
+    (битая преамбула/длина/подпись/ключ/пароль, усечения, guard-ы,
+    major/minor — паритет Go meta.check), `test_peer_uri.c` 65 проверок
+    (все параметры query: ?key= строгий, ?priority=, ?password=,
+    ?maxbackoff=, ?sni=, дубль-кик, #fragment — эталоны ошибок Go-дословно),
+    `test_hjson_conformance.c` 105/105 против hjson-go v4.7.1 на
+    дельта-фикстурах (tests/fixtures/hjson/, 42 файла) + фиксы hjson.c/json.c.
 
 **Правила сверки (контракт процесса)**
 - Каждый пункт закрывается тестом (unit или live) + коммитом на XP.

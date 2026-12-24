@@ -842,10 +842,33 @@ int ygg_hjson_parse(const char *input, size_t input_length,
     (void)parser_skip_space_comments(&parser);
     if (parser.failed)
         return 0;
-    if (parser_peek(&parser) == '{')
+    if (parser_peek(&parser) == '{') {
         root = parse_object(&parser, 0, 1, 1);
-    else
+    } else if (parser_peek(&parser) == '[') {
+        /* hjson-go rootValue(): a root-level array is accepted. */
+        root = parse_array(&parser, 0);
+    } else {
+        /* hjson-go rootValue(): try a brace-less root object first; on a
+         * syntax error reset and retry the input as a single JSON value
+         * (true/false/null/number/"string"). */
+        size_t save_pos = parser.position;
+        size_t save_line = parser.line;
+        size_t save_col = parser.column;
         root = parse_object(&parser, 0, 1, 0);
+        if (root == NULL) {
+            parser.position = save_pos;
+            parser.line = save_line;
+            parser.column = save_col;
+            parser.failed = 0;
+            if (parser.error != NULL) {
+                memset(parser.error, 0, sizeof *parser.error);
+                parser.error->line = 1;
+                parser.error->column = 1;
+            }
+            (void)parser_skip_space_comments(&parser);
+            root = parse_value(&parser, 0);
+        }
+    }
     if (root == NULL)
         return 0;
     (void)parser_skip_space_comments(&parser);

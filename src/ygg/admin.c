@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#ifndef _WIN32
+#include <signal.h>
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -177,8 +180,9 @@ typedef struct peer_entry {
 
 static int cmp_default(const void *a, const void *b)
 {
-    const peer_entry *x = (const peer_entry *)a;
-    const peer_entry *y = (const peer_entry *)b;
+    /* The qsort array holds peer_entry POINTERS: dereference both levels. */
+    const peer_entry *x = *(const peer_entry *const *)a;
+    const peer_entry *y = *(const peer_entry *const *)b;
     if (!x->inbound && y->inbound)
         return -1;
     if (x->inbound && !y->inbound)
@@ -199,8 +203,8 @@ static int cmp_default(const void *a, const void *b)
 
 static int cmp_uptime(const void *a, const void *b)
 {
-    const peer_entry *x = (const peer_entry *)a;
-    const peer_entry *y = (const peer_entry *)b;
+    const peer_entry *x = *(const peer_entry *const *)a;
+    const peer_entry *y = *(const peer_entry *const *)b;
     if (x->uptime_ms != y->uptime_ms)
         return x->uptime_ms < y->uptime_ms ? -1 : 1;
     return cmp_default(a, b);
@@ -208,8 +212,8 @@ static int cmp_uptime(const void *a, const void *b)
 
 static int cmp_cost(const void *a, const void *b)
 {
-    const peer_entry *x = (const peer_entry *)a;
-    const peer_entry *y = (const peer_entry *)b;
+    const peer_entry *x = *(const peer_entry *const *)a;
+    const peer_entry *y = *(const peer_entry *const *)b;
     if (x->cost != y->cost)
         return x->cost < y->cost ? -1 : 1;
     return cmp_default(a, b);
@@ -388,8 +392,9 @@ static int cmd_get_peers(ygg_admin_server *srv, const ygg_json_val *args,
     ygg_json_obj_begin(res);
     ygg_json_key(res, "peers");
     ygg_json_arr_begin(res);
-    for (i = 0; i < entries.count; i++)
+    for (i = 0; i < entries.count; i++) {
         write_peer_entry(res, entries.items[i], now_ms);
+    }
     ygg_json_arr_end(res);
     ygg_json_obj_end(res);
     entry_list_free(&entries);
@@ -592,24 +597,14 @@ static int cmd_get_sessions(ygg_admin_server *srv, const ygg_json_val *args,
 
 /* addPeer / removePeer */
 
-static int uri_scheme_error(const char *uri, char *err, size_t errcap)
-{
-    const char *sep = strstr(uri, "://");
-    size_t scheme_len;
-    if (sep == NULL || sep == uri) {
-        snprintf(err, errcap,
-                 "unable to parse peering URI: parse \"%s\": "
-                 "missing protocol scheme",
-                 uri);
-        return 1;
-    }
-    scheme_len = (size_t)(sep - uri);
-    if (!(scheme_len == 3 && strncasecmp(uri, "tcp", 3) == 0)) {
-        snprintf(err, errcap, "link schema unknown");
-        return 1;
-    }
-    return 0;
-}
+/* addPeer/removePeer error contract (live-probed yggdrasil-go 0.5.15):
+ *   url.Parse failure  -> "unable to parse peering URI: parse \"
+ *                         <uri>\": <net/url error>"
+ *   unknown scheme     -> "link schema unknown"          (addPeer only)
+ *   bad ?key=          -> "pinned public key is invalid" (addPeer only)
+ *   duplicate          -> "peer is already configured"
+ *   unknown peer       -> "peer is not configured"
+ * ygg_node_add_peer/remove_peer produce these texts (Go-compatible). */
 
 static int cmd_add_peer(ygg_admin_server *srv, const ygg_json_val *args,
                         ygg_json_writer *res, char *err, size_t errcap)
@@ -618,8 +613,6 @@ static int cmd_add_peer(ygg_admin_server *srv, const ygg_json_val *args,
     ygg_node_error nerr;
     if (arg_string(args, "uri", uri, sizeof uri) == NULL)
         uri[0] = '\0';
-    if (uri_scheme_error(uri, err, errcap))
-        return -1;
     memset(&nerr, 0, sizeof nerr);
     if (ygg_node_add_peer(srv->node, uri,
                           arg_string(args, "interface", sintf, sizeof sintf),
@@ -707,6 +700,119 @@ static int cmd_get_nodeinfo(ygg_admin_server *srv, const ygg_json_val *args,
     return 0;
 }
 
+/* debug_remoteGetSelf/Peers/Tree (Go core/proto.go admin handlers).
+ * Request: {"key": "<64 hex>"}. Response: {"<ipv6>": <msg>}.
+ * Error texts reproduce Go encoding/hex and the proto handler verbatim. */
+
+/* Go hex.DecodeString error text. Returns 0 on success. */
+static int go_hex_decode_key(const char *text, uint8_t key[32], char *err,
+                             size_t errcap)
+{
+    size_t len, i;
+    if (text == NULL)
+        text = "";
+    len = strlen(text);
+    if (len % 2 != 0) {
+        snprintf(err, errcap, "encoding/hex: odd length hex string");
+        return -1;
+    }
+    for (i = 0; i < len; i++) {
+        char c = text[i];
+        int ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                 (c >= 'A' && c <= 'F');
+        if (!ok) {
+            unsigned char u = (unsigned char)c;
+            if (u >= 0x20 && u < 0x7F && c != '\'' && c != '\\')
+                snprintf(err, errcap,
+                         "encoding/hex: invalid byte: U+%04X '%c'", u, c);
+            else
+                snprintf(err, errcap,
+                         "encoding/hex: invalid byte: U+%04X '\\x%02x'", u, u);
+            return -1;
+        }
+    }
+    if (len != 64) {
+        snprintf(err, errcap, "invalid public key length");
+        return -1;
+    }
+    (void)parse_key_hex(text, key);
+    return 0;
+}
+
+static int cmd_debug_remote(ygg_admin_server *srv, const ygg_json_val *args,
+                            ygg_json_writer *res, char *err, size_t errcap,
+                            int kind)
+{
+    char keyhex[128];
+    uint8_t key[32];
+    uint8_t body[65536];
+    size_t body_len = 0;
+    char addr[46];
+    int rc;
+    const char *key_arg = arg_string(args, "key", keyhex, sizeof keyhex);
+    keyhex[sizeof keyhex - 1] = '\0';
+    if (go_hex_decode_key(key_arg != NULL ? keyhex : "", key, err,
+                          errcap) != 0)
+        return -1;
+    rc = ygg_node_debug_request(srv->node, key, kind, body, sizeof body,
+                                &body_len, ADMIN_NODEINFO_TIMEOUT_MS);
+    if (rc == 1) {
+        snprintf(err, errcap, "timeout");
+        return -1;
+    }
+    if (rc != 0) {
+        snprintf(err, errcap, "could not send debug request");
+        return -1;
+    }
+    addr_text(key, addr);
+    ygg_json_obj_begin(res);
+    ygg_json_key(res, addr);
+    if (kind == 1) {
+        /* getSelf: the raw JSON object from the wire */
+        if (write_nodeinfo_body(res, (const char *)body, body_len) != 0)
+            ygg_json_null(res);
+    } else {
+        /* getPeers/getTree: {"keys": ["hex", ...]} */
+        size_t i;
+        ygg_json_obj_begin(res);
+        ygg_json_key(res, "keys");
+        ygg_json_arr_begin(res);
+        for (i = 0; i + 32 <= body_len; i += 32) {
+            char hex[65];
+            key_hex(body + i, hex);
+            ygg_json_strn(res, hex, 64);
+        }
+        ygg_json_arr_end(res);
+        ygg_json_obj_end(res);
+    }
+    ygg_json_obj_end(res);
+    return 0;
+}
+
+static int cmd_debug_remote_getself(ygg_admin_server *srv,
+                                    const ygg_json_val *args,
+                                    ygg_json_writer *res, char *err,
+                                    size_t errcap)
+{
+    return cmd_debug_remote(srv, args, res, err, errcap, 1);
+}
+
+static int cmd_debug_remote_getpeers(ygg_admin_server *srv,
+                                     const ygg_json_val *args,
+                                     ygg_json_writer *res, char *err,
+                                     size_t errcap)
+{
+    return cmd_debug_remote(srv, args, res, err, errcap, 2);
+}
+
+static int cmd_debug_remote_gettree(ygg_admin_server *srv,
+                                    const ygg_json_val *args,
+                                    ygg_json_writer *res, char *err,
+                                    size_t errcap)
+{
+    return cmd_debug_remote(srv, args, res, err, errcap, 3);
+}
+
 static int cmd_get_tun(ygg_admin_server *srv, const ygg_json_val *args,
                        ygg_json_writer *res, char *err, size_t errcap)
 {
@@ -763,6 +869,12 @@ static int cmd_list(ygg_admin_server *srv, const ygg_json_val *args,
 
 static const admin_cmd admin_commands[] = {
     {"addpeer", "Add a peer to the peer list", "uri,interface", cmd_add_peer},
+    {"debug_remotegetpeers", "Debug use only", "key",
+     cmd_debug_remote_getpeers},
+    {"debug_remotegetself", "Debug use only", "key",
+     cmd_debug_remote_getself},
+    {"debug_remotegettree", "Debug use only", "key",
+     cmd_debug_remote_gettree},
     {"getmulticastinterfaces",
      "Show which interfaces multicast is enabled on", NULL, cmd_get_multicast},
     {"getnodeinfo", "Request nodeinfo from a remote node by its public key",
@@ -1025,16 +1137,18 @@ static void *conn_worker(void *argument)
     admin_conn *ac = (admin_conn *)argument;
     ygg_admin_server *srv = ac->srv;
     iw_conn *conn = ac->conn;
-    char *buf = (char *)malloc(ADMIN_MAX_REQUEST + 1u);
+    char *buf;
     size_t used = 0;
+    buf = (char *)malloc(ADMIN_MAX_REQUEST + 1u);
     if (buf == NULL)
         goto done;
     for (;;) {
         ygg_json_val env;
         size_t consumed = 0;
         ygg_json_writer out;
-        int rc = conn_read_value(conn, buf, ADMIN_MAX_REQUEST, &used, &env,
-                                 &consumed);
+        int rc;
+        rc = conn_read_value(conn, buf, ADMIN_MAX_REQUEST, &used, &env,
+                             &consumed);
         ygg_json_writer_init(&out, 1);
         if (rc == -3) {
             write_envelope(&out, "error",
@@ -1247,6 +1361,11 @@ int ygg_admin_server_start(ygg_node *node, const char *admin_listen,
     srv = (ygg_admin_server *)calloc(1, sizeof *srv);
     if (srv == NULL)
         return -1;
+#ifndef _WIN32
+    /* POSIX: admin replies to a client that already disconnected must
+     * fail with EPIPE, not kill the daemon (Go runtime behaviour). */
+    signal(SIGPIPE, SIG_IGN);
+#endif
     srv->node = node;
     srv->unix_fd = -1;
     srv->lock = iw_mutex_create();

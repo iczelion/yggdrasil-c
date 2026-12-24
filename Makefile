@@ -19,6 +19,7 @@ ifeq ($(OS),Windows_NT)
   YGG_TCP_TEST  := test_ygg_tcp.exe
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack.exe
   YGG_HJSON_TEST := test_ygg_hjson.exe
+  YGG_HJSON_CONF_TEST := test_ygg_hjson_conf.exe
   YGG_KEYSEED_TEST := test_ygg_keyseed.exe
   YGG_CONFIG_TEST := test_ygg_config.exe
   YGG_SOCKS5_TEST := test_ygg_socks5.exe
@@ -29,6 +30,8 @@ ifeq ($(OS),Windows_NT)
   YGG_MULTICAST_TEST := test_ygg_multicast.exe
   YGG_TLS_TEST := test_ygg_link_tls.exe
   YGG_PEERING_TEST := test_ygg_link_peering.exe
+  YGG_LINKPROTO_TEST := test_ygg_linkproto.exe
+  YGG_PEER_URI_TEST := test_ygg_peer_uri.exe
   YGG_SESSION_PROBE := session_interop_probe.exe
   YGG_HOST_UDP_APP := host_udp_app.exe
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop.exe
@@ -46,6 +49,7 @@ else
   YGG_TCP_TEST  := test_ygg_tcp
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack
   YGG_HJSON_TEST := test_ygg_hjson
+  YGG_HJSON_CONF_TEST := test_ygg_hjson_conf
   YGG_KEYSEED_TEST := test_ygg_keyseed
   YGG_CONFIG_TEST := test_ygg_config
   YGG_SOCKS5_TEST := test_ygg_socks5
@@ -56,6 +60,8 @@ else
   YGG_MULTICAST_TEST := test_ygg_multicast
   YGG_TLS_TEST := test_ygg_link_tls
   YGG_PEERING_TEST := test_ygg_link_peering
+  YGG_LINKPROTO_TEST := test_ygg_linkproto
+  YGG_PEER_URI_TEST := test_ygg_peer_uri
   YGG_SESSION_PROBE := session_interop_probe
   YGG_HOST_UDP_APP := host_udp_app
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop
@@ -85,12 +91,12 @@ ironwood/libironwood.a:
 	$(MAKE) -C ironwood libironwood.a
 
 ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TEST) $(YGG_NET_TEST) \
-              $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) \
+              $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) $(YGG_HJSON_CONF_TEST) \
               $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
               $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) \
               $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST) \
               $(YGG_ADMIN_TEST) $(YGG_MULTICAST_TEST) $(YGG_TLS_TEST) \
-              $(YGG_PEERING_TEST)
+              $(YGG_PEERING_TEST) $(YGG_LINKPROTO_TEST) $(YGG_PEER_URI_TEST)
 
 $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             src/ygg/json.c src/ygg/admin.c \
@@ -99,7 +105,7 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             src/ygg/hostudp.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
             src/ygg/tuntap.c \
             src/ygg/sha256.c src/ygg/session_crypto.c \
-            src/ygg/tls13.c src/ygg/tls13_crypto.c \
+            src/ygg/tls13.c src/ygg/tls13_crypto.c src/ygg/linkproto.c \
             include/yggdrasil/node.h include/yggdrasil/config.h \
             include/yggdrasil/hjson.h include/yggdrasil/json.h \
             include/yggdrasil/admin.h include/yggdrasil/addr.h \
@@ -118,7 +124,7 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
 	    src/ygg/keystore.c src/ygg/netif.c src/ygg/hostudp.c \
 	    src/ygg/multicast.c src/ygg/blake2b.c src/ygg/tuntap.c \
 	    src/ygg/peer_handshake.c src/ygg/sha256.c src/ygg/session_crypto.c \
-	    src/ygg/tls13.c src/ygg/tls13_crypto.c \
+	    src/ygg/tls13.c src/ygg/tls13_crypto.c src/ygg/linkproto.c \
 	    ironwood/libironwood.a $(LIBS)
 
 YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
@@ -128,7 +134,7 @@ YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
                src/ygg/netif.c src/ygg/multicast.c src/ygg/blake2b.c \
                src/ygg/peer_handshake.c src/ygg/tuntap.c \
                src/ygg/sha256.c src/ygg/session_crypto.c \
-               src/ygg/tls13.c src/ygg/tls13_crypto.c
+               src/ygg/tls13.c src/ygg/tls13_crypto.c src/ygg/linkproto.c
 YGG_STACK_SRC = src/yggstack/yggstack.c src/yggstack/tcp_forward.c \
                 src/yggstack/udp_forward.c \
                 src/yggstack/tcp_wire.c \
@@ -190,6 +196,9 @@ $(YGG_NET_TEST): tests/test_netif.c src/ygg/addr.c src/ygg/ip6.c \
 
 $(YGG_HJSON_TEST): tests/test_hjson.c src/ygg/hjson.c include/yggdrasil/hjson.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_hjson.c src/ygg/hjson.c $(LIBS)
+$(YGG_HJSON_CONF_TEST): tests/test_hjson_conformance.c src/ygg/hjson.c src/ygg/json.c \
+                    include/yggdrasil/hjson.h include/yggdrasil/json.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_hjson_conformance.c src/ygg/hjson.c src/ygg/json.c $(LIBS) -lm
 
 $(YGG_KEYSEED_TEST): tests/test_keyseed.c ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_keyseed.c ironwood/libironwood.a $(LIBS)
@@ -304,6 +313,7 @@ ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_TCP_TEST)
 	./$(YGG_TCP_STACK_TEST)
 	./$(YGG_HJSON_TEST)
+	./$(YGG_HJSON_CONF_TEST)
 	./$(YGG_KEYSEED_TEST)
 	./$(YGG_CONFIG_TEST)
 	./$(YGG_SOCKS5_TEST)
@@ -315,6 +325,8 @@ ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_MULTICAST_TEST)
 	./$(YGG_TLS_TEST)
 	./$(YGG_PEERING_TEST)
+	./$(YGG_LINKPROTO_TEST)
+	./$(YGG_PEER_URI_TEST)
 	./$(YGG_ADMIN_TEST)
 	./$(YGG_APP) --help
 	./$(YGG_STACK_APP) --help
@@ -335,6 +347,18 @@ $(YGG_PEERING_TEST): tests/test_link_peering.c $(YGG_CORE_SRC) \
                      include/yggdrasil/tls13.h \
                      ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_link_peering.c $(YGG_CORE_SRC) \
+	    ironwood/libironwood.a $(LIBS)
+
+$(YGG_LINKPROTO_TEST): tests/test_linkproto.c src/ygg/linkproto.c \
+                       include/yggdrasil/linkproto.h \
+                       ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_linkproto.c \
+	    src/ygg/linkproto.c src/ygg/addr.c ironwood/libironwood.a $(LIBS)
+
+$(YGG_PEER_URI_TEST): tests/test_peer_uri.c $(YGG_CORE_SRC) \
+                    include/yggdrasil/admin.h \
+                    ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_peer_uri.c $(YGG_CORE_SRC) \
 	    ironwood/libironwood.a $(LIBS)
 
 $(YGG_TLS_TEST): tests/test_link_tls.c src/ygg/tls13.c src/ygg/tls13_crypto.c \
@@ -360,6 +384,11 @@ clean:
 	      test_session_crypto test_session_crypto.exe \
 	      test_ygg_admin test_ygg_admin.exe \
       test_ygg_multicast test_ygg_multicast.exe \
+      test_ygg_link_tls test_ygg_link_tls.exe \
+      test_ygg_link_peering test_ygg_link_peering.exe \
+      test_ygg_linkproto test_ygg_linkproto.exe \
+      test_ygg_peer_uri test_ygg_peer_uri.exe \
+      test_ygg_hjson_conf test_ygg_hjson_conf.exe \
 	      session_interop_probe session_interop_probe.exe \
       host_udp_app host_udp_app.exe
 

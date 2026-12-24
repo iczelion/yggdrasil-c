@@ -350,12 +350,12 @@ static void test_bad_pin_rejected(void)
     }
     ok(admin_addpeer_error(a.admin_port,
                            "tcp://127.0.0.1:47399?key=abcd",
-                           "invalid peering URI"),
-       "wrong-length ?key= pin rejected with error");
+                           "pinned public key is invalid"),
+       "wrong-length ?key= pin rejected with Go error text");
     ok(admin_addpeer_error(a.admin_port,
                            "tcp://127.0.0.1:47399?key=zz",
-                           "invalid peering URI"),
-       "non-hex ?key= pin rejected with error");
+                           "pinned public key is invalid"),
+       "non-hex ?key= pin rejected with Go error text");
     ok(admin_addpeer(a.admin_port, "tcp://127.0.0.1:47325"),
        "plain addPeer still accepted");
     node_bundle_down(&a);

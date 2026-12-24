@@ -1,0 +1,4 @@
+{
+  trailing_comma: [1, 2,]
+  obj_comma: {a: 1, b: 2,}
+}

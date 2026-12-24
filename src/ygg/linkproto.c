@@ -1,0 +1,1893 @@
+/* yggdrasil-c: additional link transports (gap 5 of the Go contract).
+ * See include/yggdrasil/linkproto.h for the API and docs/link-compatibility.md
+ * for the conformance notes. Reference: yggdrasil-go v0.5.15.
+ *
+ * Contents:
+ *   - WebSocket (RFC 6455) client/server transport, subprotocol "ygg-ws"
+ *     (Go link_ws.go / link_wss.go);
+ *   - SOCKS5 client dialer with optional username/password auth
+ *     (Go link_socks.go, RFC 1928/1929);
+ *   - AF_UNIX stream sockets (Go link_unix.go; POSIX only);
+ *   - per-interface source-address binding (Go linkTCP.dialerFor). */
+#include "yggdrasil/linkproto.h"
+#include "yggdrasil/addr.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <ifaddrs.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#endif
+
+#include "ironwood/iw_platform.h"
+#include "ironwood/iw_crypto.h"
+
+#define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+#define WS_MAX_HEADER 8192u
+#define WS_MAX_FRAME (2u * 1024u * 1024u)
+#define WS_UPGRADE_TIMEOUT_MS 5000u
+#define WS_SUBPROTOCOL "ygg-ws"
+
+/* Go's net package ignores SIGPIPE on socket writes; do the same once so
+ * a peer resetting a connection mid-write cannot kill the process. */
+static void linkproto_init_signals(void)
+{
+#ifndef _WIN32
+    static int done = 0;
+    if (!done) {
+        signal(SIGPIPE, SIG_IGN);
+        done = 1;
+    }
+#endif
+}
+
+/* ======================================================================
+ * small helpers: SHA-1 (RFC 3174), base64, hex, ASCII case
+ * ====================================================================== */
+
+typedef struct sha1_ctx {
+    uint32_t h[5];
+    uint64_t len;
+    uint8_t buf[64];
+    size_t used;
+} sha1_ctx;
+
+static uint32_t rol32(uint32_t v, int n)
+{
+    return (v << n) | (v >> (32 - n));
+}
+
+static void sha1_block(sha1_ctx *c, const uint8_t *p)
+{
+    uint32_t w[80];
+    uint32_t a, b, cc, d, e;
+    int i;
+    for (i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) |
+               ((uint32_t)p[4 * i + 2] << 8) | (uint32_t)p[4 * i + 3];
+    for (i = 16; i < 80; i++)
+        w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3]; e = c->h[4];
+    for (i = 0; i < 80; i++) {
+        uint32_t f, k, tmp;
+        if (i < 20)      { f = (b & cc) | ((~b) & d); k = 0x5A827999u; }
+        else if (i < 40) { f = b ^ cc ^ d;            k = 0x6ED9EBA1u; }
+        else if (i < 60) { f = (b & cc) | (b & d) | (cc & d); k = 0x8F1BBCDCu; }
+        else             { f = b ^ cc ^ d;            k = 0xCA62C1D6u; }
+        tmp = rol32(a, 5) + f + e + k + w[i];
+        e = d; d = cc; cc = rol32(b, 30); b = a; a = tmp;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e;
+}
+
+static void sha1_init(sha1_ctx *c)
+{
+    c->h[0] = 0x67452301u; c->h[1] = 0xEFCDAB89u; c->h[2] = 0x98BADCFEu;
+    c->h[3] = 0x10325476u; c->h[4] = 0xC3D2E1F0u;
+    c->len = 0; c->used = 0;
+}
+
+static void sha1_update(sha1_ctx *c, const uint8_t *p, size_t n)
+{
+    c->len += (uint64_t)n;
+    while (n > 0) {
+        size_t take = 64 - c->used;
+        if (take > n)
+            take = n;
+        memcpy(c->buf + c->used, p, take);
+        c->used += take;
+        p += take;
+        n -= take;
+        if (c->used == 64) {
+            sha1_block(c, c->buf);
+            c->used = 0;
+        }
+    }
+}
+
+static void sha1_final(sha1_ctx *c, uint8_t out[20])
+{
+    uint64_t bits = c->len * 8u;
+    uint8_t pad = 0x80;
+    uint8_t zero = 0;
+    uint8_t lenb[8];
+    int i;
+    sha1_update(c, &pad, 1);
+    while (c->used != 56)
+        sha1_update(c, &zero, 1);
+    for (i = 0; i < 8; i++)
+        lenb[i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha1_update(c, lenb, 8);
+    for (i = 0; i < 5; i++) {
+        out[4 * i] = (uint8_t)(c->h[i] >> 24);
+        out[4 * i + 1] = (uint8_t)(c->h[i] >> 16);
+        out[4 * i + 2] = (uint8_t)(c->h[i] >> 8);
+        out[4 * i + 3] = (uint8_t)(c->h[i]);
+    }
+}
+
+static void sha1(const uint8_t *data, size_t len, uint8_t out[20])
+{
+    sha1_ctx c;
+    sha1_init(&c);
+    sha1_update(&c, data, len);
+    sha1_final(&c, out);
+}
+
+static size_t base64_encode(const uint8_t *in, size_t len, char *out,
+                            size_t cap)
+{
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t need = ((len + 2u) / 3u) * 4u + 1u;
+    size_t i, o = 0;
+    if (cap < need)
+        return 0;
+    for (i = 0; i + 2 < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) |
+                     (uint32_t)in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = tbl[(v >> 6) & 63];
+        out[o++] = tbl[v & 63];
+    }
+    if (i < len) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        if (i + 1 < len)
+            v |= (uint32_t)in[i + 1] << 8;
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+static int ascii_tolower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+}
+
+#ifdef _WIN32
+static int ascii_strcasecmp(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        int ca = ascii_tolower((unsigned char)*a);
+        int cb = ascii_tolower((unsigned char)*b);
+        if (ca != cb)
+            return ca - cb;
+        a++;
+        b++;
+    }
+    return ascii_tolower((unsigned char)*a) - ascii_tolower((unsigned char)*b);
+}
+#endif
+
+static int ascii_strncasecmp(const char *a, const char *b, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        int ca = ascii_tolower((unsigned char)a[i]);
+        int cb = ascii_tolower((unsigned char)b[i]);
+        if (ca != cb)
+            return ca - cb;
+        if (ca == '\0')
+            return 0;
+    }
+    return 0;
+}
+
+/* Case-insensitive header lookup inside a "Key: value\r\n" block. Copies
+ * the value (trimmed) into out. Returns 1 when found. */
+static int http_header_find(const char *headers, const char *name,
+                            char *out, size_t cap)
+{
+    size_t namelen = strlen(name);
+    const char *p = headers;
+    while (*p != '\0') {
+        const char *eol = strstr(p, "\r\n");
+        size_t linelen = eol != NULL ? (size_t)(eol - p) : strlen(p);
+        if (linelen > namelen && p[namelen] == ':' &&
+            ascii_strncasecmp(p, name, namelen) == 0) {
+            const char *v = p + namelen + 1;
+            size_t vlen;
+            while (v < p + linelen && (*v == ' ' || *v == '\t'))
+                v++;
+            vlen = (size_t)((p + linelen) - v);
+            while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t'))
+                vlen--;
+            if (vlen >= cap)
+                vlen = cap - 1;
+            memcpy(out, v, vlen);
+            out[vlen] = '\0';
+            return 1;
+        }
+        if (eol == NULL)
+            break;
+        p = eol + 2;
+    }
+    return 0;
+}
+
+/* Does a comma-separated token list contain `token` (case-insensitive)? */
+static int token_list_contains(const char *list, const char *token)
+{
+    size_t tlen = strlen(token);
+    const char *p = list;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t n = comma != NULL ? (size_t)(comma - p) : strlen(p);
+        const char *s = p;
+        while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
+        while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+        if (n == tlen && ascii_strncasecmp(s, token, tlen) == 0)
+            return 1;
+        if (comma == NULL)
+            break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+/* ======================================================================
+ * WebSocket framing connection (RFC 6455)
+ * ====================================================================== */
+
+typedef struct ws_conn {
+    iw_conn conn;             /* ops + impl (= this) */
+    iw_conn *raw;             /* owned underlying stream */
+    int is_client;            /* client frames are masked */
+    int closing;              /* close frame already sent */
+    int eof;                  /* stream finished */
+    uint8_t *inbuf;           /* payload of the current/next messages */
+    size_t inlen, inpos, incap;
+} ws_conn;
+
+static int ws_raw_read_exact(ws_conn *ws, uint8_t *buf, size_t len)
+{
+    size_t got = 0;
+    while (got < len) {
+        int n = ws->raw->ops->read(ws->raw, buf + got, len - got);
+        if (n <= 0)
+            return n; /* 0 = EOF, <0 = error/timeout */
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+static int ws_raw_write_all(ws_conn *ws, const void *buf, size_t len)
+{
+    return ws->raw->ops->write(ws->raw, buf, len) == (int)len ? 0 : -1;
+}
+
+/* Send one frame with the given opcode (FIN set). */
+static int ws_send_frame(ws_conn *ws, uint8_t opcode, const uint8_t *payload,
+                         size_t len)
+{
+    uint8_t header[14];
+    size_t hlen = 0;
+    uint8_t mask_key[4];
+    uint8_t *masked = NULL;
+    const uint8_t *body = payload;
+    int rc;
+    header[hlen++] = (uint8_t)(0x80u | opcode);
+    if (len < 126u) {
+        header[hlen++] = (uint8_t)len;
+    } else if (len < 65536u) {
+        header[hlen++] = 126u;
+        header[hlen++] = (uint8_t)(len >> 8);
+        header[hlen++] = (uint8_t)(len & 0xFFu);
+    } else {
+        uint64_t l64 = (uint64_t)len;
+        int i;
+        header[hlen++] = 127u;
+        for (i = 7; i >= 0; i--)
+            header[hlen++] = (uint8_t)((l64 >> (8 * i)) & 0xFFu);
+    }
+    if (ws->is_client) {
+        size_t i;
+        header[1] |= 0x80u;
+        iw_random_bytes(mask_key, sizeof mask_key);
+        memcpy(header + hlen, mask_key, 4);
+        hlen += 4;
+        if (len > 0) {
+            masked = (uint8_t *)malloc(len);
+            if (masked == NULL)
+                return -1;
+            for (i = 0; i < len; i++)
+                masked[i] = (uint8_t)(payload[i] ^ mask_key[i & 3u]);
+            body = masked;
+        }
+    }
+    if (ws_raw_write_all(ws, header, hlen) != 0) {
+        free(masked);
+        return -1;
+    }
+    if (len > 0 && ws_raw_write_all(ws, body, len) != 0) {
+        free(masked);
+        return -1;
+    }
+    free(masked);
+    rc = 0;
+    return rc;
+}
+
+static int ws_send_close(ws_conn *ws)
+{
+    uint8_t payload[2];
+    if (ws->closing)
+        return 0;
+    ws->closing = 1;
+    payload[0] = 0x03; /* 1000 normal closure, big endian */
+    payload[1] = 0xE8;
+    return ws_send_frame(ws, 0x8u, payload, 2);
+}
+
+/* Read and process frames until a data payload is buffered, EOF or error.
+ * 1 = data buffered, 0 = EOF, -1 = error/timeout. */
+static int ws_fill_buffer(ws_conn *ws)
+{
+    for (;;) {
+        uint8_t head[2];
+        uint8_t mask_key[4] = {0, 0, 0, 0};
+        uint64_t payload_len;
+        uint8_t *payload;
+        uint8_t opcode, b0, b1;
+        int masked, rc;
+        if (ws->eof)
+            return 0;
+        rc = ws_raw_read_exact(ws, head, 2);
+        if (rc <= 0) {
+            ws->eof = 1;
+            return rc == 0 ? 0 : -1;
+        }
+        b0 = head[0];
+        b1 = head[1];
+        opcode = (uint8_t)(b0 & 0x0Fu);
+        masked = (b1 & 0x80u) != 0;
+        payload_len = (uint64_t)(b1 & 0x7Fu);
+        if (payload_len == 126u) {
+            uint8_t ext[2];
+            if (ws_raw_read_exact(ws, ext, 2) <= 0) {
+                ws->eof = 1;
+                return -1;
+            }
+            payload_len = ((uint64_t)ext[0] << 8) | (uint64_t)ext[1];
+        } else if (payload_len == 127u) {
+            uint8_t ext[8];
+            int i;
+            if (ws_raw_read_exact(ws, ext, 8) <= 0) {
+                ws->eof = 1;
+                return -1;
+            }
+            payload_len = 0;
+            for (i = 0; i < 8; i++)
+                payload_len = (payload_len << 8) | (uint64_t)ext[i];
+        }
+        if (payload_len > WS_MAX_FRAME) {
+            ws->eof = 1;
+            return -1;
+        }
+        if (masked) {
+            if (ws_raw_read_exact(ws, mask_key, 4) <= 0) {
+                ws->eof = 1;
+                return -1;
+            }
+        }
+        payload = NULL;
+        if (payload_len > 0) {
+            payload = (uint8_t *)malloc((size_t)payload_len);
+            if (payload == NULL) {
+                ws->eof = 1;
+                return -1;
+            }
+            if (ws_raw_read_exact(ws, payload, (size_t)payload_len) <= 0) {
+                free(payload);
+                ws->eof = 1;
+                return -1;
+            }
+            if (masked) {
+                uint64_t i;
+                for (i = 0; i < payload_len; i++)
+                    payload[i] = (uint8_t)(payload[i] ^ mask_key[i & 3u]);
+            }
+        }
+        switch (opcode) {
+        case 0x0: /* continuation */
+        case 0x1: /* text — tolerated, treated as binary */
+        case 0x2: /* binary */
+            if (payload_len > 0) {
+                if (ws->inpos == ws->inlen) {
+                    /* previous buffer drained: reuse it */
+                    ws->inpos = 0;
+                    ws->inlen = 0;
+                }
+                if (ws->inlen + (size_t)payload_len > ws->incap) {
+                    size_t want = ws->inlen + (size_t)payload_len;
+                    uint8_t *grown = (uint8_t *)realloc(ws->inbuf, want);
+                    if (grown == NULL) {
+                        free(payload);
+                        ws->eof = 1;
+                        return -1;
+                    }
+                    ws->inbuf = grown;
+                    ws->incap = want;
+                }
+                memcpy(ws->inbuf + ws->inlen, payload, (size_t)payload_len);
+                ws->inlen += (size_t)payload_len;
+                free(payload);
+                return 1;
+            }
+            free(payload);
+            if (opcode == 0x0)
+                continue;
+            /* empty binary/text message: NetConn yields no data; keep
+             * reading (an empty message would look like EOF otherwise). */
+            continue;
+        case 0x8: /* close */
+            free(payload);
+            (void)ws_send_close(ws);
+            ws->eof = 1;
+            return 0;
+        case 0x9: /* ping → pong */
+            (void)ws_send_frame(ws, 0xAu, payload, (size_t)payload_len);
+            free(payload);
+            continue;
+        case 0xA: /* pong */
+            free(payload);
+            continue;
+        default:
+            free(payload);
+            ws->eof = 1;
+            return -1;
+        }
+    }
+}
+
+static int ws_op_read(iw_conn *c, void *buf, size_t len)
+{
+    ws_conn *ws = (ws_conn *)c->impl;
+    size_t avail, take;
+    if (ws == NULL || ws->raw == NULL || ws->eof)
+        return ws != NULL && ws->eof ? 0 : -1;
+    if (ws->inpos == ws->inlen) {
+        int rc = ws_fill_buffer(ws);
+        if (rc <= 0)
+            return rc;
+    }
+    avail = ws->inlen - ws->inpos;
+    take = avail < len ? avail : len;
+    memcpy(buf, ws->inbuf + ws->inpos, take);
+    ws->inpos += take;
+    return (int)take;
+}
+
+static int ws_op_write(iw_conn *c, const void *buf, size_t len)
+{
+    ws_conn *ws = (ws_conn *)c->impl;
+    if (ws == NULL || ws->raw == NULL || ws->eof)
+        return -1;
+    if (len == 0)
+        return 0;
+    if (ws_send_frame(ws, 0x2u, (const uint8_t *)buf, len) != 0)
+        return -1;
+    return (int)len;
+}
+
+static void ws_op_close(iw_conn *c)
+{
+    ws_conn *ws = (ws_conn *)c->impl;
+    if (ws == NULL)
+        return;
+    (void)ws_send_close(ws);
+    ws->eof = 1;
+    if (ws->raw != NULL)
+        ws->raw->ops->close(ws->raw);
+}
+
+static void ws_op_destroy(iw_conn *c)
+{
+    ws_conn *ws = (ws_conn *)c->impl;
+    if (ws == NULL)
+        return;
+    ws_op_close(c);
+    if (ws->raw != NULL)
+        ws->raw->ops->destroy(ws->raw);
+    free(ws->inbuf);
+    free(ws);
+}
+
+static void ws_op_set_recv_timeout(iw_conn *c, uint64_t ms)
+{
+    ws_conn *ws = (ws_conn *)c->impl;
+    if (ws != NULL && ws->raw != NULL &&
+        ws->raw->ops->set_recv_timeout != NULL)
+        ws->raw->ops->set_recv_timeout(ws->raw, ms);
+}
+
+static const iw_conn_ops ws_ops = {
+    ws_op_read, ws_op_write, ws_op_close, ws_op_destroy, ws_op_set_recv_timeout
+};
+
+static iw_conn *ws_wrap(iw_conn *raw, int is_client)
+{
+    ws_conn *ws = (ws_conn *)calloc(1, sizeof *ws);
+    if (ws == NULL) {
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    ws->conn.ops = &ws_ops;
+    ws->conn.impl = ws;
+    ws->raw = raw;
+    ws->is_client = is_client;
+    return &ws->conn;
+}
+
+/* ======================================================================
+ * HTTP upgrade: client side
+ * ====================================================================== */
+
+int ygg_ws_client(iw_conn *raw, const char *host_header,
+                  const char *request_target, iw_conn **out)
+{
+    linkproto_init_signals();
+    uint8_t nonce[16];
+    char key_b64[32];
+    char request[1024];
+    int rlen;
+    uint8_t *response = NULL;
+    size_t used = 0, cap = 0;
+    char *end;
+    char accept[64];
+    char expect[64];
+    char combined[128];
+    uint8_t digest[20];
+    char proto[128];
+    int ok = -1;
+    iw_conn *wrapped = NULL;
+
+    if (raw == NULL || out == NULL) {
+        if (raw != NULL)
+            raw->ops->destroy(raw);
+        return -1;
+    }
+    iw_random_bytes(nonce, sizeof nonce);
+    if (base64_encode(nonce, sizeof nonce, key_b64, sizeof key_b64) == 0) {
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    if (request_target == NULL || request_target[0] == '\0')
+        request_target = "/";
+    rlen = snprintf(request, sizeof request,
+                    "GET %s HTTP/1.1\r\n"
+                    "Host: %s\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: %s\r\n"
+                    "Sec-WebSocket-Version: 13\r\n"
+                    "Sec-WebSocket-Protocol: %s\r\n"
+                    "\r\n",
+                    request_target,
+                    host_header != NULL ? host_header : "",
+                    key_b64, WS_SUBPROTOCOL);
+    if (rlen <= 0 || (size_t)rlen >= sizeof request) {
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    if (raw->ops->set_recv_timeout != NULL)
+        raw->ops->set_recv_timeout(raw, WS_UPGRADE_TIMEOUT_MS);
+    if (raw->ops->write(raw, request, (size_t)rlen) != rlen) {
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    /* Read the response head. */
+    for (;;) {
+        int n;
+        if (used + 1 >= WS_MAX_HEADER)
+            break;
+        if (cap < used + 512) {
+            size_t want = used + 512;
+            uint8_t *grown = (uint8_t *)realloc(response, want);
+            if (grown == NULL)
+                break;
+            response = grown;
+            cap = want;
+        }
+        n = raw->ops->read(raw, response + used, cap - used - 1);
+        if (n <= 0)
+            break;
+        used += (size_t)n;
+        response[used] = '\0';
+        if (strstr((char *)response, "\r\n\r\n") != NULL)
+            break;
+    }
+    if (response == NULL) {
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    end = strstr((char *)response, "\r\n\r\n");
+    if (end == NULL) {
+        free(response);
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    *end = '\0';
+    /* Status line must be 101. */
+    if (strncmp((char *)response, "HTTP/1.", 7) != 0 ||
+        strstr((char *)response, " 101") == NULL) {
+        free(response);
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    if (!http_header_find((char *)response, "Sec-WebSocket-Accept",
+                          accept, sizeof accept)) {
+        free(response);
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    snprintf(combined, sizeof combined, "%s%s", key_b64, WS_GUID);
+    sha1((const uint8_t *)combined, strlen(combined), digest);
+    if (base64_encode(digest, sizeof digest, expect, sizeof expect) == 0 ||
+        strcmp(accept, expect) != 0) {
+        free(response);
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    /* Go's coder/websocket fails the dial unless the server negotiated
+     * the "ygg-ws" subprotocol. */
+    if (!http_header_find((char *)response, "Sec-WebSocket-Protocol",
+                          proto, sizeof proto) ||
+        !token_list_contains(proto, WS_SUBPROTOCOL)) {
+        free(response);
+        raw->ops->destroy(raw);
+        return -1;
+    }
+    free(response);
+    wrapped = ws_wrap(raw, 1);
+    if (wrapped == NULL)
+        return -1;
+    if (wrapped->ops->set_recv_timeout != NULL)
+        wrapped->ops->set_recv_timeout(wrapped, 0);
+    *out = wrapped;
+    ok = 0;
+    return ok;
+}
+
+int ygg_ws_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                           uint32_t *scope_id, uint16_t *port)
+{
+    ws_conn *ws;
+    if (c == NULL || c->ops != &ws_ops)
+        return -1;
+    ws = (ws_conn *)c->impl;
+    if (ws == NULL || ws->raw == NULL)
+        return -1;
+    return iw_tcp_conn_peer_addr6(ws->raw, is_v6, addr16, scope_id, port);
+}
+
+/* ======================================================================
+ * WebSocket listener: HTTP server side (Go linkWS.listen)
+ * ====================================================================== */
+
+struct ygg_ws_listener {
+    int fd;                  /* our own listening socket */
+    uint16_t port;
+    char origins[4][128];
+    size_t origin_count;
+    int closed;
+};
+
+/* Check the Origin header against the configured patterns. Absent
+ * Origin headers (non-browser peers) are always accepted, like Go's
+ * coder/websocket default. */
+static int ws_origin_ok(const ygg_ws_listener *l, const char *origin,
+                        const char *host_header)
+{
+    size_t i;
+    const char *host;
+    size_t hostlen;
+    if (origin == NULL || origin[0] == '\0')
+        return 1;
+    /* strip scheme:// from the origin for comparison with Host */
+    host = strstr(origin, "://");
+    host = host != NULL ? host + 3 : origin;
+    hostlen = strlen(host);
+    /* strip any path in the origin (rare) */
+    {
+        const char *slash = strchr(host, '/');
+        if (slash != NULL)
+            hostlen = (size_t)(slash - host);
+    }
+    if (host_header != NULL && strlen(host_header) == hostlen &&
+        ascii_strncasecmp(host, host_header, hostlen) == 0)
+        return 1;
+    for (i = 0; i < l->origin_count; i++) {
+        const char *pat = l->origins[i];
+        size_t plen;
+        if (strcmp(pat, "*") == 0)
+            return 1;
+        /* allow patterns with a scheme prefix or a bare host */
+        {
+            const char *ph = strstr(pat, "://");
+            ph = ph != NULL ? ph + 3 : pat;
+            plen = strlen(ph);
+            if (plen == hostlen && ascii_strncasecmp(host, ph, plen) == 0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Serve one accepted TCP connection: /health → 200 "OK"; otherwise
+ * WebSocket upgrade (subprotocol ygg-ws) → wrapped server connection. */
+static iw_conn *ws_serve_conn(ygg_ws_listener *l, iw_conn *raw)
+{
+    char request[WS_MAX_HEADER + 1];
+    size_t used = 0;
+    char *end;
+    char method[8], path[512];
+    char host_header[256], upgrade[128], connection[256];
+    char ws_key[128], ws_version[32], ws_proto[256], origin[256];
+    char response[512];
+    iw_conn *wrapped;
+    const char *sp;
+
+    if (raw->ops->set_recv_timeout != NULL)
+        raw->ops->set_recv_timeout(raw, WS_UPGRADE_TIMEOUT_MS);
+    for (;;) {
+        int n;
+        if (used >= WS_MAX_HEADER)
+            break;
+        n = raw->ops->read(raw, request + used, WS_MAX_HEADER - used);
+        if (n <= 0) {
+            raw->ops->destroy(raw);
+            return NULL;
+        }
+        used += (size_t)n;
+        request[used] = '\0';
+        if (strstr(request, "\r\n\r\n") != NULL)
+            break;
+    }
+    end = strstr(request, "\r\n\r\n");
+    if (end == NULL) {
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    *end = '\0';
+    /* Request line: METHOD SP PATH SP HTTP/1.x */
+    {
+        const char *line_end = strstr(request, "\r\n");
+        size_t line_len = line_end != NULL ? (size_t)(line_end - request)
+                                           : strlen(request);
+        const char *p = request;
+        size_t mlen = 0, plen = 0;
+        while (mlen < line_len && p[mlen] != ' ')
+            mlen++;
+        if (mlen == 0 || mlen >= sizeof method) {
+            raw->ops->destroy(raw);
+            return NULL;
+        }
+        memcpy(method, p, mlen);
+        method[mlen] = '\0';
+        p += mlen;
+        while (p < request + line_len && *p == ' ')
+            p++;
+        while (p + plen < request + line_len && p[plen] != ' ')
+            plen++;
+        if (plen == 0 || plen >= sizeof path) {
+            raw->ops->destroy(raw);
+            return NULL;
+        }
+        memcpy(path, p, plen);
+        path[plen] = '\0';
+    }
+    if (strcmp(method, "GET") != 0) {
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n"
+                 "Content-Length: 0\r\n\r\n");
+        (void)raw->ops->write(raw, response, strlen(response));
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    /* Path without query for the health endpoints. */
+    {
+        char clean[512];
+        char *q;
+        snprintf(clean, sizeof clean, "%s", path);
+        q = strchr(clean, '?');
+        if (q != NULL)
+            *q = '\0';
+        if (strcmp(clean, "/health") == 0 || strcmp(clean, "/healthz") == 0) {
+            snprintf(response, sizeof response,
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain; "
+                     "charset=utf-8\r\nContent-Length: 2\r\nConnection: "
+                     "close\r\n\r\nOK");
+            (void)raw->ops->write(raw, response, strlen(response));
+            raw->ops->destroy(raw);
+            return NULL;
+        }
+    }
+    if (!http_header_find(request, "Host", host_header, sizeof host_header))
+        host_header[0] = '\0';
+    if (!http_header_find(request, "Upgrade", upgrade, sizeof upgrade) ||
+        !token_list_contains(upgrade, "websocket")) {
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n"
+                 "Content-Length: 0\r\n\r\n");
+        (void)raw->ops->write(raw, response, strlen(response));
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    if (!http_header_find(request, "Connection", connection,
+                          sizeof connection) ||
+        !token_list_contains(connection, "upgrade")) {
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n"
+                 "Content-Length: 0\r\n\r\n");
+        (void)raw->ops->write(raw, response, strlen(response));
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    if (!http_header_find(request, "Sec-WebSocket-Key", ws_key,
+                          sizeof ws_key)) {
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n"
+                 "Content-Length: 0\r\n\r\n");
+        (void)raw->ops->write(raw, response, strlen(response));
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    if (!http_header_find(request, "Sec-WebSocket-Version", ws_version,
+                          sizeof ws_version) ||
+        strcmp(ws_version, "13") != 0) {
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: "
+                 "13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        (void)raw->ops->write(raw, response, strlen(response));
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    /* Go rejects the connection unless the client offered the "ygg-ws"
+     * subprotocol (negotiated subprotocol must equal ygg-ws). */
+    if (!http_header_find(request, "Sec-WebSocket-Protocol", ws_proto,
+                          sizeof ws_proto) ||
+        !token_list_contains(ws_proto, WS_SUBPROTOCOL)) {
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n"
+                 "Content-Length: 0\r\n\r\n");
+        (void)raw->ops->write(raw, response, strlen(response));
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    if (http_header_find(request, "Origin", origin, sizeof origin) &&
+        !ws_origin_ok(l, origin, host_header)) {
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n"
+                 "Content-Length: 0\r\n\r\n");
+        (void)raw->ops->write(raw, response, strlen(response));
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    /* Sec-WebSocket-Accept = base64(sha1(key + GUID)) */
+    {
+        char combined[256];
+        uint8_t digest[20];
+        char accept[64];
+        snprintf(combined, sizeof combined, "%s%s", ws_key, WS_GUID);
+        sha1((const uint8_t *)combined, strlen(combined), digest);
+        if (base64_encode(digest, sizeof digest, accept, sizeof accept) == 0) {
+            raw->ops->destroy(raw);
+            return NULL;
+        }
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 101 Switching Protocols\r\n"
+                 "Upgrade: websocket\r\n"
+                 "Connection: Upgrade\r\n"
+                 "Sec-WebSocket-Accept: %s\r\n"
+                 "Sec-WebSocket-Protocol: %s\r\n"
+                 "\r\n",
+                 accept, WS_SUBPROTOCOL);
+    }
+    if (raw->ops->write(raw, response, strlen(response)) !=
+        (int)strlen(response)) {
+        raw->ops->destroy(raw);
+        return NULL;
+    }
+    (void)sp;
+    wrapped = ws_wrap(raw, 0);
+    if (wrapped == NULL)
+        return NULL;
+    return wrapped;
+}
+
+static int ws_listener_common(int fd, uint16_t port,
+                              const char *const *origins, size_t origin_count,
+                              ygg_ws_listener **out)
+{
+    ygg_ws_listener *l;
+    size_t i;
+    l = (ygg_ws_listener *)calloc(1, sizeof *l);
+    if (l == NULL)
+        return -1;
+    l->fd = fd;
+    l->port = port;
+    l->origin_count = origin_count > 4 ? 4 : origin_count;
+    for (i = 0; i < l->origin_count; i++)
+        snprintf(l->origins[i], sizeof l->origins[i], "%s",
+                 origins[i] != NULL ? origins[i] : "");
+    *out = l;
+    return 0;
+}
+
+int ygg_ws_listen(uint32_t ipv4_host_order, uint16_t port,
+                  const char *const *origins, size_t origin_count,
+                  ygg_ws_listener **out)
+{
+    linkproto_init_signals();
+#ifdef _WIN32
+    SOCKET fd;
+#else
+    int fd;
+#endif
+    struct sockaddr_in a;
+    socklen_t alen;
+    if (out == NULL)
+        return -1;
+    *out = NULL;
+    if (iw_tcp_init() != 0)
+        return -1;
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+#ifdef _WIN32
+    if (fd == INVALID_SOCKET)
+        return -1;
+#else
+    if (fd < 0)
+        return -1;
+#endif
+    {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
+                   sizeof one);
+    }
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(ipv4_host_order);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 ||
+        listen(fd, 16) != 0) {
+#ifdef _WIN32
+        closesocket(fd);
+#else
+        close(fd);
+#endif
+        return -1;
+    }
+    alen = (socklen_t)sizeof a;
+    if (getsockname(fd, (struct sockaddr *)&a, &alen) == 0)
+        port = ntohs(a.sin_port);
+    return ws_listener_common((int)fd, port, origins, origin_count, out);
+}
+
+int ygg_ws_listen6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
+                   const char *const *origins, size_t origin_count,
+                   ygg_ws_listener **out)
+{
+#ifdef _WIN32
+    SOCKET fd;
+#else
+    int fd;
+#endif
+    struct sockaddr_in6 a;
+    socklen_t alen;
+    if (out == NULL)
+        return -1;
+    *out = NULL;
+    if (iw_tcp_init() != 0)
+        return -1;
+    fd = socket(AF_INET6, SOCK_STREAM, 0);
+#ifdef _WIN32
+    if (fd == INVALID_SOCKET)
+        return -1;
+#else
+    if (fd < 0)
+        return -1;
+#endif
+    {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
+                   sizeof one);
+    }
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_port = htons(port);
+    a.sin6_scope_id = scope_id;
+    memcpy(&a.sin6_addr, addr16, 16);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 ||
+        listen(fd, 16) != 0) {
+#ifdef _WIN32
+        closesocket(fd);
+#else
+        close(fd);
+#endif
+        return -1;
+    }
+    alen = (socklen_t)sizeof a;
+    if (getsockname(fd, (struct sockaddr *)&a, &alen) == 0)
+        port = ntohs(a.sin6_port);
+    return ws_listener_common((int)fd, port, origins, origin_count, out);
+}
+
+int ygg_ws_listener_accept(ygg_ws_listener *l, iw_conn **out,
+                           uint64_t timeout_ms)
+{
+    fd_set readable;
+    struct timeval tv;
+    int sel;
+    if (l == NULL || out == NULL || l->closed)
+        return -1;
+    *out = NULL;
+    FD_ZERO(&readable);
+#ifdef _WIN32
+    FD_SET((SOCKET)l->fd, &readable);
+#else
+    FD_SET(l->fd, &readable);
+#endif
+    tv.tv_sec = (long)(timeout_ms / 1000u);
+    tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+    sel = select((int)l->fd + 1, &readable, NULL, NULL, &tv);
+    if (sel == 0)
+        return 0; /* timeout */
+    if (sel < 0)
+        return l->closed ? -1 : 0;
+    for (;;) {
+        /* accept() is guaranteed ready here */
+#ifdef _WIN32
+        SOCKET s = accept((SOCKET)l->fd, NULL, NULL);
+        int sfd;
+        if (s == INVALID_SOCKET) {
+            if (l->closed)
+                return -1;
+            return 0;
+        }
+        sfd = (int)s;
+#else
+        int sfd = accept(l->fd, NULL, NULL);
+        if (sfd < 0) {
+            if (errno == EINTR)
+                continue;
+            return l->closed ? -1 : 0;
+        }
+#endif
+        {
+            iw_conn *raw = NULL;
+            iw_conn *ws;
+            if (iw_socket_wrap_fd(sfd, &raw) != 0) {
+#ifdef _WIN32
+                closesocket((SOCKET)sfd);
+#else
+                close(sfd);
+#endif
+                return 0;
+            }
+            ws = ws_serve_conn(l, raw);
+            if (ws == NULL) {
+                /* connection consumed (closed) by ws_serve_conn; keep
+                 * waiting for the next one only if more are queued */
+                fd_set more;
+                struct timeval zero = {0, 0};
+                FD_ZERO(&more);
+#ifdef _WIN32
+                FD_SET((SOCKET)l->fd, &more);
+#else
+                FD_SET(l->fd, &more);
+#endif
+                if (select((int)l->fd + 1, &more, NULL, NULL, &zero) <= 0)
+                    return 0;
+                continue;
+            }
+            *out = ws;
+            return 1;
+        }
+    }
+}
+
+uint16_t ygg_ws_listener_port(const ygg_ws_listener *l)
+{
+    return l != NULL ? l->port : 0;
+}
+
+void ygg_ws_listener_close(ygg_ws_listener *l)
+{
+    if (l == NULL)
+        return;
+    l->closed = 1;
+#ifdef _WIN32
+    closesocket((SOCKET)l->fd);
+#else
+    close(l->fd);
+#endif
+    free(l);
+}
+
+/* ======================================================================
+ * SOCKS5 client dialer (RFC 1928 + RFC 1929)
+ * ====================================================================== */
+
+static int socks_parse_target(const char *target, char *host, size_t hostcap,
+                              uint16_t *port_out)
+{
+    const char *colon;
+    size_t hostlen;
+    if (target == NULL || host == NULL || hostcap == 0 || port_out == NULL)
+        return 0;
+    if (target[0] == '[') {
+        const char *close_bracket = strchr(target, ']');
+        if (close_bracket == NULL || close_bracket[1] != ':')
+            return 0;
+        hostlen = (size_t)(close_bracket - target - 1);
+        if (hostlen == 0 || hostlen >= hostcap)
+            return 0;
+        memcpy(host, target + 1, hostlen);
+        host[hostlen] = '\0';
+        *port_out = (uint16_t)strtoul(close_bracket + 2, NULL, 10);
+        return *port_out != 0;
+    }
+    colon = strrchr(target, ':');
+    if (colon == NULL || colon == target || colon[1] == '\0')
+        return 0;
+    hostlen = (size_t)(colon - target);
+    if (hostlen == 0 || hostlen >= hostcap)
+        return 0;
+    memcpy(host, target, hostlen);
+    host[hostlen] = '\0';
+    *port_out = (uint16_t)strtoul(colon + 1, NULL, 10);
+    return *port_out != 0;
+}
+
+/* XP-safe dotted-quad parser (inet_pton is absent from the XP headers). */
+static int ygg_lp_parse_ipv4(const char *s, uint8_t out[4])
+{
+    int part;
+    unsigned long v;
+    const char *p = s;
+    char *end;
+    if (s == NULL || *s == '\0')
+        return 0;
+    for (part = 0; part < 4; part++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+        v = strtoul(p, &end, 10);
+        if (v > 255 || end == p)
+            return 0;
+        if (end - p > 1 && *p == '0')
+            return 0; /* no leading zeros, like inet_pton */
+        out[part] = (uint8_t)v;
+        p = end;
+        if (part < 3) {
+            if (*p != '.')
+                return 0;
+            p++;
+        }
+    }
+    return *p == '\0';
+}
+
+int ygg_socks5_client(iw_conn *raw, const char *user, const char *pass,
+                      const char *target, char *err, size_t errcap)
+{
+    linkproto_init_signals();
+    char host[256];
+    uint16_t port = 0;
+    uint8_t buf[600];
+    size_t hostlen;
+    int have_auth = user != NULL && user[0] != '\0';
+    static const char *rep_names[] = {
+        "succeeded", "general SOCKS server failure",
+        "connection not allowed by ruleset", "network unreachable",
+        "host unreachable", "connection refused", "TTL expired",
+        "command not supported", "address type not supported"
+    };
+
+    if (raw == NULL || target == NULL) {
+        if (raw != NULL)
+            raw->ops->destroy(raw);
+        snprintf(err, errcap, "socks5: invalid arguments");
+        return -1;
+    }
+    if (!socks_parse_target(target, host, sizeof host, &port)) {
+        raw->ops->destroy(raw);
+        snprintf(err, errcap, "socks5: invalid target address \"%s\"", target);
+        return -1;
+    }
+    hostlen = strlen(host);
+    if (hostlen > 255) {
+        raw->ops->destroy(raw);
+        snprintf(err, errcap, "socks5: target host name too long");
+        return -1;
+    }
+    /* Greeting: VER=5, NMETHODS, METHODS (0 = none, 2 = user/pass). */
+    if (have_auth) {
+        uint8_t hello[4] = {5, 2, 0, 2};
+        if (raw->ops->write(raw, hello, sizeof hello) != (int)sizeof hello)
+            goto io_error;
+    } else {
+        uint8_t hello[3] = {5, 1, 0};
+        if (raw->ops->write(raw, hello, sizeof hello) != (int)sizeof hello)
+            goto io_error;
+    }
+    if (raw->ops->read(raw, buf, 2) != 2)
+        goto io_error;
+    if (buf[0] != 5) {
+        snprintf(err, errcap, "socks5: bad greeting reply version %u",
+                 (unsigned)buf[0]);
+        goto fail;
+    }
+    if (buf[1] == 0xFF) {
+        snprintf(err, errcap,
+                 "socks5: no acceptable authentication method offered");
+        goto fail;
+    }
+    if (buf[1] == 2) {
+        /* RFC 1929 username/password subnegotiation. */
+        size_t ulen = strlen(user != NULL ? user : "");
+        size_t plen = strlen(pass != NULL ? pass : "");
+        uint8_t auth[512];
+        size_t alen = 0;
+        if (!have_auth) {
+            snprintf(err, errcap,
+                     "socks5: proxy requires username/password authentication");
+            goto fail;
+        }
+        if (ulen > 255 || plen > 255) {
+            snprintf(err, errcap, "socks5: credentials too long");
+            goto fail;
+        }
+        auth[alen++] = 1;
+        auth[alen++] = (uint8_t)ulen;
+        memcpy(auth + alen, user, ulen);
+        alen += ulen;
+        auth[alen++] = (uint8_t)plen;
+        if (plen > 0)
+            memcpy(auth + alen, pass, plen);
+        alen += plen;
+        if (raw->ops->write(raw, auth, alen) != (int)alen)
+            goto io_error;
+        if (raw->ops->read(raw, buf, 2) != 2)
+            goto io_error;
+        if (buf[1] != 0) {
+            snprintf(err, errcap, "socks5: authentication failed (status %u)",
+                     (unsigned)buf[1]);
+            goto fail;
+        }
+    } else if (buf[1] != 0) {
+        snprintf(err, errcap, "socks5: unsupported auth method %u",
+                 (unsigned)buf[1]);
+        goto fail;
+    }
+    /* CONNECT request. */
+    {
+        uint8_t req[512];
+        size_t rlen = 0;
+        uint8_t addr4[4];
+        uint8_t addr6[16];
+        int atyp = 3; /* domain name */
+        if (ygg_lp_parse_ipv4(host, addr4)) {
+            atyp = 1;
+        } else if (ygg_addr_parse(host, addr6)) {
+            atyp = 4;
+        }
+        req[rlen++] = 5; /* VER */
+        req[rlen++] = 1; /* CMD = CONNECT */
+        req[rlen++] = 0; /* RSV */
+        req[rlen++] = (uint8_t)atyp;
+        if (atyp == 1) {
+            memcpy(req + rlen, addr4, 4);
+            rlen += 4;
+        } else if (atyp == 4) {
+            memcpy(req + rlen, addr6, 16);
+            rlen += 16;
+        } else {
+            req[rlen++] = (uint8_t)hostlen;
+            memcpy(req + rlen, host, hostlen);
+            rlen += hostlen;
+        }
+        req[rlen++] = (uint8_t)(port >> 8);
+        req[rlen++] = (uint8_t)(port & 0xFFu);
+        if (raw->ops->write(raw, req, rlen) != (int)rlen)
+            goto io_error;
+    }
+    /* Reply: VER REP RSV ATYP BND.ADDR BND.PORT */
+    if (raw->ops->read(raw, buf, 4) != 4)
+        goto io_error;
+    if (buf[0] != 5) {
+        snprintf(err, errcap, "socks5: bad reply version %u", (unsigned)buf[0]);
+        goto fail;
+    }
+    if (buf[1] != 0) {
+        unsigned rep = buf[1];
+        snprintf(err, errcap, "socks5: proxy refused connection: %s (code %u)",
+                 rep < 9 ? rep_names[rep] : "unknown error", rep);
+        goto fail;
+    }
+    {
+        size_t skip;
+        switch (buf[3]) {
+        case 1: skip = 4; break;
+        case 4: skip = 16; break;
+        case 3: {
+            uint8_t lenb;
+            if (raw->ops->read(raw, &lenb, 1) != 1)
+                goto io_error;
+            skip = lenb;
+            break;
+        }
+        default:
+            snprintf(err, errcap, "socks5: bad address type in reply (%u)",
+                     (unsigned)buf[3]);
+            goto fail;
+        }
+        if (skip > 0 && raw->ops->read(raw, buf, skip) != (int)skip)
+            goto io_error;
+        if (raw->ops->read(raw, buf, 2) != 2)
+            goto io_error;
+    }
+    return 0;
+
+io_error:
+    snprintf(err, errcap, "socks5: I/O error during proxy handshake");
+fail:
+    raw->ops->destroy(raw);
+    return -1;
+}
+
+/* ======================================================================
+ * UNIX domain sockets (unix://)
+ * ====================================================================== */
+
+#ifdef _WIN32
+
+int ygg_unix_connect(const char *path, iw_conn **out, char *err, size_t errcap)
+{
+    (void)path;
+    if (out != NULL)
+        *out = NULL;
+    snprintf(err, errcap,
+             "unix:// is not supported on this platform (Windows XP has no "
+             "AF_UNIX; documented deviation)");
+    return -1;
+}
+
+int ygg_unix_listen(const char *path, ygg_unix_listener **out, char *err,
+                    size_t errcap)
+{
+    (void)path;
+    if (out != NULL)
+        *out = NULL;
+    snprintf(err, errcap,
+             "unix:// is not supported on this platform (Windows XP has no "
+             "AF_UNIX; documented deviation)");
+    return -1;
+}
+
+int ygg_unix_listener_accept(ygg_unix_listener *l, iw_conn **out,
+                             uint64_t timeout_ms)
+{
+    (void)l;
+    (void)out;
+    (void)timeout_ms;
+    return -1;
+}
+
+void ygg_unix_listener_close(ygg_unix_listener *l)
+{
+    (void)l;
+}
+
+#else /* POSIX */
+
+int ygg_unix_connect(const char *path, iw_conn **out, char *err, size_t errcap)
+{
+    int fd;
+    struct sockaddr_un a;
+    if (out == NULL || path == NULL || path[0] == '\0') {
+        snprintf(err, errcap, "unix: invalid socket path");
+        return -1;
+    }
+    *out = NULL;
+    if (strlen(path) >= sizeof a.sun_path) {
+        snprintf(err, errcap, "unix: socket path too long");
+        return -1;
+    }
+    if (iw_tcp_init() != 0) {
+        snprintf(err, errcap, "unix: socket initialization failed");
+        return -1;
+    }
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        snprintf(err, errcap, "unix: socket creation failed");
+        return -1;
+    }
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(fd);
+        snprintf(err, errcap, "dial unix %s: connect failed (%s)", path,
+                 strerror(errno));
+        return -1;
+    }
+    if (iw_socket_wrap_fd(fd, out) != 0) {
+        close(fd);
+        snprintf(err, errcap, "unix: could not wrap socket");
+        return -1;
+    }
+    return 0;
+}
+
+struct ygg_unix_listener {
+    int fd;
+    char path[108];
+    int closed;
+};
+
+int ygg_unix_listen(const char *path, ygg_unix_listener **out, char *err,
+                    size_t errcap)
+{
+    int fd;
+    struct sockaddr_un a;
+    ygg_unix_listener *l;
+    if (out == NULL || path == NULL || path[0] == '\0') {
+        snprintf(err, errcap, "unix: invalid socket path");
+        return -1;
+    }
+    *out = NULL;
+    if (strlen(path) >= sizeof a.sun_path) {
+        snprintf(err, errcap, "unix: socket path too long");
+        return -1;
+    }
+    if (iw_tcp_init() != 0) {
+        snprintf(err, errcap, "unix: socket initialization failed");
+        return -1;
+    }
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        snprintf(err, errcap, "unix: socket creation failed");
+        return -1;
+    }
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+    unlink(path); /* Go's net.Listen("unix") replaces a stale socket */
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 ||
+        listen(fd, 16) != 0) {
+        close(fd);
+        snprintf(err, errcap, "unix: could not listen on %s (%s)", path,
+                 strerror(errno));
+        return -1;
+    }
+    l = (ygg_unix_listener *)calloc(1, sizeof *l);
+    if (l == NULL) {
+        close(fd);
+        snprintf(err, errcap, "unix: out of memory");
+        return -1;
+    }
+    l->fd = fd;
+    snprintf(l->path, sizeof l->path, "%s", path);
+    *out = l;
+    return 0;
+}
+
+int ygg_unix_listener_accept(ygg_unix_listener *l, iw_conn **out,
+                             uint64_t timeout_ms)
+{
+    fd_set readable;
+    struct timeval tv;
+    int sel;
+    if (l == NULL || out == NULL || l->closed)
+        return -1;
+    *out = NULL;
+    FD_ZERO(&readable);
+    FD_SET(l->fd, &readable);
+    tv.tv_sec = (long)(timeout_ms / 1000u);
+    tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+    sel = select(l->fd + 1, &readable, NULL, NULL, &tv);
+    if (sel == 0)
+        return 0;
+    if (sel < 0)
+        return l->closed ? -1 : 0;
+    for (;;) {
+        int sfd = accept(l->fd, NULL, NULL);
+        if (sfd < 0) {
+            if (errno == EINTR)
+                continue;
+            return l->closed ? -1 : 0;
+        }
+        if (iw_socket_wrap_fd(sfd, out) != 0) {
+            close(sfd);
+            return 0;
+        }
+        return 1;
+    }
+}
+
+void ygg_unix_listener_close(ygg_unix_listener *l)
+{
+    if (l == NULL)
+        return;
+    l->closed = 1;
+    close(l->fd);
+    free(l);
+}
+
+#endif /* _WIN32 */
+
+/* ======================================================================
+ * per-interface source-address binding (Go linkTCP.dialerFor)
+ * ====================================================================== */
+
+/* Classification helpers mirroring Go's net.IP predicates. */
+static int ip4_is_unspecified(const uint8_t a[4])
+{
+    return a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0;
+}
+
+static int ip4_is_loopback(const uint8_t a[4])
+{
+    return a[0] == 127;
+}
+
+static int ip4_is_multicast(const uint8_t a[4])
+{
+    return (a[0] & 0xF0u) == 0xE0u;
+}
+
+static int ip4_is_linklocal(const uint8_t a[4])
+{
+    return a[0] == 169 && a[1] == 254;
+}
+
+static int ip4_is_global_unicast(const uint8_t a[4])
+{
+    /* Go: unspecified/loopback/multicast/link-local/broadcast excluded */
+    if (ip4_is_unspecified(a) || ip4_is_loopback(a) ||
+        ip4_is_multicast(a) || ip4_is_linklocal(a))
+        return 0;
+    if (a[0] == 255 && a[1] == 255 && a[2] == 255 && a[3] == 255)
+        return 0;
+    return 1;
+}
+
+static int ip6_is_unspecified(const uint8_t a[16])
+{
+    int i;
+    for (i = 0; i < 16; i++)
+        if (a[i] != 0)
+            return 0;
+    return 1;
+}
+
+static int ip6_is_loopback(const uint8_t a[16])
+{
+    int i;
+    for (i = 0; i < 15; i++)
+        if (a[i] != 0)
+            return 0;
+    return a[15] == 1;
+}
+
+static int ip6_is_multicast(const uint8_t a[16])
+{
+    return a[0] == 0xFF;
+}
+
+static int ip6_is_linklocal(const uint8_t a[16])
+{
+    return a[0] == 0xFE && (a[1] & 0xC0u) == 0x80;
+}
+
+static int ip6_is_global_unicast(const uint8_t a[16])
+{
+    return !ip6_is_unspecified(a) && !ip6_is_loopback(a) &&
+           !ip6_is_multicast(a) && !ip6_is_linklocal(a);
+}
+
+typedef struct sintf_addrs {
+    uint8_t addr16[16];
+    int family; /* 4 or 6 */
+} sintf_addrs;
+
+typedef struct sintf_info {
+    int found;
+    int up;
+    uint32_t index;
+    sintf_addrs addrs[64];
+    size_t count;
+} sintf_info;
+
+static int all_digits(const char *s)
+{
+    if (s == NULL || *s == '\0')
+        return 0;
+    while (*s != '\0') {
+        if (*s < '0' || *s > '9')
+            return 0;
+        s++;
+    }
+    return 1;
+}
+
+#ifdef _WIN32
+
+static void wchar_to_utf8(const WCHAR *w, char *out, size_t cap)
+{
+    int n;
+    if (w == NULL || out == NULL || cap == 0) {
+        if (out != NULL && cap > 0)
+            out[0] = '\0';
+        return;
+    }
+    n = WideCharToMultiByte(CP_ACP, 0, w, -1, out, (int)cap, NULL, NULL);
+    if (n <= 0)
+        out[0] = '\0';
+}
+
+/* Enumerate adapters: find by friendly/adapter name (case-insensitive) or
+ * by interface index, collect up to 64 usable unicast addresses. */
+static void sintf_lookup(const char *sintf, sintf_info *info)
+{
+    ULONG size = 16384;
+    IP_ADAPTER_ADDRESSES *addrs = NULL, *aa;
+    ULONG rc;
+    int numeric = all_digits(sintf);
+    unsigned long want_index = numeric ? strtoul(sintf, NULL, 10) : 0;
+    memset(info, 0, sizeof *info);
+    addrs = (IP_ADAPTER_ADDRESSES *)malloc(size);
+    if (addrs == NULL)
+        return;
+    rc = GetAdaptersAddresses(AF_UNSPEC,
+                              GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                              GAA_FLAG_SKIP_DNS_SERVER,
+                              NULL, addrs, &size);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        IP_ADAPTER_ADDRESSES *grown = (IP_ADAPTER_ADDRESSES *)realloc(addrs, size);
+        if (grown == NULL) {
+            free(addrs);
+            return;
+        }
+        addrs = grown;
+        rc = GetAdaptersAddresses(AF_UNSPEC,
+                                  GAA_FLAG_SKIP_ANYCAST |
+                                  GAA_FLAG_SKIP_MULTICAST |
+                                  GAA_FLAG_SKIP_DNS_SERVER,
+                                  NULL, addrs, &size);
+    }
+    if (rc != NO_ERROR) {
+        free(addrs);
+        return;
+    }
+    for (aa = addrs; aa != NULL; aa = aa->Next) {
+        char friendly[128], adapter[128];
+        wchar_to_utf8(aa->FriendlyName, friendly, sizeof friendly);
+        /* AdapterName is CHAR[] even in the WCHAR structs. */
+        snprintf(adapter, sizeof adapter, "%s", (const char *)aa->AdapterName);
+        if (numeric) {
+            if (aa->IfIndex != (DWORD)want_index &&
+                aa->Ipv6IfIndex != (DWORD)want_index)
+                continue;
+        } else {
+            if (ascii_strcasecmp(sintf, friendly) != 0 &&
+                ascii_strcasecmp(sintf, adapter) != 0)
+                continue;
+        }
+        info->found = 1;
+        info->up = aa->OperStatus == IfOperStatusUp;
+        /* Go uses Ipv6IfIndex for v6 zones, IfIndex for v4. */
+        info->index = numeric && aa->IfIndex == (DWORD)want_index
+                          ? (uint32_t)aa->IfIndex
+                          : (uint32_t)(aa->Ipv6IfIndex != 0 ? aa->Ipv6IfIndex
+                                                           : aa->IfIndex);
+        {
+            IP_ADAPTER_UNICAST_ADDRESS *ua;
+            for (ua = aa->FirstUnicastAddress; ua != NULL && info->count < 64;
+                 ua = ua->Next) {
+                struct sockaddr *sa = ua->Address.lpSockaddr;
+                if (sa == NULL)
+                    continue;
+                if (sa->sa_family == AF_INET) {
+                    struct sockaddr_in *a4 = (struct sockaddr_in *)sa;
+                    memset(info->addrs[info->count].addr16, 0, 16);
+                    memcpy(info->addrs[info->count].addr16, &a4->sin_addr, 4);
+                    info->addrs[info->count].family = 4;
+                    info->count++;
+                } else if (sa->sa_family == AF_INET6) {
+                    struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)sa;
+                    /* Skip v6 addresses not usable for binding (Go's
+                     * interface table skips non-preferred DAD states). */
+                    if (ua->DadState != IpDadStatePreferred &&
+                        ua->DadState != IpDadStateDeprecated)
+                        continue;
+                    memcpy(info->addrs[info->count].addr16, &a6->sin6_addr, 16);
+                    info->addrs[info->count].family = 6;
+                    info->count++;
+                }
+            }
+        }
+        break;
+    }
+    free(addrs);
+}
+
+uint32_t ygg_sintf_index(const char *sintf)
+{
+    sintf_info info;
+    if (sintf == NULL || sintf[0] == '\0')
+        return 0;
+    if (all_digits(sintf))
+        return (uint32_t)strtoul(sintf, NULL, 10);
+    sintf_lookup(sintf, &info);
+    return info.found ? info.index : 0;
+}
+
+#else /* POSIX */
+
+static void sintf_lookup(const char *sintf, sintf_info *info)
+{
+    struct ifaddrs *list = NULL, *ifa;
+    uint32_t want_index;
+    int numeric = all_digits(sintf);
+    memset(info, 0, sizeof *info);
+    if (sintf == NULL || sintf[0] == '\0')
+        return;
+    if (numeric) {
+        want_index = (uint32_t)strtoul(sintf, NULL, 10);
+    } else {
+        want_index = if_nametoindex(sintf);
+    }
+    if (getifaddrs(&list) != 0)
+        return;
+    for (ifa = list; ifa != NULL; ifa = ifa->ifa_next) {
+        int match;
+        if (numeric) {
+            match = ifa->ifa_addr != NULL &&
+                    (uint32_t)if_nametoindex(ifa->ifa_name) == want_index;
+        } else {
+            match = strcmp(ifa->ifa_name, sintf) == 0;
+        }
+        if (!match)
+            continue;
+        info->found = 1;
+        if ((ifa->ifa_flags & IFF_UP) != 0)
+            info->up = 1;
+        info->index = want_index != 0 ? want_index
+                                       : (uint32_t)if_nametoindex(ifa->ifa_name);
+        if (ifa->ifa_addr == NULL)
+            continue;
+        if (ifa->ifa_addr->sa_family == AF_INET && info->count < 64) {
+            struct sockaddr_in *a4 = (struct sockaddr_in *)ifa->ifa_addr;
+            memset(info->addrs[info->count].addr16, 0, 16);
+            memcpy(info->addrs[info->count].addr16, &a4->sin_addr, 4);
+            info->addrs[info->count].family = 4;
+            info->count++;
+        } else if (ifa->ifa_addr->sa_family == AF_INET6 && info->count < 64) {
+            struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)ifa->ifa_addr;
+            memcpy(info->addrs[info->count].addr16, &a6->sin6_addr, 16);
+            info->addrs[info->count].family = 6;
+            info->count++;
+        }
+    }
+    freeifaddrs(list);
+}
+
+uint32_t ygg_sintf_index(const char *sintf)
+{
+    if (sintf == NULL || sintf[0] == '\0')
+        return 0;
+    if (all_digits(sintf))
+        return (uint32_t)strtoul(sintf, NULL, 10);
+    return if_nametoindex(sintf);
+}
+
+#endif /* _WIN32 */
+
+int ygg_sintf_source(const char *sintf, int dst_family,
+                     const uint8_t dst_addr16[16], int dst_is_linklocal,
+                     uint8_t src_addr16_out[16], int *src_family_out,
+                     uint32_t *scope_out, char *err, size_t errcap)
+{
+    sintf_info info;
+    size_t i;
+    int dst_global, dst_ll;
+    if (sintf == NULL || sintf[0] == '\0' || dst_addr16 == NULL ||
+        src_addr16_out == NULL || src_family_out == NULL || scope_out == NULL) {
+        snprintf(err, errcap, "invalid interface binding arguments");
+        return -1;
+    }
+    sintf_lookup(sintf, &info);
+    if (!info.found) {
+        snprintf(err, errcap, "interface \"%s\" not found", sintf);
+        return -1;
+    }
+    if (!info.up) {
+        snprintf(err, errcap, "interface \"%s\" is not up", sintf);
+        return -1;
+    }
+    if (dst_family == 4) {
+        dst_global = ip4_is_global_unicast(dst_addr16);
+        dst_ll = ip4_is_linklocal(dst_addr16);
+    } else {
+        dst_global = ip6_is_global_unicast(dst_addr16);
+        dst_ll = ip6_is_linklocal(dst_addr16);
+    }
+    (void)dst_is_linklocal;
+    for (i = 0; i < info.count; i++) {
+        const uint8_t *src = info.addrs[i].addr16;
+        int src_family = info.addrs[i].family;
+        int src_global, src_ll, bothglobal, bothll, family_match, accept;
+        if (src_family == 4) {
+            src_global = ip4_is_global_unicast(src);
+            src_ll = ip4_is_linklocal(src);
+            family_match = dst_family == 4;
+        } else {
+            src_global = ip6_is_global_unicast(src);
+            src_ll = ip6_is_linklocal(src);
+            family_match = dst_family == 6;
+        }
+        if (!src_global && !src_ll)
+            continue;
+        if (!family_match)
+            continue;
+        bothglobal = src_global == dst_global;
+        bothll = src_ll == dst_ll;
+        /* Go: accept when scope classes match, or as the last address
+         * (addrindex == len(addrs)-1 fallback). */
+        accept = bothglobal || bothll || (i + 1 == info.count);
+        if (!accept)
+            continue;
+        memset(src_addr16_out, 0, 16);
+        memcpy(src_addr16_out, src, src_family == 4 ? 4u : 16u);
+        *src_family_out = src_family;
+        *scope_out = (src_family == 6 && (src_ll || dst_ll)) ? info.index : 0;
+        return 0;
+    }
+    snprintf(err, errcap, "no suitable source address found on interface \"%s\"",
+             sintf);
+    return -1;
+}

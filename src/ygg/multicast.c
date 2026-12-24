@@ -3,7 +3,9 @@
  * multicast.go). Beacon wire format, BLAKE2b-512 keyed hash, version
  * gates, interface selection and announce pacing follow the Go source;
  * discovered peers are added with ygg_node_add_peer using the beacon
- * source address (tcp:// scheme; the C link transport is plain TCP). */
+ * source address (tls:// scheme, like the Go 0.5.15 multicast; the
+ * per-interface listener also speaks TLS, one server handshake per
+ * accepted connection). */
 #include "yggdrasil/multicast.h"
 #include "yggdrasil/blake2b.h"
 #include "yggdrasil/tls13.h"
@@ -603,7 +605,8 @@ static void *mc_accept_worker(void *argument)
             connection = ygg_tls_io(tls);
         }
         (void)ygg_node_accept_conn(m->node, connection, state->priority,
-                                   state->password, state->password_length);
+                                   state->password, state->password_length,
+                                   0 /* TLS is already layered above */);
     }
     return NULL;
 }

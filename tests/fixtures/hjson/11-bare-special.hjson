@@ -1,0 +1,5 @@
+{
+  url: http://example.com/path?x=1&y=2
+  hash_in_bare: value # not a comment
+  quotes: a "b" c
+}

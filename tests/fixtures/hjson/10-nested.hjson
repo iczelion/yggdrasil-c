@@ -1,0 +1,6 @@
+{
+  empty_obj: {}
+  empty_arr: []
+  empty_str: ""
+  nested: { a: { b: { c: [1, {d: 2}] } } }
+}

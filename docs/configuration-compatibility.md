@@ -67,13 +67,36 @@ precedence using two different valid Ed25519 keys. The deterministic key-seed
 primitive is checked against RFC 8032 and Go's `seed || public key` layout in
 `tests/test_keyseed.c`.
 
-## Syntax and remaining compatibility boundary
+## HJSON conformance vs hjson-go/v4 (2026-12-23, D3 closed)
 
-The C parser is self-contained and has no Go/C++ runtime dependency. It covers
-JSON and the HJSON syntax forms exercised by the parser tests and the
-upstream-shaped fixture: comments, bare keys/values, optional commas, rootless
-objects, arrays/objects, escaped and multiline strings, and Unicode escapes.
-It is not yet a full HJSON conformance implementation; obscure HJSON grammar
-cases should be added to the parser tests before claiming complete syntax
-conformance. The typed `NodeConfig` schema/default/key behavior is covered by
-the Windows x86 suite, but broader parser conformance remains a tracked risk.
+The C parser and the HJSON-to-JSON renderer are now fixture-tested against
+the reference parser hjson-go/v4 (the module yggdrasil-go 0.5.16 pins as
+v4.7.1; expected outputs generated with `hjson.Unmarshal` followed by
+`encoding/json` Marshal, which is exactly what the Go nodes do with HJSON
+input). `tests/fixtures/hjson/` holds 21 documents plus their
+`*.expected.json` reference renderings; `tests/test_hjson_conformance.c`
+compares parse+render byte-for-byte (105 checks, all passing). Coverage
+beyond `genconf-0.5.15.hjson`: hash/line/block/trailing comments, bare
+strings, rootless braces, root arrays, root scalars (`42`, `"str"`),
+multiline strings, quoted/bare/weird keys, trailing commas, unicode escapes,
+braces inside strings.
+
+Behaviors aligned with hjson-go/v4 while closing D3:
+
+- Duplicate object keys: the AST retains every occurrence, but the rendered
+  JSON keeps only the last one per key (Go decodes into a map — last wins).
+  `ygg_hjson_object_get` also returns the last occurrence, so typed config
+  decoding is last-wins like Go.
+- Root-level arrays and single root scalars are accepted (hjson-go
+  rootValue() falls back from a brace-less root object to a single value).
+- Number rendering is byte-identical to Go: hjson-go decodes numbers to
+  float64 and `encoding/json` prints the shortest form ('f' notation for
+  1e-6 <= |f| < 1e21, 'e' notation with a cleaned exponent otherwise, `-0`
+  preserved, >2^53 rounded through float64). Verified with a 218-number
+  mass fixture including subnormals (5e-324) and 1.797e308.
+- `0x1F`-style tokens remain bare strings, exactly like hjson-go.
+
+Remaining boundary: comment *preservation* (hjson.Node comment round-trips)
+is not implemented — comments are skipped, as they are by ordinary
+`Unmarshal` in Go. Obscure grammar cases beyond the fixture set should be
+added to `tests/fixtures/hjson` before claiming coverage of those forms.

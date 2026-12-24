@@ -1,0 +1,4 @@
+{
+  str_brace: "has } brace and { another"
+  str_comment: "// not a comment"
+}
