@@ -133,8 +133,25 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
   на XP выбран TAP (wintun не поддерживает XP).
 - [x] **B13. CLI** (Я-2.10): `main.c` (-genconf/-json/-c/--config/-host-udp) и
   `yggstack/main.c` повторяют словарь Go (CLI демона).
-- [ ] **B14. yggdrasilctl — админ-клиент** (Я-2.11): **НЕ ПОРТИРОВАН,
-  добавлено в контракт 2026-12-24.** В Go 0.5.16 это отдельная программа
+- [x] **B14. yggdrasilctl — админ-клиент** (Я-2.11): **ЗАКРЫТ
+  2026-12-24.** Бинарь `yggdrasilctl-c` (Linux + WinXP/MinGW) по
+  спецификации Я-2.11.1–2.11.8 реализован (src/yggdrasilctl/{ctlcore,main}.c,
+  include/yggdrasil/ctlcore.h): флаги в духе Go flag pkg (-h/-help →
+  Usage+RC0, невалидный bool → `invalid boolean value "X" for -json:
+  parse error` + RC2, флаги до команды), резолв endpoint с дефолтами
+  релиза 0.5.16 (Linux unix:///var/run/yggdrasil/yggdrasil.sock,
+  Windows tcp://localhost:9001, HJSON/конфиг с UTF-16 BOM), wire-формат
+  байт-в-байт, юникод-таблицы как tablewriter v1.1.5, -json (MarshalIndent
+  2 пробела), -borders=false, -version, коды 0/1/2, лог-буфер в stdout
+  при panic. Тесты: tests/test_ygg_yggdrasilctl.c (95 проверок Linux /
+  94 Win, стаб-сервер POSIX fork + Win32 CreateThread, работает на XP и
+  без TEMP) + tests/yggdrasilctl_live.sh (51/0 байт-в-байт против
+  релизного yggdrasilctl 0.5.16). Прогнано на Linux, XP (живой прогон
+  против yggstackd :9001, все пути) и DEV-PC Win7 (юнит 94/0, живой
+  против Go-службы :9001; байтовая сверка с установленным 0.5.15 —
+  совпадение кроме строки версии; Go-релиз 0.5.16 для Windows на Win7/XP
+  не запускается — PE OSver=10.0, Go 1.21+ требует Windows 10+).
+  Исходная формулировка задачи: В Go 0.5.16 это отдельная программа
   `cmd/yggdrasilctl` (431 строка: main.go + cmd_line_env.go), в C-порт не
   перенесена — §2.10 контракта раньше неточно подразумевал обратное
   (исправлено). Что УЖЕ готово: админ-сервер admin.c покрывает весь
@@ -222,11 +239,9 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
   (2/53 в одном прогоне, стабильно 51/51 одиночно). Наблюдать.
 
 ---
-Итого сверки (обновлено 2026-12-24, после закрытия C6):
-**[x] 30, [~] 3, [ ] 2**.
+Итого сверки (обновлено 2026-12-24, после закрытия B14):
+**[x] 31, [~] 3, [ ] 1**.
 Остатки: A12 (signed, опционально — в yggdrasil не используется);
-B14 (yggdrasilctl — админ-клиент, Я-2.11 — НЕ ПОРТИРОВАН, добавлено в
-контракт 2026-12-24);
 наблюдаемые
 девиации: B4 (фиксированная таблица команд вместо динамической
 регистрации — на wire не влияет), C1 (свой TCP вместо gVisor —

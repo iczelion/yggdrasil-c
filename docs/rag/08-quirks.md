@@ -1,0 +1,94 @@
+# 08. Грабли и уроки (прочитать ДО первой команды)
+
+Обновлено: 2026-12-24. Источники: ИТОГИ-проекта.md §4, ОТЧЁТ-wintun-DEV-PC.md,
+накопленный опыт сессий 2026-12-09…24.
+
+## Код и сборка
+
+- **CRLF в .c/.h/.md контракта** — файлы в CRLF; патчить ТОЛЬКО python с
+  `newline=''`, иначе ломаются окончания. `tests/*.sh` — LF.
+- **Regex-очистка многострочных C-выражений ЗАПРЕЩЕНА** (уничтожала код):
+  точечные байтовые замены по сверенному repr, всегда assert count.
+- Сборка на XP падает без TEMP → всегда `set TEMP=C:\yggtemp` + `set TMP=…`.
+- MinGW/WinXP (`_WIN32_WINNT=0x0501`): нет inet_ntop (написан свой
+  ctl_inet_ntop), нет InitializeUnicastIpAddressEntry (→memset), MSVCRT qsort
+  UB виснет, у тестов нельзя полагаться на tmpfile() без TEMP (использовать
+  обычные файлы в cwd).
+- Сборка в песочнице: mingw32-make нет — напрямую gcc; `-std=gnu23` для ядра
+  (node.c), чистый c23 для yggdrasilctl; без `_POSIX_C_SOURCE 200809L` не
+  объявлены addrinfo/open_memstream; glob `src/ygg/*.c` затягивает чужой
+  yggheapwrap.c — собирать по спискам Makefile.
+- У собранных в песочнице бинарей слетает +x → chmod +x.
+- open_memstream — только с локальными size_t (не `&(size_t){0}`); setvbuf
+  _IONBF только для реальных stdout/stderr (open_memstream в тестах не трогать).
+- В MSVCRT fprintf(NULL) падает — проверять возврат fopen/tmpfile.
+- Makefile-подстроки матчатся внутри других целей — править полной строкой.
+
+## Ошибки поведения Go (сверено с релизом 0.5.16)
+
+- Go os.Stdout/Stderr НЕбуферизованы; flag.Usage чередует Fprintf(stderr) и
+  Println(stdout) в своём порядке — для байтового совпадения 2>&1 нужны
+  небуферизованные потоки и точный порядок в Usage.
+- `-h/-help/--h/--help` → Usage БЕЗ строки ошибки, RC=0; неизвестный флаг →
+  `flag provided but not defined: -foo` + Usage + RC=2; `-endpoint` без
+  значения → `flag needs an argument: -endpoint`; невалидный bool →
+  `invalid boolean value "X" for -json: parse error` (именно `parse error`,
+  НЕ strconv.ParseBool-обёртка!). Пустой запуск → Usage + RC=0.
+- Правило схемы URL Go: начало [a-zA-Z], далее [a-zA-Z0-9+.-]*, затем ':'
+  БЕЗ `//` (lowercased). `localhost:19500`, `foo`, `//host/x` → `Unknown
+  protocol or malformed address - check your endpoint` + `Fatal error:
+  protocol not supported` RC=1. `tcp:19500`/`tcp://` → `Connecting to TCP
+  socket ` + `Fatal error: dial tcp: missing address` RC=1. Nil-pointer
+  panic ТОЛЬКО без схемы И с ':' в первом сегменте (`127.0.0.1:19500`) —
+  строка контракта «не-URL → TCP-адрес» НЕВЕРНА, воспроизводить релиз.
+- Go url.Parse ПАРСИТ host из `//authority` без схемы — воспроизведено.
+- Справка yggdrasilctl разделена между stdout (Options…Examples, 457 Б) и
+  stderr (ошибка+Usage+defaults, 359 Б) — при сверке снимать потоки раздельно.
+- `$?` после `| head` меряет RC head — RC мерить без конвейера.
+
+## Связь и инструменты
+
+- **ssh к XP (:2227/:2228) — cmd.exe, кавычки съедаются двойным шеллом** —
+  рабочий приём: `ssh … Admin@127.0.0.1 < file.bat` (printf с \r\n!,
+  CP866→iconv). bat с LF молча не выполниться — писать printf с \r\n.
+- **Долгие ssh рвутся** — bat + лог в файл; на DEV-PC долгие bat — только
+  schtasks /create+/run.
+- **taskkill /im cmd.exe на DEV-PC убивает собственный ssh-сеанс!** (оболочка
+  ssh — cmd.exe). Не делать.
+- Сборка Go-бинарей в песочнице OOM (2GB) — не пытаться.
+- JuiceFS (файловая система песочницы) может кратковременно «не видеть»
+  существующий файл (python FileNotFoundError и ls «No such file», при этом
+  gcc файл компилирует) — лечение: повтор, абсолютные пути. Дважды ловил
+  «пропажу» tests/test_ygg_yggdrasilctl.c (один раз файл реально существовал
+  под старым 19-символьным именем test_yggdrasilctl.c — переименовывать!).
+- `$?`, переменные bash, nohup/& — не переживают вызов bash-инструмента;
+  фоновые сервисы — через start_process; long-running bat — не через ssh.
+- fetch_page raw.githubusercontent.com падает — curl -sL работает.
+- grep-фильтр git log на XP по "master" ничего не ловит — findstr по хешу.
+- unix2dos/PowerShell/python/inet_pton/ping6 на XP нет — admin JSON;
+  sh.exe msysgit не парсит `()` в echo — весь текст в двойные кавычки.
+- `/tmp/cnode.sock` — пиринговый адрес, НЕ admin; отвечает мусором — ценен как
+  негативный эталон JSON-декодера.
+
+## Go-релиз yggdrasilctl 0.5.16 и старые Windows
+
+- Официальный `yggdrasilctl.exe` 0.5.16 собран Go 1.27.5, PE OSver=10.0 —
+  на WinXP/Win7 НЕ запускается (висит/отвергается). Go 1.21+ официально
+  требует Windows 10+.
+- 0.5.15 на DEV-PC работает (PE OSver=6.0) — годится как Windows-эталон с
+  поправкой на строку версии.
+- Наш yggdrasilctl-c.exe (MinGW, _WIN32_WINNT=0x0501) работает на XP и Win7 —
+  зафиксировать это в отчётах как преимущество.
+
+## Тестовые ловушки
+
+- Ожидания геометрии таблиц «на глаз» были неверны дважды — брать из
+  фактического эталонного вывода.
+- Дедлок стаб-теста (pipe-захват): parent делал read(pfd[0]) ДО
+  run_client_capture → переставить порядок.
+- Тестовые узлы на XP конкурируют с админ-сокетом демона на :9001
+  (SO_REUSEADDR) — проверки вести на свободных портах.
+- В getPeers поле "remote"; в gettree — живая колонка Sequence (нормализовать
+  при сравнении); в getsessions — живые RX/TX/Uptime.
+- ironwood test_pmon падает под нагрузкой гейта и на HEAD — флак, не регрессия.
+- Количество проверок test_ygg_quic плавает (99–120) от условий — важно 0 fails.

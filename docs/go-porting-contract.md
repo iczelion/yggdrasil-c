@@ -280,17 +280,34 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
 
 ---
 
-### 2.11. cmd/yggdrasilctl — админ-клиент  [Н — НЕ ПОРТИРОВАН; добавлено в контракт 2026-12-24]
+### 2.11. cmd/yggdrasilctl — админ-клиент  [OK — src/yggdrasilctl/, include/yggdrasil/ctlcore.h; закрыт 2026-12-24]
 
 Референс: `cmd/yggdrasilctl/main.go` + `cmd_line_env.go` yggdrasil-go
 v0.5.16 (тег `acedffb`), эталон поведения — официальный релизный бинарь
 `yggdrasilctl` из `yggdrasil-0.5.16-amd64.deb` (дефолты релиза задаются
 ldflags и отличаются от дефолтов исходников — контракт фиксирует ПОВЕДЕНИЕ
 релиза). Назначение: CLI-клиент админ-сокета работающей ноды. В C-порту
-админ-СЕРВЕР уже полностью покрывает словарь 0.5.16 (admin.c: 14 команд,
-имена регистронезависимы, wire-формат совпадает — проверено живыми пробами
-Go-эталона против C-ноды 2026-12-24), но КЛИЕНТА нет: НУЖЕН новый бинарь
-`yggdrasilctl-c` (по конвенции `yggdrasil-c`/`yggstack-c`), Linux + WinXP.
+админ-СЕРВЕР полностью покрывает словарь 0.5.16 (admin.c: 14 команд,
+имена регистронезависимы, wire-формат совпадает). КЛИЕНТ РЕАЛИЗОВАН:
+`yggdrasilctl-c` (по конвенции `yggdrasil-c`/`yggstack-c`), Linux + WinXP
+(ядро `src/yggdrasilctl/ctlcore.c` + `main.c`, заголовок
+`include/yggdrasil/ctlcore.h`; линкует только json.c/hjson.c, без
+node/ironwood). Доп. факты, зафиксированные при закрытии (2026-12-24):
+`-h`/`-help`/`--h`/`--help` в Go flag pkg — особый случай: Usage БЕЗ строки
+ошибки и RC=0 (flag.ExitOnError); невалидный bool-флаг печатает
+`invalid boolean value "X" for -json: parse error` + Usage + RC=2 (текст
+именно `parse error`, не strconv-обёртка — проверено на релизе);
+пустой запуск (нет аргументов после флагов) → Usage + RC=0; `-h` и
+`-version` вместе → Usage + RC=0 (flag pkg выходит до обработки ver).
+ВАЖНО про Windows-эталон: официальный `yggdrasilctl.exe` 0.5.16 собран
+Go 1.27.5 с PE-заголовком OSver=10.0 — на WinXP/Win7 он НЕ запускается
+(загрузчик отвергает/зависает; официальный Go 1.21+ требует Windows 10+),
+поэтому байтовая сверка с эталоном 0.5.16 выполнена на Linux, а на Win7
+DEV-PC — с установленным `yggdrasilctl.exe` 0.5.15 (PE OSver=6.0,
+работает): совпадение байт-в-байт во всём, кроме строки версии
+(0.5.15 vs 0.5.16) и живых значений (RX в getsessions и т.п.). Наш
+`yggdrasilctl-c.exe` собран MinGW с `_WIN32_WINNT=0x0501` и работает на
+WinXP и Win7.
 
 | Пункт | Контракт |
 |---|---|
@@ -390,12 +407,30 @@ Go-эталона против C-ноды 2026-12-24), но КЛИЕНТА не�
     `test_hjson_conformance.c` 105/105 против hjson-go v4.7.1 на
     дельта-фикстурах (tests/fixtures/hjson/, 42 файла) + фиксы hjson.c/json.c.
 
-11. [ ] **Я-2.11 yggdrasilctl (админ-клиент)** — НЕ ПОРТИРОВАН
-    (добавлено в контракт 2026-12-24). Спецификация §2.11. Сделать:
-    `yggdrasilctl-c` (Linux + WinXP) с полным CLI-контрактом 0.5.16,
-    unit+live тесты, байтовая сверка с релизным Go `yggdrasilctl`
-    0.5.16. Админ-серверная сторона в C уже готова (§2.5) — клиент
-    пишется поверх существующего wire-формата.
+11. [x] **Я-2.11 yggdrasilctl (админ-клиент)** — ЗАКРЫТ 2026-12-24:
+    `yggdrasilctl-c` (Linux + WinXP) с полным CLI-контрактом 0.5.16
+    (§2.11, Я-2.11.1–2.11.8). Ядро `src/yggdrasilctl/ctlcore.c` +
+    `main.c`, `include/yggdrasil/ctlcore.h`; табличный вывод повторяет
+    tablewriter v1.1.5 (юникод-рамки, display_width по UTF-8), `-json` =
+    MarshalIndent 2 пробела, семантика Go json.Decoder в приёме ответа
+    (invalid character/unexpected EOF/EOF), лог-буфер печатается в stdout
+    только при panic, порядок чередования stdout/stderr в Usage как в Go
+    (небуферизованные потоки). Тесты: `tests/test_ygg_yggdrasilctl.c`
+    (95 проверок на Linux / 94 на Win — форк vs CreateThread стаб-сервер,
+    байтовая сверка wire-запроса `{"request":"getself","arguments":{}}\n`,
+    форматтеры, флаги, url.Parse-subset, геометрия таблиц, точный JSON
+    re-indent) — зелёный на Linux, XP (в т.ч. БЕЗ переменной TEMP — Win32-
+    ветка использует обычные файлы, не tmpfile()) и Win7; live
+    `tests/yggdrasilctl_live.sh` против релизного Go `yggdrasilctl`
+    0.5.16 на живой C-ноде — 51/0 байт-в-байт (все команды, -json,
+    -borders=false, -version, usage/-h с кодами возврата, 16 ошибочных
+    путей). XP: `yggdrasilctl-c.exe` собран MinGW (200381 Б), живой прогон
+    против yggstackd tcp://localhost:9001 — все команды + -json +
+    -borders=false + ошибочные пути, RC совпадают с релизом, дефолтный
+    endpoint резолвится в 127.0.0.1 без IPv6. DEV-PC (Win7 x64): юнит 94/0,
+    живой прогон против Go-службы 127.0.0.1:9001 и байтовая сверка с
+    установленным yggdrasilctl.exe 0.5.15 — совпадение во всём, кроме
+    строки версии (см. §2.11 про OSver=10.0 у Go-релиза 0.5.16).
 
 **Правила сверки (контракт процесса)**
 - Каждый пункт закрывается тестом (unit или live) + коммитом на XP.
