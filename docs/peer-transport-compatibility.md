@@ -150,7 +150,8 @@ temporary Go helper and logs; failures retain artifacts automatically.
   ws client+listener), IPv6 transport, multicast discovery over tls://, and
   per-interface binding (`?sintf=` / InterfacePeers, error text
   `interface "name" not found`). See "Link schemes and peering URI
-  contract" above; quic remains the single documented deviation.
+  contract" above; the quic:// deviation was CLOSED 2026-12-24 (full QUIC
+  v1 transport, see below).
 - DONE (2026-12-23): handshake negative cases (`test_peer_handshake.c`,
   49 checks: bad preamble/length/signature/key field, wrong password,
   truncated packets, wrong major/minor version) and the URI contract suite
@@ -236,10 +237,18 @@ Go-verbatim contract points (asserted in test_peer_uri.c):
 
 Documented deviations (deliberate, tested):
 
-- `quic://` is accepted at addPeer time but dialing fails with
-  `QUIC transport is not supported by this C port` and listening is
-  rejected (Go 0.5.16 ships QUIC links). This is the only missing link
-  carrier.
+- ~~`quic://` is accepted at addPeer time but dialing fails~~ CLOSED
+  2026-12-24: `quic://` now dials and listens with a full QUIC v1
+  transport (RFC 9000/9001) that is wire-compatible with yggdrasil
+  0.5.16 / quic-go v0.66.0. Verified live in both directions
+  (C->Go and Go->C): Ironwood session up, HTTP 200 OK, stable for
+  minutes. Covered by tests/test_quic.c (loopback handshake, echo up
+  to 60000 bytes, key update in both directions, zero-length SCID).
+  Remaining deliberate deviations inside the QUIC transport itself:
+  connection migration is not performed (NEW_CONNECTION_ID frames
+  are parsed and ignored; the single link never migrates), and
+  PATH_CHALLENGE is accepted but not answered with PATH_RESPONSE
+  (RFC 9000 8.2.2) -- neither occurs on the yggdrasil link path.
 - `unix://` dial failures report `unix: invalid socket path` / a C errno
   string instead of Go's net.OpError formatting.
 - `?key=` requires exactly 64 hex characters. This matches Go 0.5.16

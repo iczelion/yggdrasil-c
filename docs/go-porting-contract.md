@@ -319,7 +319,9 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
 5. [OK] Я-2.2 link: TCP, TLS (+SNI), UNIX-сокеты, SOCKS-дозвон,
    WS/WSS — все схемы реализованы (`node.c` разбор схемы, `linkproto.c`
    дозвон/листening); per-interface binding (`sintf` → InterfacePeers) —
-   реальная привязка к интерфейсу (`ygg_sintf_source`). QUIC —
+   реальная привязка к интерфейсу (`ygg_sintf_source`). QUIC — ЗАКРЫТО
+   2026-12-24: quic:// dial/listen реализованы (quic.c/quic_tls.c),
+   совместимы с Go 0.5.16 / quic-go v0.66.0.
    Go-дословный отказ (единственная транспортная девиация, задокументировано
    `docs/peer-transport-compatibility.md`). Тесты (проверено прогоном
    2026-12-24): `test_linkproto` 38/38 (ws_loopback, ws_health_and_rejections,

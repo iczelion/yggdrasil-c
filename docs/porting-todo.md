@@ -68,7 +68,9 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
 - [x] **B6. link TCP + URI** (Я-2.2.1–2.2.5, частично): TCP-транспорт +
   URI-параметры `key=HEX&priority=N&password=TEXT&maxbackoff=4m` (help
   yggdrasil-c/yggstack-c; `#<64-hex>` = C-pin-расширение).
-- [x] **B7. TLS/UNIX/SOCKS/QUIC/WS/WSS** (Я-2.2): **ЗАКРЫТО 2026-12-23.**
+- [x] **B7. TLS/UNIX/SOCKS/QUIC/WS/WSS** (Я-2.2): **ЗАКРЫТО 2026-12-23;
+  quic:// dial/listen ДОПОЛНЕНО и ЗАКРЫТО 2026-12-24** (полноценный QUIC v1,
+  совместимый с quic-go v0.66.0).
   TLS 1.3 (`66d0d18`, 123 проверки test_link_tls) + `tls://` с `?sni=`
   (SNI по умолчанию из hostname, как Go 0.5.16). Все носители в
   `linkproto.c`+`node.c`: tcp/tls/unix/socks/sockstls/ws (клиент и
@@ -80,9 +82,13 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
   («interface "name" not found»). Evidence: `test_linkproto` 38/38,
   `test_link_peering` 19/19, `test_peer_uri` 57/57 (живые ws:// и unix://
   лупбеки, up:true с обеих сторон). Девиация (задокументирована в
-  peer-transport-compatibility.md): `quic://` принимается addPeer, но
-  dial/listen отвечают «QUIC transport is not supported by this C port»
-  (в 0.5.16 QUIC есть).
+  peer-transport-compatibility.md): ~~`quic://` принимается addPeer, но
+  dial/listen отвечают «QUIC transport is not supported by this C port»~~
+  **ЗАКРЫТО 2026-12-24**: quic:// реализован (src/ygg/quic.c + quic_tls.c),
+  dial/listen/accept/close работают, совместимость с Go 0.5.16 / quic-go
+  v0.66.0 проверена живым стендом в обе стороны (HTTP 200, up:true,
+  стабильно минутами), tests/test_quic.c (echo до 60000, key update,
+  zero-length SCID).
 - [x] **B8. handshake** (Я-2.3): `peer_handshake.c:22` — `total = 123u`,
   преамбула "meta" + TLV + подпись BLAKE2b-512(password)/Ed25519; ошибки
   malformed. Tests: `test_peer_handshake.c` + live-интероп с Go.
@@ -205,7 +211,7 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
 девиации: B4 (фиксированная таблица команд вместо динамической
 регистрации — на wire не влияет), C1 (свой TCP вместо gVisor —
 осознанная, постоянная), E3 (наблюдение за флаками test_admin).
-Единственная транспортная девиация: quic:// (в 0.5.16 есть, у нас
+Транспортных девиаций больше нет: quic:// ЗАКРЫТ 2026-12-24 (был
 Go-дословный отказ, задокументировано).
 
 ---
