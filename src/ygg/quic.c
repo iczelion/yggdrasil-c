@@ -34,6 +34,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <process.h>   /* _beginthreadex */
 #else
 #include <unistd.h>
 #include <fcntl.h>
@@ -52,6 +53,7 @@
 #include "yggdrasil/tls13.h"
 #include "yggdrasil/tls13_crypto.h"
 #include "ironwood/iw_crypto.h"
+#include "ironwood/iw_platform.h"
 
 /* ---- debug tracing (YGG_QUIC_DEBUG=1) ---- */
 
@@ -120,28 +122,9 @@ static int quic_socket_nonblock(quic_sock_t s, int on)
 }
 #endif
 
-static uint64_t iw_now_ms(void)
-{
-#ifdef _WIN32
-    return (uint64_t)GetTickCount64();
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-#endif
-}
-
-static void iw_sleep_ms(uint64_t ms)
-{
-#ifdef _WIN32
-    Sleep((DWORD)ms);
-#else
-    struct timespec ts;
-    ts.tv_sec = (time_t)(ms / 1000u);
-    ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
-    nanosleep(&ts, NULL);
-#endif
-}
+/* iw_now_ms() and iw_sleep_ms() come from ironwood (iw_platform.h):
+ * the Win32 builds use GetTickCount(), which exists on Windows XP
+ * (GetTickCount64 is Vista+ and must not be used). */
 
 /* ---- connection lock (stream ops vs. service/rx threads) ---- */
 
@@ -335,6 +318,9 @@ typedef struct quic_tp {
 } quic_tp;
 
 static void quic_fill_our_tp(quic_tp *tp, const uint8_t *scid, size_t scid_len);
+
+/* per-direction stream buffer (rx window / tx queue) */
+#define QUIC_STREAM_BUF (256u * 1024u)
 static size_t quic_tp_marshal(uint8_t *out, const quic_tp *tp, int is_server,
                               const uint8_t *odcid, size_t odcid_len);
 static int quic_tp_parse(quic_tp *tp, const uint8_t *data, size_t len);
@@ -544,9 +530,12 @@ static void quic_fill_our_tp(quic_tp *tp, const uint8_t *scid, size_t scid_len)
     tp->max_idle_timeout_ms = YGG_QUIC_DEFAULT_IDLE_MS;
     tp->max_udp_payload_size = YGG_QUIC_DEFAULT_MAX_UDP_PAYLOAD;
     tp->initial_max_data = YGG_QUIC_DEFAULT_MAX_DATA;
-    tp->initial_max_stream_data_bidi_local = YGG_QUIC_DEFAULT_MAX_STREAM_DATA;
-    tp->initial_max_stream_data_bidi_remote = YGG_QUIC_DEFAULT_MAX_STREAM_DATA;
-    tp->initial_max_stream_data_uni = YGG_QUIC_DEFAULT_MAX_STREAM_DATA;
+    /* the advertised stream window MUST NOT exceed our receive buffer
+     * (QUIC_STREAM_BUF) — otherwise the peer may send more than we can
+     * hold and ACKed payload would have to be dropped. */
+    tp->initial_max_stream_data_bidi_local = QUIC_STREAM_BUF;
+    tp->initial_max_stream_data_bidi_remote = QUIC_STREAM_BUF;
+    tp->initial_max_stream_data_uni = QUIC_STREAM_BUF;
     tp->initial_max_streams_bidi = YGG_QUIC_DEFAULT_MAX_STREAMS_BIDI;
     tp->initial_max_streams_uni = YGG_QUIC_DEFAULT_MAX_STREAMS_UNI;
     tp->ack_delay_exponent = 3;      /* quic-go default */
@@ -719,6 +708,13 @@ typedef struct pn_space {
     /* ack ranges recorded for outgoing ACKs (largest + list of ranges) */
     uint64_t ack_ranges[32][2]; /* [start,end] inclusive, descending */
     int ack_range_count;
+    /* every received packet number as merged ranges (RFC 9000 §13.2.1:
+     * ACKs must be built from what was actually received, not just the
+     * contiguous run ending at rx_largest — packets before a gap would
+     * otherwise never be acknowledged). */
+#define QUIC_ACK_MAX_RANGES 16
+    uint64_t rx_ranges[QUIC_ACK_MAX_RANGES][2]; /* [lo,hi] desc, merged */
+    int rx_range_count;
     int have_ack_to_send;
     uint64_t largest_rx_time_ms;
 } pn_space;
@@ -728,8 +724,50 @@ static void pn_space_init(pn_space *ps)
     memset(ps, 0, sizeof *ps);
 }
 
+static void pn_space_rx_range_add(pn_space *ps, uint64_t pn)
+{
+    /* insert pn into the descending merged rx_ranges list */
+    int i, j;
+    uint64_t lo = pn, hi = pn;
+    for (i = 0; i < ps->rx_range_count; ) {
+        uint64_t rlo = ps->rx_ranges[i][0], rhi = ps->rx_ranges[i][1];
+        if (rhi + 1u >= lo && rlo <= hi + 1u) { /* overlap or adjacent */
+            if (rlo < lo) lo = rlo;
+            if (rhi > hi) hi = rhi;
+            for (j = i; j + 1 < ps->rx_range_count; j++) {
+                ps->rx_ranges[j][0] = ps->rx_ranges[j + 1][0];
+                ps->rx_ranges[j][1] = ps->rx_ranges[j + 1][1];
+            }
+            ps->rx_range_count--;
+        } else {
+            i++;
+        }
+    }
+    if (ps->rx_range_count >= QUIC_ACK_MAX_RANGES) {
+        /* keep the highest ranges (RFC 9000 allows acking less) */
+        if (hi < ps->rx_ranges[ps->rx_range_count - 1][0])
+            return;
+        ps->rx_range_count--;
+    }
+    /* insert [lo,hi] keeping descending order */
+    {
+        int pos = ps->rx_range_count;
+        for (i = 0; i < ps->rx_range_count; i++) {
+            if (lo > ps->rx_ranges[i][1]) { pos = i; break; }
+        }
+        for (j = ps->rx_range_count; j > pos; j--) {
+            ps->rx_ranges[j][0] = ps->rx_ranges[j - 1][0];
+            ps->rx_ranges[j][1] = ps->rx_ranges[j - 1][1];
+        }
+        ps->rx_ranges[pos][0] = lo;
+        ps->rx_ranges[pos][1] = hi;
+        ps->rx_range_count++;
+    }
+}
+
 static void pn_space_on_rx(pn_space *ps, uint64_t pn)
 {
+    pn_space_rx_range_add(ps, pn);
     if (!ps->have_rx) {
         ps->have_rx = 1;
         ps->rx_largest = pn;
@@ -875,14 +913,21 @@ typedef struct crypto_in {
 
 /* ---- stream buffers (single bidi stream, id 0) ---- */
 
-#define QUIC_STREAM_BUF (256u * 1024u)
-
 typedef struct quic_stream {
+    /* Receive side: an offset-addressed window [rx_base, rx_base+rx_cap).
+     * Stream data is stored at its ABSOLUTE stream offset, so out-of-order
+     * frames are buffered instead of discarded (RFC 9000 §2.2 / §13: an
+     * ACKed packet's payload must be kept — dropping it would leave a
+     * permanent hole the sender believes was delivered). */
     uint8_t *rx;
     size_t rx_cap;
-    size_t rx_head;    /* read offset */
-    size_t rx_len;     /* bytes buffered */
-    size_t rx_off_next;/* next contiguous stream offset expected */
+    uint64_t rx_base;     /* absolute stream offset of rx[0] */
+    uint64_t rx_app_off;  /* next absolute offset to hand to the app */
+    uint64_t rx_off_next; /* contiguous received watermark (absolute) */
+    /* per-byte "received" bitmap over the window: 1 bit per stream byte.
+     * An interval list was tried first and deadlocked when it overflowed
+     * under loss — the bitmap is exact and bounded. */
+    uint8_t *rx_seen;
     int rx_fin;
     uint64_t rx_max;   /* our advertised max for the peer */
     int rx_blocked_reported;
@@ -893,6 +938,17 @@ typedef struct quic_stream {
     size_t tx_sent;    /* bytes sent at least once within tx[] */
     size_t tx_len;     /* bytes queued in tx[] */
     size_t tx_off_base;/* stream offset of tx[0] (grows when compacting) */
+    size_t resend_off; /* retransmission cursor within tx[] */
+    /* contiguous acked watermark (absolute stream offset): every byte
+     * below it was acknowledged. tx_head only ever advances to this —
+     * acknowledging a packet that carries a later range must NOT skip
+     * over a hole left by a lost packet (RFC 9000 §13.1: stream data is
+     * acknowledged per packet, the sender tracks offsets). */
+    uint64_t tx_acked_upto;
+    /* acked ranges above tx_acked_upto waiting to be connected */
+#define QUIC_ACK_IV 16
+    uint64_t acked_iv[QUIC_ACK_IV][2];
+    int acked_iv_count;
     int tx_fin;
     int tx_fin_sent;   /* FIN already put on the wire — do not repeat it */
     uint64_t tx_max;   /* peer's advertised max for us */
@@ -957,6 +1013,9 @@ typedef struct ygg_quic_conn {
     int tx_key_updates;
     /* packet number spaces */
     pn_space space[QLEVEL_COUNT];
+    /* RFC 9002 §A.3: largest packet number of OURS the peer has acked
+     * (learned from incoming ACK frames) — used for loss detection. */
+    uint64_t largest_acked_pn[QLEVEL_COUNT];
     /* sent packets */
     sent_pkt sent[QUIC_MAX_SENT];
     /* crypto streams */
@@ -1019,6 +1078,30 @@ static int quic_send_datagram(ygg_quic_conn *c, const uint8_t *data, size_t len)
 static void quic_conn_service(ygg_quic_conn *c);
 
 
+
+/* Record that stream bytes [s,e) have been received (already stored in the
+ * rx window) and advance the contiguous watermark as far as possible. */
+static void rx_mark_received(quic_stream *st, uint64_t s, uint64_t e)
+{
+    uint64_t i;
+    if (e <= s || st->rx_seen == NULL)
+        return;
+    if (s < st->rx_base)
+        s = st->rx_base;
+    if (e > st->rx_base + st->rx_cap)
+        e = st->rx_base + st->rx_cap;
+    for (i = s; i < e; i++) {
+        uint64_t b = i - st->rx_base;
+        st->rx_seen[b >> 3] |= (uint8_t)(1u << (b & 7u));
+    }
+    /* advance the contiguous watermark over every received byte */
+    while (st->rx_off_next < st->rx_base + st->rx_cap) {
+        uint64_t b = st->rx_off_next - st->rx_base;
+        if ((st->rx_seen[b >> 3] & (1u << (b & 7u))) == 0)
+            break;
+        st->rx_off_next++;
+    }
+}
 
 /* ---- frame processing (RFC 9000 §19) ---- */
 
@@ -1235,37 +1318,50 @@ static int quic_process_frames(ygg_quic_conn *c, int level,
             if (c->st.rx == NULL) {
                 c->st.rx_cap = QUIC_STREAM_BUF;
                 c->st.rx = (uint8_t *)malloc(c->st.rx_cap);
-                if (c->st.rx == NULL)
+                c->st.rx_seen = (uint8_t *)calloc(1, c->st.rx_cap / 8u + 1u);
+                if (c->st.rx == NULL || c->st.rx_seen == NULL) {
+                    free(c->st.rx);
+                    c->st.rx = NULL;
                     return -1;
+                }
                 c->st.rx_max = c->st.rx_cap;
+                c->st.rx_base = 0;
+                c->st.rx_app_off = 0;
+                c->st.rx_off_next = 0;
                 c->rx_max_data = YGG_QUIC_DEFAULT_MAX_DATA;
             }
             c->stream_open_seen = 1;
-            QD("STREAM rx: soff=%llu slen=%llu rx_cap=%u rx_off_next=%u rx_head=%u rx_len=%u",
+            QD("STREAM rx: soff=%llu slen=%llu rx_cap=%u rx_off_next=%llu rx_base=%llu",
                (unsigned long long)soff, (unsigned long long)slen,
-               (unsigned)c->st.rx_cap, (unsigned)c->st.rx_off_next,
-               (unsigned)c->st.rx_head, (unsigned)c->st.rx_len);
-            if (soff + slen <= c->st.rx_cap) {
-                if (soff == c->st.rx_off_next) {
-                    /* contiguous: append after the buffered bytes */
-                    size_t at = c->st.rx_head + c->st.rx_len;
-                    if (at + slen <= c->st.rx_cap) {
-                        memcpy(c->st.rx + at, p + off, (size_t)slen);
-                        c->st.rx_len += (size_t)slen;
-                        c->st.rx_off_next += (size_t)slen;
-                        QD("STREAM rx: appended, rx_len=%u rx_off_next=%u",
-                           (unsigned)c->st.rx_len, (unsigned)c->st.rx_off_next);
-                    } else {
-                        QD("STREAM rx: buffer full at=%u slen=%llu cap=%u",
-                           (unsigned)at, (unsigned long long)slen,
-                           (unsigned)c->st.rx_cap);
-                    }
-                } else if (soff > c->st.rx_off_next) {
-                    /* out of order: for simplicity copy at absolute offset */
-                    QD("STREAM rx: out of order, dropped (soff > rx_off_next)");
+               (unsigned)c->st.rx_cap, (unsigned long long)c->st.rx_off_next,
+               (unsigned long long)c->st.rx_base);
+            {
+                /* clip to the window: a retransmitted chunk may START below
+                 * rx_base (already consumed) and END above it (the new data
+                 * that fills the current hole) — such straddlers must be
+                 * stored for the in-window part, not dropped, or the hole
+                 * would never fill (the sender already counts them as
+                 * delivered because the packet was ACKed). */
+                uint64_t ws = c->st.rx_base;
+                uint64_t we = c->st.rx_base + c->st.rx_cap;
+                uint64_t s0 = soff, e0 = soff + slen;
+                if (e0 <= ws) {
+                    QD("STREAM rx: duplicate below window, ignored");
+                } else if (s0 >= we) {
+                    QD("STREAM rx: beyond window (soff=%llu slen=%llu base=%llu cap=%u) dropped",
+                       (unsigned long long)soff, (unsigned long long)slen,
+                       (unsigned long long)c->st.rx_base, (unsigned)c->st.rx_cap);
+                } else {
+                    uint64_t cs = s0 < ws ? ws : s0;
+                    uint64_t ce = e0 > we ? we : e0;
+                    memcpy(c->st.rx + (cs - ws), p + off + (cs - s0),
+                           (size_t)(ce - cs));
+                    rx_mark_received(&c->st, cs, ce);
+                    QD("STREAM rx: stored [%llu,%llu) rx_off_next=%llu app_off=%llu",
+                       (unsigned long long)cs, (unsigned long long)ce,
+                       (unsigned long long)c->st.rx_off_next,
+                       (unsigned long long)c->st.rx_app_off);
                 }
-            } else {
-                QD("STREAM rx: too big, dropped");
             }
             if (fin && !c->st.rx_fin) {
                 c->st.rx_fin = 1;
@@ -1434,6 +1530,42 @@ static int quic_process_frames(ygg_quic_conn *c, int level,
 static void quic_on_ack(ygg_quic_conn *c, int level, uint64_t lo, uint64_t hi)
 {
     int i;
+    QD("on_ack level=%d lo=%llu hi=%llu tx_acked_upto=%llu tx_head=%u tx_off_base=%u",
+       level, (unsigned long long)lo, (unsigned long long)hi,
+       (unsigned long long)c->st.tx_acked_upto, (unsigned)c->st.tx_head,
+       (unsigned)c->st.tx_off_base);
+    /* RFC 9002 §6.1: an acked packet with a much higher number declares
+     * older packets lost (packet threshold) — free their sent[] slots so
+     * the array cannot fill up with entries that will never be acked, and
+     * schedule retransmission of the stream/crypto data they carried. */
+    if (hi > c->largest_acked_pn[level])
+        c->largest_acked_pn[level] = hi;
+    {
+    uint64_t largest_acked = c->largest_acked_pn[level];
+    for (i = 0; i < QUIC_MAX_SENT; i++) {
+        sent_pkt *sp = &c->sent[i];
+        if (!sp->in_use || sp->level != level)
+            continue;
+        if (sp->pn <= hi && sp->pn >= lo)
+            continue; /* this range covers it — handled below */
+        if (largest_acked >= 4 && sp->pn + 3u < largest_acked) {
+            QD("lost packet pn=%llu (largest_acked=%llu) level=%d",
+               (unsigned long long)sp->pn, (unsigned long long)largest_acked,
+               level);
+            if (sp->stream_off != (size_t)-1 && sp->stream_len != 0) {
+                quic_stream *st = &c->st;
+                size_t idx = sp->stream_off + sp->stream_len - st->tx_off_base;
+                if (idx > st->tx_head && idx <= st->tx_len && !c->stream_resend) {
+                    c->stream_resend = 1;
+                    st->resend_off = st->tx_head;
+                }
+            }
+            if (sp->crypto_off != (size_t)-1)
+                c->crypto_resend[level] = 1;
+            sp->in_use = 0;
+        }
+    }
+    }
     for (i = 0; i < QUIC_MAX_SENT; i++) {
         sent_pkt *sp = &c->sent[i];
         if (!sp->in_use || sp->level != level)
@@ -1452,16 +1584,72 @@ static void quic_on_ack(ygg_quic_conn *c, int level, uint64_t lo, uint64_t hi)
         if (sp->stream_off != (size_t)-1) {
             quic_stream *st = &c->st;
             /* sp->stream_off is an absolute stream offset; tx_head is an
-             * index into tx[] — convert. */
-            size_t abs_end = sp->stream_off + sp->stream_len;
-            if (abs_end >= st->tx_off_base) {
-                size_t idx = abs_end - st->tx_off_base;
+             * index into tx[] — convert. The watermark advances only
+             * CONTIGUOUSLY: a hole below the acked range must not be
+             * skipped, or the lost bytes would never be retransmitted. */
+            uint64_t s0 = (uint64_t)sp->stream_off;
+            uint64_t e0 = s0 + (uint64_t)sp->stream_len;
+            int merged = 0;
+            if (s0 <= st->tx_acked_upto) {
+                if (e0 > st->tx_acked_upto)
+                    st->tx_acked_upto = e0;
+                merged = 1;
+            } else {
+                /* record [s0,e0) and merge later if it connects */
+                int k;
+                for (k = 0; k < st->acked_iv_count; k++) {
+                    if (st->acked_iv[k][1] + 1u >= s0 &&
+                        st->acked_iv[k][0] <= e0 + 1u) {
+                        if (st->acked_iv[k][0] > s0) st->acked_iv[k][0] = s0;
+                        if (st->acked_iv[k][1] < e0) st->acked_iv[k][1] = e0;
+                        merged = 1;
+                        break;
+                    }
+                }
+                if (!merged && st->acked_iv_count < QUIC_ACK_IV) {
+                    st->acked_iv[st->acked_iv_count][0] = s0;
+                    st->acked_iv[st->acked_iv_count][1] = e0;
+                    st->acked_iv_count++;
+                }
+            }
+            /* connect any pending intervals to the watermark */
+            {
+                int k, j;
+                int again = 1;
+                while (again) {
+                    again = 0;
+                    for (k = 0; k < st->acked_iv_count; k++) {
+                        if (st->acked_iv[k][0] <= st->tx_acked_upto + 1u) {
+                            if (st->acked_iv[k][1] > st->tx_acked_upto)
+                                st->tx_acked_upto = st->acked_iv[k][1];
+                            for (j = k; j + 1 < st->acked_iv_count; j++) {
+                                st->acked_iv[j][0] = st->acked_iv[j + 1][0];
+                                st->acked_iv[j][1] = st->acked_iv[j + 1][1];
+                            }
+                            st->acked_iv_count--;
+                            again = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            QD("on_ack stream: s0=%llu e0=%llu upto=%llu iv=%d tx_len=%u",
+               (unsigned long long)s0, (unsigned long long)e0,
+               (unsigned long long)st->tx_acked_upto, st->acked_iv_count,
+               (unsigned)st->tx_len);
+            if (st->tx_acked_upto >= st->tx_off_base) {
+                size_t idx = (size_t)(st->tx_acked_upto - st->tx_off_base);
                 if (idx > st->tx_head && idx <= st->tx_len)
                     st->tx_head = idx;
             }
         }
         sp->in_use = 0;
     }
+    /* RFC 9002 §6.2.1: reset the PTO backoff on newly acked packets, and
+     * stop resending stream data once everything sent is acknowledged. */
+    c->pto_count = 0;
+    if (c->st.tx_head >= c->st.tx_sent)
+        c->stream_resend = 0;
     if (level == QLEVEL_HANDSHAKE && c->handshake_done)
         c->handshake_confirmed = 1;
 }
@@ -1484,8 +1672,15 @@ static void quic_on_pto(ygg_quic_conn *c)
         if (c->crypto_out[level].len > c->crypto_out[level].acked)
             c->crypto_resend[level] = 1;
     }
-    if (c->st.tx_len > 0 && c->st.tx_sent > c->st.tx_head)
+    QD("PTO state: tx_len=%u tx_sent=%u tx_head=%u off_base=%u resend=%d tx_max=%llu tx_max_data=%llu",
+       (unsigned)c->st.tx_len, (unsigned)c->st.tx_sent, (unsigned)c->st.tx_head,
+       (unsigned)c->st.tx_off_base, c->stream_resend,
+       (unsigned long long)c->st.tx_max, (unsigned long long)c->tx_max_data);
+    if (c->st.tx_len > 0 && c->st.tx_sent > c->st.tx_head &&
+        !c->stream_resend) {
         c->stream_resend = 1;
+        c->st.resend_off = c->st.tx_head;
+    }
     /* allow the FIN to be retransmitted after a PTO */
     if (c->st.tx_fin)
         c->st.tx_fin_sent = 0;
@@ -1588,36 +1783,27 @@ static int quic_try_rx_key_update(ygg_quic_conn *c, int kp,
 
 static void pn_space_build_ranges(pn_space *ps)
 {
-    /* rebuild the descending list of received ranges from rx_largest and
-     * rx_bitmap (bit i set => rx_largest-1-i received) */
-    int count = 0;
-    uint64_t hi = ps->rx_largest;
-    uint64_t lo = ps->rx_largest;
-    int i;
-    if (!ps->have_rx) {
+    /* ACK every received packet number: the full merged range list, not
+     * just the contiguous run ending at rx_largest (RFC 9000 §13.2.1). */
+    int i, n;
+    if (!ps->have_rx || ps->rx_range_count == 0) {
         ps->ack_range_count = 0;
         return;
     }
-    /* first range: walk the bitmap from the top */
-    for (i = 0; i < 64; i++) {
-        if (ps->rx_bitmap & ((uint64_t)1u << i)) {
-            lo = ps->rx_largest - 1u - (uint64_t)i;
-        } else {
-            break;
-        }
+    n = ps->rx_range_count;
+    if (n > 32)
+        n = 32;
+    for (i = 0; i < n; i++) {
+        ps->ack_ranges[i][0] = ps->rx_ranges[i][0];
+        ps->ack_ranges[i][1] = ps->rx_ranges[i][1];
     }
-    ps->ack_ranges[count][0] = lo;
-    ps->ack_ranges[count][1] = hi;
-    count++;
-    /* further ranges are not tracked (single contiguous run + gaps in the
-     * bitmap are folded) — RFC 9000 allows ACKing less than everything. */
-    ps->ack_range_count = count;
+    ps->ack_range_count = n;
     ps->have_ack_to_send = 1;
 }
 
 static void pkt_append_ack(pkt_build *pb, pn_space *ps)
 {
-    uint8_t tmp[128];
+    uint8_t tmp[256];
     size_t off = 0;
     int i;
     if (!ps->have_rx || !ps->ack_needed)
@@ -1725,7 +1911,13 @@ static void pkt_append_stream(pkt_build *pb, ygg_quic_conn *c, sent_pkt *sp)
     if (st->tx_head >= st->tx_len && !c->stream_resend &&
         (!st->tx_fin || st->tx_fin_sent))
         return;
-    start = c->stream_resend ? st->tx_head : st->tx_sent;
+    if (c->stream_resend) {
+        if (st->resend_off < st->tx_head)
+            st->resend_off = st->tx_head; /* already acked — skip */
+        start = st->resend_off;
+    } else {
+        start = st->tx_sent;
+    }
     if (start > st->tx_len)
         start = st->tx_len;
     /* stream offset of tx[start] */
@@ -1770,7 +1962,15 @@ static void pkt_append_stream(pkt_build *pb, ygg_quic_conn *c, sent_pkt *sp)
             st->tx_sent = start + take - st->tx_off_base;
         if (fin_now)
             st->tx_fin_sent = 1;
-        c->stream_resend = 0;
+        if (c->stream_resend) {
+            /* advance the retransmission cursor; stop once the unacked
+             * range is fully covered (the next pass waits for the next
+             * PTO — no per-tick resend storm). */
+            size_t idx_next = start + take - st->tx_off_base;
+            st->resend_off = idx_next;
+            if (idx_next >= st->tx_sent || idx_next >= st->tx_len)
+                c->stream_resend = 0;
+        }
         QD("stream off=%u take=%u fin=%d", (unsigned)start, (unsigned)take,
            fin_now);
     }
@@ -1781,6 +1981,7 @@ static void pkt_append_stream(pkt_build *pb, ygg_quic_conn *c, sent_pkt *sp)
 static sent_pkt *sent_alloc(ygg_quic_conn *c, int level, uint64_t pn)
 {
     int i;
+    sent_pkt *victim = NULL;
     for (i = 0; i < QUIC_MAX_SENT; i++) {
         if (!c->sent[i].in_use) {
             memset(&c->sent[i], 0, sizeof c->sent[i]);
@@ -1792,6 +1993,25 @@ static sent_pkt *sent_alloc(ygg_quic_conn *c, int level, uint64_t pn)
             c->sent[i].stream_off = (size_t)-1;
             return &c->sent[i];
         }
+        if (c->sent[i].level == level &&
+            (victim == NULL || c->sent[i].pn < victim->pn))
+            victim = &c->sent[i];
+    }
+    /* array full: evict the oldest entry for this level (it was either
+     * lost or its ACK is still in flight — its data stays covered by the
+     * stream resend logic). Never fail: an untracked packet would make
+     * ACK processing unable to advance tx_head (livelock). */
+    if (victim != NULL) {
+        QD("sent[] full: evicting pn=%llu level=%d",
+           (unsigned long long)victim->pn, level);
+        memset(victim, 0, sizeof *victim);
+        victim->in_use = 1;
+        victim->pn = pn;
+        victim->level = level;
+        victim->time_ms = iw_now_ms();
+        victim->crypto_off = (size_t)-1;
+        victim->stream_off = (size_t)-1;
+        return victim;
     }
     return NULL;
 }
@@ -1852,7 +2072,12 @@ static size_t quic_pack_level(ygg_quic_conn *c, int level, pkt_build *pb)
         int need_ping = c->ping_needed;
         int need_ack = ps->ack_needed;
         int need_stream = (c->st.tx != NULL &&
-                           (c->st.tx_sent < c->st.tx_len || c->st.tx_fin));
+                           (c->st.tx_sent < c->st.tx_len || c->st.tx_fin ||
+                            c->stream_resend));
+        if (c->stream_resend)
+            QD("pack: resend=1 need_stream=%d tx_sent=%u tx_len=%u tx_head=%u",
+               need_stream, (unsigned)c->st.tx_sent, (unsigned)c->st.tx_len,
+               (unsigned)c->st.tx_head);
         if (need_stream) {
             sp = sent_alloc(c, level, pn);
             pkt_append_stream(pb, c, sp);
@@ -2348,7 +2573,18 @@ static void quic_addr_to_sockaddr(int is_v6, const uint8_t addr16[16],
         struct sockaddr_in *sin = (struct sockaddr_in *)ss;
         sin->sin_family = AF_INET;
         sin->sin_port = htons(port);
-        memcpy(&sin->sin_addr, addr16, 4);
+        /* Accept both plain IPv4 in the first 4 bytes (unit tests) and the
+         * IPv4-mapped IPv6 form ::ffff:a.b.c.d that the node dialer passes
+         * (node.c fills addr16 with the mapped address). Taking the first
+         * 4 bytes of a mapped address would yield 0.0.0.0 — connect() to
+         * 0.0.0.0 works on Linux but fails with WSAEADDRNOTAVAIL on WinXP. */
+        if (addr16[0] == 0 && addr16[1] == 0 && addr16[2] == 0 &&
+            addr16[3] == 0 && addr16[4] == 0 && addr16[5] == 0 &&
+            addr16[6] == 0 && addr16[7] == 0 && addr16[8] == 0 &&
+            addr16[9] == 0 && addr16[10] == 0xff && addr16[11] == 0xff)
+            memcpy(&sin->sin_addr, addr16 + 12, 4);
+        else
+            memcpy(&sin->sin_addr, addr16, 4);
         *len = (socklen_t)sizeof(struct sockaddr_in);
     }
 }
@@ -2460,6 +2696,9 @@ static ygg_quic_conn *quic_conn_new(int is_client)
     pn_space_init(&c->space[QLEVEL_HANDSHAKE]);
     pn_space_init(&c->space[QLEVEL_APP]);
     c->st.tx_max = 0;
+    c->st.tx_acked_upto = 0;
+    c->st.acked_iv_count = 0;
+    c->st.resend_off = 0;
     c->rx_max_data = YGG_QUIC_DEFAULT_MAX_DATA;
     c->tx_max_data = YGG_QUIC_DEFAULT_MAX_DATA;
     return c;
@@ -2473,6 +2712,7 @@ static void quic_conn_free(ygg_quic_conn *c)
     if (c->qtls != NULL)
         ygg_qtls_free(c->qtls);
     free(c->st.rx);
+    free(c->st.rx_seen);
     free(c->st.tx);
     free(c);
 }
@@ -2489,18 +2729,39 @@ static int stream_read(iw_conn *ic, void *buf, size_t len)
     quic_stream_conn *sc = (quic_stream_conn *)ic->impl;
     ygg_quic_conn *c = sc->qc;
     quic_stream *st = &c->st;
-    QD("stream_read: want=%u rx=%p rx_len=%u", (unsigned)len, (void *)st->rx,
-       (unsigned)st->rx_len);
+    QD("stream_read: want=%u rx=%p app_off=%llu off_next=%llu", (unsigned)len,
+       (void *)st->rx, (unsigned long long)st->rx_app_off,
+       (unsigned long long)st->rx_off_next);
     for (;;) {
-        size_t avail;
         quic_mutex_lock(&c->lock);
-        if (st->rx != NULL && st->rx_len > 0) {
-            avail = st->rx_len < len ? st->rx_len : len;
-            memcpy(buf, st->rx + st->rx_head, avail);
-            st->rx_head += avail;
-            st->rx_len -= avail;
-            if (st->rx_len == 0)
-                st->rx_head = 0;
+        if (st->rx != NULL && st->rx_off_next > st->rx_app_off) {
+            uint64_t avail = st->rx_off_next - st->rx_app_off;
+            if (avail > len)
+                avail = (uint64_t)len;
+            memcpy(buf, st->rx + (st->rx_app_off - st->rx_base), (size_t)avail);
+            st->rx_app_off += avail;
+            /* slide the window forward so new data always fits */
+            if (st->rx_app_off > st->rx_base) {
+                size_t shift = (size_t)(st->rx_app_off - st->rx_base);
+                memmove(st->rx, st->rx + shift, st->rx_cap - shift);
+                if (st->rx_seen != NULL) {
+                    /* shift the bitmap by `shift` bits */
+                    size_t nbits = st->rx_cap - shift;
+                    size_t i;
+                    for (i = 0; i < nbits; i++) {
+                        size_t src = i + shift;
+                        uint8_t bit = (uint8_t)((st->rx_seen[src >> 3] >>
+                                                 (src & 7u)) & 1u);
+                        if (bit)
+                            st->rx_seen[i >> 3] |= (uint8_t)(1u << (i & 7u));
+                        else
+                            st->rx_seen[i >> 3] &= (uint8_t)~(1u << (i & 7u));
+                    }
+                    for (i = nbits; i < st->rx_cap; i++)
+                        st->rx_seen[i >> 3] &= (uint8_t)~(1u << (i & 7u));
+                }
+                st->rx_base = st->rx_app_off;
+            }
             quic_mutex_unlock(&c->lock);
             return (int)avail;
         }
@@ -2581,6 +2842,40 @@ static void stream_close(iw_conn *ic)
     quic_mutex_unlock(&c->lock);
 }
 
+/* ---- client service thread ---- */
+
+typedef struct quic_thread_arg {
+    ygg_quic_conn *c;
+} quic_thread_arg;
+
+#ifndef _WIN32
+#include <pthread.h>
+typedef pthread_t quic_thread_t;
+#define QUIC_THREAD_FN(name) static void *name(void *arg)
+#define QUIC_THREAD_RET return NULL
+static int quic_thread_create(quic_thread_t *t, void *(*fn)(void *), void *arg)
+{
+    return pthread_create(t, NULL, fn, arg) == 0 ? 0 : -1;
+}
+static void quic_thread_join(quic_thread_t t) { pthread_join(t, NULL); }
+#else
+typedef HANDLE quic_thread_t;
+/* Win32 _beginthreadex requires __stdcall and an unsigned return. */
+#define QUIC_THREAD_FN(name) static unsigned __stdcall name(void *arg)
+#define QUIC_THREAD_RET return 0
+typedef unsigned (__stdcall *quic_thread_fn)(void *);
+static int quic_thread_create(quic_thread_t *t, quic_thread_fn fn, void *arg)
+{
+    *t = (HANDLE)_beginthreadex(NULL, 0, fn, arg, 0, NULL);
+    return *t != NULL ? 0 : -1;
+}
+static void quic_thread_join(quic_thread_t t)
+{
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+#endif
+
 static void stream_destroy(iw_conn *ic)
 {
     quic_stream_conn *sc = (quic_stream_conn *)ic->impl;
@@ -2605,6 +2900,12 @@ static void stream_destroy(iw_conn *ic)
     }
     if (c->sock != QUIC_INVALID_SOCKET && !c->sock_shared)
         quic_socket_close(c->sock);
+    if (c->loop_thread != NULL) {
+        /* join and free the service thread handle */
+        quic_thread_join(*(quic_thread_t *)c->loop_thread);
+        free(c->loop_thread);
+        c->loop_thread = NULL;
+    }
     free(sc);
     quic_conn_free(c);
 }
@@ -2645,36 +2946,7 @@ static void quic_conn_service(ygg_quic_conn *c)
     quic_mutex_unlock(&c->lock);
 }
 
-/* ---- client service thread ---- */
-
-typedef struct quic_thread_arg {
-    ygg_quic_conn *c;
-} quic_thread_arg;
-
-#ifndef _WIN32
-#include <pthread.h>
-typedef pthread_t quic_thread_t;
-static int quic_thread_create(quic_thread_t *t, void *(*fn)(void *), void *arg)
-{
-    return pthread_create(t, NULL, fn, arg) == 0 ? 0 : -1;
-}
-static void quic_thread_join(quic_thread_t t) { pthread_join(t, NULL); }
-#else
-typedef HANDLE quic_thread_t;
-typedef void *(__cdecl *quic_thread_fn)(void *);
-static int quic_thread_create(quic_thread_t *t, quic_thread_fn fn, void *arg)
-{
-    *t = (HANDLE)_beginthreadex(NULL, 0, (unsigned(__cdecl *)(void *))fn, arg, 0, NULL);
-    return *t != NULL ? 0 : -1;
-}
-static void quic_thread_join(quic_thread_t t)
-{
-    WaitForSingleObject(t, INFINITE);
-    CloseHandle(t);
-}
-#endif
-
-static void *quic_loop_thread(void *arg)
+QUIC_THREAD_FN(quic_loop_thread)
 {
     ygg_quic_conn *c = (ygg_quic_conn *)arg;
     c->loop_running = 1;
@@ -2701,7 +2973,7 @@ static void *quic_loop_thread(void *arg)
             iw_sleep_ms(2);
     }
     c->loop_running = 0;
-    return NULL;
+    QUIC_THREAD_RET;
 }
 
 /* ---- global params ---- */
@@ -3087,7 +3359,7 @@ static int server_new_conn(ygg_quic_listener *l, const uint8_t *data,
 }
 
 /* listener thread: owns the shared UDP socket */
-static void *quic_listener_thread(void *arg)
+QUIC_THREAD_FN(quic_listener_thread)
 {
     ygg_quic_listener *l = (ygg_quic_listener *)arg;
     l->running = 1;
@@ -3155,7 +3427,7 @@ static void *quic_listener_thread(void *arg)
             iw_sleep_ms(2);
     }
     l->running = 0;
-    return NULL;
+    QUIC_THREAD_RET;
 }
 
 int ygg_quic_listen(const ygg_tls_config *cfg, int is_v6,

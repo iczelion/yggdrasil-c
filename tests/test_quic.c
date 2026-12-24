@@ -18,8 +18,11 @@
 #include <string.h>
 #if !defined(_WIN32)
 #include <signal.h>
+#else
+#include <winsock2.h>
 #endif
 
+static void dbg(const char *m) { printf("[test] %s\n", m); fflush(stdout); }
 static int checks = 0, failures = 0;
 #define CHECK(cond)                                                          \
     do {                                                                     \
@@ -327,8 +330,9 @@ static void test_loopback(void)
             CHECK(ygg_quic_conn_peer_addr6(c, &is_v6, pa, &scope, &port) == 0);
             CHECK(is_v6 == 0 && pa[0] == 127 && pa[3] == 1 && port != 0);
         }
-        c->ops->close(c);
-        c->ops->destroy(c);
+        dbg("closing client"); c->ops->close(c);
+        dbg("destroying client"); c->ops->destroy(c);
+        dbg("client gone");
     }
     /* accept on a listener with no pending connection times out */
     {
@@ -340,10 +344,14 @@ static void test_loopback(void)
             CHECK(ygg_quic_listener_port(l2) != 0);
             CHECK(ygg_quic_listener_accept(l2, &c2, 50) == 0 && c2 == NULL);
             ygg_quic_listener_close(l2);
+            dbg("l2 closed");
         }
     }
+    dbg("stopping server");
     a.stop = 1;
+    dbg("joining server");
     iw_thread_join(t);
+    dbg("server joined");
     ygg_tls_config_free(cfg_srv);
     ygg_tls_config_free(cfg_cli);
 }
@@ -582,15 +590,20 @@ int main(void)
 {
 #if !defined(_WIN32)
     signal(SIGPIPE, SIG_IGN);
+#else
+    {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    }
 #endif
-    test_varint();
-    test_initial_secrets();
-    test_header_protect();
-    test_tp();
-    test_loopback();
-    test_key_update();
-    test_zero_scid();
-    test_dial_fail();
+    { void dbg(const char *m); dbg("varint"); test_varint(); }
+    { void dbg(const char *m); dbg("initial_secrets"); test_initial_secrets(); }
+    { void dbg(const char *m); dbg("header_protect"); test_header_protect(); }
+    { void dbg(const char *m); dbg("tp"); test_tp(); }
+    { void dbg(const char *m); dbg("loopback"); test_loopback(); }
+    { void dbg(const char *m); dbg("key_update"); test_key_update(); }
+    { void dbg(const char *m); dbg("zero_scid"); test_zero_scid(); }
+    { void dbg(const char *m); dbg("dial_fail"); test_dial_fail(); }
     printf("quic: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
