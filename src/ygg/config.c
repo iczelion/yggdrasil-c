@@ -799,6 +799,7 @@ void ygg_config_free(ygg_config *config)
     string_list_free(&config->allowed_public_keys);
     free(config->group_password);
     free(config->if_name);
+    free(config->if_backend);
     ygg_hjson_free(config->document);
     memset(config, 0, sizeof *config);
 }
@@ -908,8 +909,17 @@ static int apply_fields(const ygg_hjson_value *root, ygg_config *config,
         !assign_bool_field(root, "NodeInfoPrivacy", &config->node_info_privacy,
                            error) ||
         !assign_uint_field(root, "IfMTU", (uint64_t)-1, &config->if_mtu,
-                           error))
+                           error) ||
+        !assign_string_field(root, "IfBackend", &config->if_backend, error))
         return 0;
+
+    if (config->if_backend != NULL && config->if_backend[0] != '\0' &&
+        strcmp(config->if_backend, "auto") != 0 &&
+        strcmp(config->if_backend, "wintun") != 0 &&
+        strcmp(config->if_backend, "tap") != 0) {
+        error_set(error, "IfBackend", "expected \"auto\", \"wintun\" or \"tap\"");
+        return 0;
+    }
 
     value = object_get_field(root, "NodeInfo");
     if (value == NULL || value->type == YGG_HJSON_NULL) {

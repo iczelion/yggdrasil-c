@@ -219,6 +219,7 @@ struct ygg_node {
     uint16_t tun_mtu;
     int tun_configured;
     int tun_local_delivery; /* 1 = TCP/UDP to own address goes to the OS */
+    int tun_disabled;       /* 1 = never bring up TUN/TAP (yggstack) */
     unsigned tun_diag_rx;
     unsigned tun_diag_inject;
     unsigned tun_diag_send;
@@ -1970,6 +1971,8 @@ static void node_tun_start(ygg_node *node)
     if (node == NULL || node->config == NULL ||
         node->config->if_name == NULL || node->config->if_name[0] == '\0')
         return;
+    if (node->tun_disabled)
+        return; /* yggstack parity: no TUN module is ever created */
     /* Go 0.5.16 parity: IfName "none"/"dummy" runs without a TUN and
      * "auto" selects the platform default ("Yggdrasil" on Windows). */
     if (ygg_wintun_normalize_ifname(node->config->if_name, ifname,
@@ -1984,9 +1987,22 @@ static void node_tun_start(ygg_node *node)
      * what Go yggdrasil 0.5.16 uses on Windows — then the TAP-Windows
      * fallback (Windows XP, where the wintun driver cannot be installed).
      * YGG_TUN_BACKEND=tap|wintun forces one backend for testing. */
-    backend_env = getenv("YGG_TUN_BACKEND");
-    want_wintun = backend_env == NULL || strcmp(backend_env, "tap") != 0;
-    want_tap = backend_env == NULL || strcmp(backend_env, "wintun") != 0;
+    /* Backend selection. The IfBackend config field ("auto"/"wintun"/"tap",
+     * a C extension absent from Go 0.5.16) wins; otherwise the
+     * YGG_TUN_BACKEND environment override (testing); otherwise "auto":
+     * wintun first (the Go yggdrasil 0.5.16 backend on Windows), with the
+     * TAP-Windows adapter as the fallback for Windows XP where wintun
+     * cannot be installed. */
+    if (node->config->if_backend != NULL &&
+        node->config->if_backend[0] != '\0' &&
+        strcmp(node->config->if_backend, "auto") != 0) {
+        want_wintun = strcmp(node->config->if_backend, "wintun") == 0;
+        want_tap = strcmp(node->config->if_backend, "tap") == 0;
+    } else {
+        backend_env = getenv("YGG_TUN_BACKEND");
+        want_wintun = backend_env == NULL || strcmp(backend_env, "tap") != 0;
+        want_tap = backend_env == NULL || strcmp(backend_env, "wintun") != 0;
+    }
     (void)want_wintun; /* consumed by the wintun attempt on Windows */
 #ifdef _WIN32
     if (want_wintun && ygg_wintun_available()) {
@@ -2029,7 +2045,7 @@ static void node_tun_start(ygg_node *node)
         return;
     }
     if (!want_tap) {
-        fprintf(stderr, "tun: wintun backend forced but unavailable; "
+        fprintf(stderr, "tun: wintun backend selected but unavailable; "
                         "continuing without a TUN interface\n");
         (void)fflush(stderr);
         return;
@@ -3714,6 +3730,12 @@ int ygg_node_send_packet(ygg_node *node, const uint8_t *packet, size_t length,
                                      &destination);
     free(framed);
     return result == (int)framed_length ? 0 : -1;
+}
+
+void ygg_node_set_tun_disabled(ygg_node *node, int disabled)
+{
+    if (node != NULL)
+        node->tun_disabled = disabled ? 1 : 0;
 }
 
 void ygg_node_set_tun_local_delivery(ygg_node *node, int enabled)

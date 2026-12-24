@@ -45,6 +45,12 @@ typedef struct ygg_config {
     char *group_password;
     char *if_name;
     uint64_t if_mtu;
+    /* C extension (not in Go 0.5.16; Go ignores unknown fields): TUN
+     * backend selection on Windows, "auto" (default; wintun with
+     * TAP-Windows fallback), "wintun" or "tap". NULL = "auto". Parsed
+     * on input only - it is never emitted by -genconf/-normaliseconf so
+     * the generated config stays byte-compatible with the Go release. */
+    char *if_backend;
     int log_lookups;
     int node_info_privacy;
     int node_info_is_null;

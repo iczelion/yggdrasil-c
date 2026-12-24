@@ -92,3 +92,24 @@
   при сравнении); в getsessions — живые RX/TX/Uptime.
 - ironwood test_pmon падает под нагрузкой гейта и на HEAD — флак, не регрессия.
 - Количество проверок test_ygg_quic плавает (99–120) от условий — важно 0 fails.
+
+## Окончания строк в зеркале /home/user/yggrepo (важно!)
+
+- Окончания НЕОДНОРОДНЫ: `config.h`, `config.c`, `test_config.c` — **LF**;
+  `node.h`, `node.c`, `yggstack.c`, `go-porting-contract.md`, `porting-todo.md`
+  — **CRLF**; rag/* и большинство docs/*.md — LF. Правило: патчить python
+  `newline=''`, НЕ меняя существующие окончания (сверять `git show HEAD:<f> | file -`).
+  Массовая конвертация ломает весь git diff (урок 2026-12-24).
+- На XP: цель mingw32-make для стека — `yggstack-c` БЕЗ `.exe` (итоговый файл
+  `yggstack-c.exe` создаётся суффиксным правилом), а демон — `yggdrasil-c.exe`
+  С `.exe`. `mingw32-make yggstack-c.exe` отвечает «Nothing to be done» и
+  НИЧЕГО не пересобирает — проверять дату/размер exe.
+- scp на XP может «недолить» часть файлов без ошибки (баннер USAGE WARNING
+  маскирует) — после заливки проверять содержимое (`findstr`) и git status.
+- **Открытие TAP-Windows на XP занимает ~60 секунд** (после закрытия
+  предыдущим процессом — дольше). «Виснущий» TAP-кейс в тестах — это
+  недостающее ожидание, не баг. Состояние «Соединение прервано» в netsh для
+  свободного адаптера — норма.
+- yggstackd на XP запускает копию `C:\yggstack\yggstack-c.exe` — после
+  сборки в `C:\yggdrasil-c` копировать туда и рестартовать службу
+  (копировать ПОСЛЕ `sc stop`, иначе «file is being used»).

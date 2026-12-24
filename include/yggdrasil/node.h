@@ -96,6 +96,12 @@ int ygg_node_tun_pump(ygg_node *node);
  * operating system owns the address completely — the Go yggdrasil 0.5.16
  * behavior used by yggdrasil-c. */
 void ygg_node_set_tun_local_delivery(ygg_node *node, int enabled);
+/* Disable the TUN/TAP interface entirely (call before ygg_node_start).
+ * Mirrors yggstack-go, which never creates a TUN module at all: the
+ * userland stack must work in environments where no TUN interface can
+ * exist (e.g. Termux on Android). The IfName config value is then
+ * ignored, exactly like yggstack-go ignores it. */
+void ygg_node_set_tun_disabled(ygg_node *node, int disabled);
 int ygg_node_read_packet(ygg_node *node, uint8_t *packet, size_t capacity,
                          uint8_t from_key_out[32], uint64_t timeout_ms);
 

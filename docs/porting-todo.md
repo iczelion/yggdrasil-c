@@ -131,6 +131,18 @@ TAP-Windows) и эхо-обработчик ICMPv6 из gVisor netstack (час�
   TAP), ОС XP→DEV-PC 4/4 0%. host-UDP endpoint (`hostudp.c`) сохранён
   как альтернатива без драйвера. В оригинале контракта — wintun/TAP;
   на XP выбран TAP (wintun не поддерживает XP).
+- [x] **B12a. Сближение с оригиналом: yggstack без TUN + IfBackend
+  (2026-12-24)**: `yggstack-c` не создаёт TUN никогда (паритет yggstack-go
+  1.0.7; `ygg_node_set_tun_disabled`, IfName/IfMTU/IfBackend игнорируются —
+  пригодно для Termux/Android и иных сред без TUN); `yggdrasil-c` — поле
+  конфига `IfBackend: auto|wintun|tap` (C-расширение: в Go 0.5.16
+  Windows-бэкенд только wintun; поле input-only, в -genconf/-normaliseconf
+  не выводится — байт-совместимость вывода с Go сохранена). Приоритет:
+  IfBackend > YGG_TUN_BACKEND (тестовый) > auto. Проверено живьём на XP:
+  yggstackd с IfName "Yggdrasil" в node.conf — getTun=false, TAP свободен,
+  :2227 работает; матрица демона: tap→TUN up, auto→TAP-fallback up,
+  wintun→«selected but unavailable» без TUN, IfName none→без TUN, конфиг
+  главнее env. Юнит `test_ygg_config` 73/0 (+13 проверок IfBackend).
 - [x] **B13. CLI** (Я-2.10): `main.c` (-genconf/-json/-c/--config/-host-udp) и
   `yggstack/main.c` повторяют словарь Go (CLI демона).
 - [x] **B14. yggdrasilctl — админ-клиент** (Я-2.11): **ЗАКРЫТ

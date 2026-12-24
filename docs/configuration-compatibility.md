@@ -24,14 +24,48 @@ is created in Milestone 3.
 - `MulticastInterfaces`: array of `{Regex, Beacon, Listen, Port, Priority, Password}`.
 - `AllowedPublicKeys`: array of public-key hex strings.
 - `GroupPassword`: string.
-- `IfName`: string; retained for compatibility, ignored by the no-TUN gateway.
+- `IfName`: string; `none`/`dummy` start the daemon without a TUN (upstream
+  behavior), `auto` selects the platform default (`Yggdrasil` on Windows);
+  always ignored by yggstack-c, which never creates a TUN interface.
 - `IfMTU`: unsigned 64-bit integer; retained for compatibility.
+- `IfBackend`: string, one of `auto`, `wintun`, or `tap`; C-only extension,
+  see "C-only extension: IfBackend" below.
 - `LogLookups`: boolean.
 - `NodeInfoPrivacy`: boolean.
 - `NodeInfo`: nullable arbitrary object; retained as a generic HJSON/JSON AST.
 
 The runtime-generated TLS `Certificate` is not a serialized `NodeConfig` field
 (`json:"-"` upstream) and is therefore not parsed here.
+
+## C-only extension: `IfBackend`
+
+yggdrasil-go 0.5.16 has no TAP-Windows backend on Windows: `tun_windows.go`
+always creates a wintun adapter (`CreateTUNWithRequestedGUID`), and
+`IfName: none`/`dummy` starts the daemon without any TUN; `contrib/mobile`
+does the same for Android/iOS and defaults to `IfName: "none"`. The C port
+also targets Windows XP, where the wintun driver cannot be installed, so the
+daemon selects the TUN backend from the configuration file:
+
+- `IfBackend: "auto"` (the default when the field is absent): wintun first —
+  the Go 0.5.16 Windows backend — with the TAP-Windows adapter as the
+  fallback where wintun is unavailable (Windows XP).
+- `IfBackend: "wintun"`: wintun only; if it is unavailable the node runs
+  without a TUN and logs `tun: wintun backend selected but unavailable`.
+- `IfBackend: "tap"`: TAP-Windows only.
+
+The field is input-only. Like Go's handling of unknown fields, a Go
+yggdrasil binary ignores it, and this port never emits it from
+`-genconf`/`-normaliseconf`, so generated configuration output stays
+byte-compatible with the Go release (guarded by the fixture
+`tests/fixtures/genconf-0.5.15.hjson` and `test_ygg_config`). An invalid
+value fails the load with `IfBackend: expected "auto", "wintun" or "tap"`.
+Precedence: `IfBackend` in the config file wins over the `YGG_TUN_BACKEND`
+environment override (kept for testing), which wins over `auto`.
+
+`yggstack-c` never creates a TUN interface at all — yggstack-go 1.0.7 never
+instantiates a TUN module either — and ignores `IfName`, `IfMTU`, and
+`IfBackend`. That keeps the gateway usable in environments where a TUN
+interface cannot exist (for example Termux on Android).
 
 ## Implementation
 

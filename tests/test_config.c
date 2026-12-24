@@ -313,6 +313,45 @@ int main(void)
         }
     }
 
+    /* IfBackend: C extension for the TUN backend on Windows
+     * ("auto"/"wintun"/"tap"); input-only, never emitted in generated
+     * configs so those stay byte-compatible with the Go release. */
+    CHECK(parse_ok("{}", &config, "empty config for IfBackend default"),
+          "empty config loads for IfBackend check");
+    CHECK(config.if_backend == NULL, "IfBackend default is NULL (auto)");
+    ygg_config_free(&config);
+    CHECK(parse_ok("{\"IfBackend\":\"wintun\"}", &config, "IfBackend wintun"),
+          "IfBackend=wintun accepted");
+    CHECK(config.if_backend != NULL && strcmp(config.if_backend, "wintun") == 0,
+          "IfBackend=wintun stored");
+    {
+        char out[65536];
+        size_t outlen = 0;
+        CHECK(ygg_config_format_json(&config, out, sizeof out, &outlen),
+              "config formats as JSON");
+        CHECK(strstr(out, "IfBackend") == NULL,
+              "IfBackend is not emitted in JSON output");
+        CHECK(ygg_config_format_hjson(&config, out, sizeof out, &outlen),
+              "config formats as HJSON");
+        CHECK(strstr(out, "IfBackend") == NULL,
+              "IfBackend is not emitted in HJSON output");
+    }
+    ygg_config_free(&config);
+    CHECK(parse_ok("{\"IfBackend\":\"tap\"}", &config, "IfBackend tap"),
+          "IfBackend=tap accepted");
+    CHECK(config.if_backend != NULL && strcmp(config.if_backend, "tap") == 0,
+          "IfBackend=tap stored");
+    ygg_config_free(&config);
+    CHECK(parse_ok("{\"IfBackend\":\"auto\"}", &config, "IfBackend auto"),
+          "IfBackend=auto accepted");
+    CHECK(config.if_backend != NULL && strcmp(config.if_backend, "auto") == 0,
+          "IfBackend=auto stored");
+    ygg_config_free(&config);
+    CHECK(parse_bad("{\"IfBackend\":\"kernel\"}", "IfBackend"),
+          "invalid IfBackend value rejected");
+    CHECK(parse_bad("{\"IfBackend\":42}", "IfBackend"),
+          "non-string IfBackend rejected");
+
     printf("config_checks=%d config_fails=%d\n", checks, fails);
     return fails != 0;
 }

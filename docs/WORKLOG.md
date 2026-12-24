@@ -145,6 +145,25 @@
   наш клиент работает на обоих — зафиксировано в контракте §2.11.
   Закрыты: Я-2.11 (чек-лист п.11 [x]), B14 [x]. Коммиты: зеркало `b2bfbc8`
   (17:28), XP `af25161`.
+- **24.12 (сближение с оригиналом: yggstack без TUN + IfBackend)**: по
+  директиве пользователя (опора на Go-исходники yggdrasil 0.5.16 /
+  yggstack 1.0.7) изучены оригиналы: yggstack-go не создаёт TUN никогда,
+  в ядре IfName none/dummy→без TUN, auto→«Yggdrasil» на Windows, Windows-
+  бэкенд TUN только wintun, contrib/mobile — старт без TUN с IfName="none".
+  Реализовано: (1) yggstack-c — TUN отключён всегда (`ygg_node_set_tun_disabled`,
+  IfName игнорируется) — сборка пригодна для сред без TUN (Termux/Android);
+  (2) yggdrasil-c — поле конфига `IfBackend: auto|wintun|tap` (C-расширение
+  ради Windows XP; input-only, в выводе -genconf/-normaliseconf отсутствует —
+  байт-совместимость с Go сохранена; приоритет: конфиг > YGG_TUN_BACKEND >
+  auto). Юнит test_ygg_config 73/0 (+13); Linux: юниты зелёные, ctl live 51/0;
+  XP живая матрица: yggstackd (IfName "Yggdrasil" в node.conf) — getTun=false,
+  TAP свободен, SSH :2227 жив, автостарт после ребута работает; демон:
+  IfBackend tap/auto→TUN up (auto на XP = TAP-fallback), wintun→«selected
+  but unavailable» без TUN, IfName none→без TUN, конфиг главнее env.
+  Особенность XP: открытие TAP-адаптера занимает ~60 с (не баг, учтено в
+  тестах). Следствие: freeSSHd :2288, слушавший ygg-адрес ОС через TAP,
+  через оверлей более недоступен — рабочий канал :2227 (remote-tcp) его
+  заменяет. Коммит: XP `d03e54a`, зеркало — см. таблицу ниже.
 - **24.12 (документация агента)**: собрана RAG-база docs/rag/ (11 файлов),
   WORKLOG.md (этот файл), AGENTS.md; синхронизированы свежие копии контрактов
   в docs/ репозитория.

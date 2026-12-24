@@ -19,6 +19,14 @@
   (freeSSHd 2288), `devpc-connect.sh` (DEV-PC --run 'cmd'), `yggdrasil-connect.sh`
   (поднимает общий yggstack-транспорт: SOCKS 127.0.0.1:1080,
   -local-tcp 2223→DEV-PC:22, 2227→XP:2222, 2228→XP:2288).
+- **yggstackd на XP — БЕЗ TUN (с 2026-12-24)**: yggstack-c не создаёт TUN
+  никогда (паритет yggstack-go), `IfName: "Yggdrasil"` в `C:\yggstack\node.conf`
+  игнорируется, TAP-адаптер свободен («Соединение прервано»). Следствие:
+  freeSSHd :2288 слушал ygg-адрес ОС XP через TAP и через оверлей более
+  недоступен — рабочий канал к XP `:2227` (remote-tcp внутри демона) его
+  заменяет. Для возврата ОС XP в оверлей — отдельная нода yggdrasil-c с
+  `IfName: "Yggdrasil"` (+ `IfBackend: "tap"`/`auto`; открытие TAP на XP
+  ~60 с).
 - SSH-ключи: `~/.ssh/id_rsa_xp` (XP, RSA), `~/.ssh/id_rsa_2288` (freeSSHd XP),
   `~/.ssh/id_ed25519_ygg` (DEV-PC).
 - Живой стенд (подымается по необходимости): C-нода `yggdrasil-c` с конфигом

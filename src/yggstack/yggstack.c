@@ -152,6 +152,12 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
             free(stack);
             return YGGSTACK_ERR_CONFIG;
         }
+        /* yggstack-go parity: the gateway never creates a TUN module;
+         * IfName from the config is ignored on purpose so yggstack runs
+         * where a TUN interface cannot exist (e.g. Termux on Android). */
+        ygg_node_set_tun_disabled(node, 1);
+        fprintf(stderr,
+                "yggstack: userland stack only, no TUN/TAP interface\n");
         stack->node = node;
     }
     ygg_node_set_path_notify(stack->node, log_path_notify, NULL);

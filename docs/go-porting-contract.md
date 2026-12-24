@@ -271,6 +271,20 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
 - C-решение гэпа 1: `ygg_hostudp` (сырые IPv6-пакеты по UDP-датаграммам,
   attach нулевой датаграммой) — семантический эквивалент rwc; см.
   `tests/interop_xp_host_udp_echo.bat` (30/30).
+- Сближение с оригиналом (2026-12-24, по директиве пользователя): 
+  `yggstack-go` 1.0.7 НИКОГДА не создаёт TUN (TUN-модуль не инстанцируется
+  вовсе) — `yggstack-c` повторяет это в точности: TUN отключён всегда
+  (`ygg_node_set_tun_disabled`), `IfName` игнорируется, шлюз работает в
+  средах без TUN-интерфейса (Termux/Android). Демон `yggdrasil-c` следует
+  Go 0.5.16: `IfName: none`/`dummy` — работа без TUN, `auto` — платформенный
+  дефолт (Windows: `Yggdrasil`). В оригинале Windows-бэкенд TUN только
+  wintun (`tun_windows.go`), TAP-Windows в Go отсутствует; C-порт добавляет
+  конфиг-переключатель `IfBackend: auto|wintun|tap` — ВЫНУЖДЕННОЕ
+  C-расширение ради Windows XP, где wintun невозможен (задокументировано в
+  `docs/configuration-compatibility.md`; поле input-only, в
+  -genconf/-normaliseconf не выводится, Go игнорирует незнакомые поля).
+  Приоритет выбора бэкенда: `IfBackend` > `YGG_TUN_BACKEND` (тестовый) >
+  `auto` (wintun, при недоступности TAP-fallback на XP).
 
 ### 2.10. cmd/yggdrasil — CLI демона  [OK → src/main.c, src/yggstack/]
 `yggdrasil -genconf [-json] -useconffile/-c -autoconf …`. C-CLI
