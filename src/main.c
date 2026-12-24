@@ -155,6 +155,10 @@ int main(int argc, char **argv)
         goto cleanup;
     }
     ygg_node_set_path_notify(g_node, log_path_notify, NULL);
+    /* Go 0.5.16 parity: when the TUN is up the operating system owns our
+     * yggdrasil address completely, so TCP/UDP to it (ssh, HTTP, ...) is
+     * delivered into the TUN instead of being kept for a local gateway. */
+    ygg_node_set_tun_local_delivery(g_node, 1);
     if (ygg_node_start(g_node, &node_error) != YGG_NODE_OK) {
         fprintf(stderr, "startup error %s: %s\n",
                 node_error.field, node_error.message);

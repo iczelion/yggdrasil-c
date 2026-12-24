@@ -15,6 +15,7 @@ ifeq ($(OS),Windows_NT)
   YGG_IP6_TEST  := test_ygg_ip6.exe
   YGG_ICMP6_TEST := test_ygg_icmp6.exe
   YGG_TUNTAP_TEST := test_ygg_tuntap.exe
+  YGG_WINTUN_TEST := test_ygg_wintun.exe
   YGG_NET_TEST  := test_ygg_net.exe
   YGG_TCP_TEST  := test_ygg_tcp.exe
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack.exe
@@ -46,6 +47,7 @@ else
   YGG_IP6_TEST  := test_ygg_ip6
   YGG_ICMP6_TEST := test_ygg_icmp6
   YGG_TUNTAP_TEST := test_ygg_tuntap
+  YGG_WINTUN_TEST := test_ygg_wintun
   YGG_NET_TEST  := test_ygg_net
   YGG_TCP_TEST  := test_ygg_tcp
   YGG_TCP_STACK_TEST := test_ygg_tcp_stack
@@ -92,7 +94,7 @@ ironwood-build:
 ironwood/libironwood.a:
 	$(MAKE) -C ironwood libironwood.a
 
-ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TEST) $(YGG_NET_TEST) \
+ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TEST) $(YGG_WINTUN_TEST) $(YGG_NET_TEST) \
               $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) $(YGG_HJSON_CONF_TEST) \
               $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
               $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) \
@@ -106,7 +108,7 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             src/ygg/addr.c src/ygg/ip6.c src/ygg/icmp6.c src/ygg/keystore.c \
             src/ygg/netif.c \
             src/ygg/hostudp.c src/ygg/blake2b.c src/ygg/peer_handshake.c \
-            src/ygg/tuntap.c \
+            src/ygg/tuntap.c src/ygg/wintun.c \
             src/ygg/sha256.c src/ygg/session_crypto.c \
             src/ygg/tls13.c src/ygg/tls13_crypto.c src/ygg/linkproto.c \
     src/ygg/quic.c src/ygg/quic_tls.c \
@@ -118,6 +120,7 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
             include/yggdrasil/multicast.h \
             include/yggdrasil/blake2b.h \
             include/yggdrasil/peer_handshake.h include/yggdrasil/sha256.h \
+            include/yggdrasil/wintun.h \
             include/yggdrasil/session_crypto.h \
             ironwood/include/ironwood/iw_packetconn.h \
             ironwood/include/ironwood/iw_config.h \
@@ -127,6 +130,7 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
 	    src/ygg/addr.c src/ygg/ip6.c src/ygg/icmp6.c \
 	    src/ygg/keystore.c src/ygg/netif.c src/ygg/hostudp.c \
 	    src/ygg/multicast.c src/ygg/blake2b.c src/ygg/tuntap.c \
+	    src/ygg/wintun.c \
 	    src/ygg/peer_handshake.c src/ygg/sha256.c src/ygg/session_crypto.c \
 	    src/ygg/tls13.c src/ygg/tls13_crypto.c src/ygg/linkproto.c \
 	    src/ygg/quic.c src/ygg/quic_tls.c \
@@ -138,6 +142,7 @@ YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c \
                src/ygg/keystore.c \
                src/ygg/netif.c src/ygg/multicast.c src/ygg/blake2b.c \
                src/ygg/peer_handshake.c src/ygg/tuntap.c \
+               src/ygg/wintun.c \
                src/ygg/sha256.c src/ygg/session_crypto.c \
                src/ygg/tls13.c src/ygg/tls13_crypto.c src/ygg/linkproto.c \
                src/ygg/quic.c src/ygg/quic_tls.c
@@ -173,6 +178,11 @@ $(YGG_ICMP6_TEST): tests/test_icmp6.c src/ygg/icmp6.c src/ygg/ip6.c \
 $(YGG_TUNTAP_TEST): tests/test_tuntap.c src/ygg/tuntap.c src/ygg/addr.c \
                     include/yggdrasil/tuntap.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_tuntap.c src/ygg/tuntap.c \
+	    src/ygg/addr.c $(LIBS)
+
+$(YGG_WINTUN_TEST): tests/test_wintun.c src/ygg/wintun.c src/ygg/addr.c \
+                    include/yggdrasil/wintun.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_wintun.c src/ygg/wintun.c \
 	    src/ygg/addr.c $(LIBS)
 
 $(YGG_TCP_TEST): tests/test_tcp_wire.c src/yggstack/tcp_wire.c src/ygg/ip6.c \

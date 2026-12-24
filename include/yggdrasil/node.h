@@ -90,6 +90,12 @@ int ygg_node_tun_info(const ygg_node *node, char *name, size_t namecap,
  * subnet) and forwards yggdrasil packets into the overlay. Returns the number
  * of frames handled; call this regularly from the run loop. */
 int ygg_node_tun_pump(ygg_node *node);
+/* Choose who receives TCP/UDP addressed to the node's own yggdrasil
+ * address when the TUN is up: 0 (default) keeps such packets for the local
+ * gateway (yggstack service-forward), 1 delivers them into the TUN so the
+ * operating system owns the address completely — the Go yggdrasil 0.5.16
+ * behavior used by yggdrasil-c. */
+void ygg_node_set_tun_local_delivery(ygg_node *node, int enabled);
 int ygg_node_read_packet(ygg_node *node, uint8_t *packet, size_t capacity,
                          uint8_t from_key_out[32], uint64_t timeout_ms);
 

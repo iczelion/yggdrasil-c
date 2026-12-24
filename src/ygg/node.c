@@ -4,6 +4,7 @@
 #include "yggdrasil/node.h"
 #include "yggdrasil/netif.h"
 #include "yggdrasil/tuntap.h"
+#include "yggdrasil/wintun.h"
 #include "yggdrasil/icmp6.h"
 #include "yggdrasil/addr.h"
 #include "yggdrasil/keystore.h"
@@ -207,14 +208,17 @@ struct ygg_node {
     iw_mutex *ni_lock;
     /* remote debug requests */
     dbg_waiter *dbg_waiters;
-    /* TUN/TAP interface (OpenVPN TAP-Windows backend) */
+    /* TUN interface: wintun (Windows 7+, raw layer 3) or TAP-Windows
+     * (fallback, Ethernet frames) */
     ygg_tuntap *tun;
+    ygg_wintun *tun_wintun;
     ygg_netif *tun_netif;
     uint8_t tun_mac[6];
     uint8_t tun_peer_mac[6];
     char tun_name[64];
     uint16_t tun_mtu;
     int tun_configured;
+    int tun_local_delivery; /* 1 = TCP/UDP to own address goes to the OS */
     unsigned tun_diag_rx;
     unsigned tun_diag_inject;
     unsigned tun_diag_send;
@@ -1886,22 +1890,15 @@ static int tun_receive_cb(void *context, const ygg_ip6_view *packet,
     size_t rebuilt_length = 0;
     size_t written = 0;
     (void)from_key;
-    if (node->tun == NULL || packet == NULL)
+    if ((node->tun == NULL && node->tun_wintun == NULL) || packet == NULL)
         return -1;
     if ((size_t)YGG_IP6_HEADER_SIZE + packet->payload_length > sizeof rebuilt)
-        return -1; /* larger than the TAP MTU; dropped (no fragmentation) */
+        return -1; /* larger than the interface MTU; dropped (no fragmentation) */
     if (ygg_ip6_build(rebuilt, sizeof rebuilt, &rebuilt_length, packet->source,
                       packet->destination, packet->traffic_class,
                       packet->flow_label, packet->next_header,
                       packet->hop_limit, packet->payload,
                       packet->payload_length) != YGG_IP6_OK)
-        return -1;
-    /* Frames injected into the OS: destination = the adapter MAC, source =
-     * the virtual gateway MAC. The source must NOT equal the adapter MAC or
-     * the OS stack may drop the frame as a loopback. */
-    if (ygg_tuntap_wrap_ethernet(frame, sizeof frame, node->tun_mac,
-                                 node->tun_peer_mac, rebuilt, rebuilt_length,
-                                 &written) != 0)
         return -1;
     if (node->tun_diag_inject < 16u) {
         node->tun_diag_inject++;
@@ -1910,6 +1907,20 @@ static int tun_receive_cb(void *context, const ygg_ip6_view *packet,
                 packet->destination[0], packet->destination[1]);
         (void)fflush(stderr);
     }
+    if (node->tun_wintun != NULL) {
+        /* wintun carries raw layer-3 packets: no Ethernet framing and no
+         * MAC addresses involved (Go yggdrasil / WireGuard parity). */
+        return ygg_wintun_write(node->tun_wintun, rebuilt, rebuilt_length) == 0
+                   ? 0
+                   : -1;
+    }
+    /* Frames injected into the OS: destination = the adapter MAC, source =
+     * the virtual gateway MAC. The source must NOT equal the adapter MAC or
+     * the OS stack may drop the frame as a loopback. */
+    if (ygg_tuntap_wrap_ethernet(frame, sizeof frame, node->tun_mac,
+                                 node->tun_peer_mac, rebuilt, rebuilt_length,
+                                 &written) != 0)
+        return -1;
     return ygg_tuntap_write(node->tun, frame, written) == 0 ? 0 : -1;
 }
 
@@ -1920,15 +1931,19 @@ static int tun_address_in_subnet(const uint8_t address[16],
            memcmp(address + 1, subnet + 1, 7) == 0;
 }
 
-/* True when an overlay packet must be delivered into the TAP device instead
+/* True when an overlay packet must be delivered into the TUN device instead
  * of the yggstack protocol stack: everything addressed to our 300::/64
  * subnet, plus non-TCP/UDP traffic to our own address (the OS answers echo
- * itself); TCP/UDP to our own address stays with yggstack. */
+ * itself). TCP/UDP to our own address stays with the local gateway by
+ * default (yggstack service-forward); with tun_local_delivery set it is
+ * delivered into the TUN instead, so the operating system owns the address
+ * completely — the Go yggdrasil 0.5.16 behavior (ssh to [200:...]:22). */
 static int tun_wants_packet(ygg_node *node, const uint8_t *packet,
                             size_t length)
 {
     ygg_ip6_view view;
-    if (node->tun == NULL || node->tun_netif == NULL)
+    if ((node->tun == NULL && node->tun_wintun == NULL) ||
+        node->tun_netif == NULL)
         return 0;
     if (ygg_ip6_parse(packet, length, &view) != YGG_IP6_OK)
         return 0;
@@ -1938,19 +1953,88 @@ static int tun_wants_packet(ygg_node *node, const uint8_t *packet,
     if (ygg_addr_equal(view.destination, node->address) &&
         (view.next_header == YGG_IP6_NH_TCP ||
          view.next_header == YGG_IP6_NH_UDP))
-        return 0;
+        return node->tun_local_delivery ? 1 : 0;
     return 1;
 }
 
 static void node_tun_start(ygg_node *node)
 {
     char errbuf[192];
+    char ifname[128];
     uint32_t mtu;
+    int use_wintun = 0;
+    int want_wintun;
+    int want_tap;
+    const char *backend_env;
+
     if (node == NULL || node->config == NULL ||
         node->config->if_name == NULL || node->config->if_name[0] == '\0')
         return;
+    /* Go 0.5.16 parity: IfName "none"/"dummy" runs without a TUN and
+     * "auto" selects the platform default ("Yggdrasil" on Windows). */
+    if (ygg_wintun_normalize_ifname(node->config->if_name, ifname,
+                                    sizeof ifname) <= 0) {
+        fprintf(stderr, "tun: IfName is \"%s\"; not starting TUN\n",
+                node->config->if_name);
+        (void)fflush(stderr);
+        return;
+    }
     errbuf[0] = '\0';
-    if (ygg_tuntap_open(&node->tun, node->config->if_name, 0u, errbuf,
+    /* Backend selection: wintun (Windows 7+, wintun.dll) first — that is
+     * what Go yggdrasil 0.5.16 uses on Windows — then the TAP-Windows
+     * fallback (Windows XP, where the wintun driver cannot be installed).
+     * YGG_TUN_BACKEND=tap|wintun forces one backend for testing. */
+    backend_env = getenv("YGG_TUN_BACKEND");
+    want_wintun = backend_env == NULL || strcmp(backend_env, "tap") != 0;
+    want_tap = backend_env == NULL || strcmp(backend_env, "wintun") != 0;
+    (void)want_wintun; /* consumed by the wintun attempt on Windows */
+#ifdef _WIN32
+    if (want_wintun && ygg_wintun_available()) {
+        if (ygg_wintun_open(&node->tun_wintun, ifname, node->address, 7u,
+                            node->config->if_mtu, errbuf,
+                            sizeof errbuf) == 0) {
+            use_wintun = 1;
+        } else {
+            fprintf(stderr, "tun: wintun: %s\n", errbuf);
+            (void)fflush(stderr);
+            node->tun_wintun = NULL;
+            errbuf[0] = '\0';
+        }
+    }
+#endif
+    if (use_wintun) {
+        node->tun_mtu = ygg_wintun_mtu(node->tun_wintun);
+        mtu = node->tun_mtu != 0 ? (uint32_t)node->tun_mtu : 1500u;
+        node->tun_netif = ygg_netif_create(ygg_node_public_key(node)->b, mtu,
+                                            tun_route_cb, tun_transmit_cb,
+                                            tun_receive_cb, node);
+        if (node->tun_netif == NULL) {
+            fprintf(stderr,
+                    "tun: could not create the IPv6 netif; closing wintun\n");
+            (void)fflush(stderr);
+            ygg_wintun_close(node->tun_wintun);
+            node->tun_wintun = NULL;
+            return;
+        }
+        node->tun_configured = 1;
+        node->tun_diag_rx = 0;
+        node->tun_diag_inject = 0;
+        node->tun_diag_send = 0;
+        snprintf(node->tun_name, sizeof node->tun_name, "%s",
+                 ygg_wintun_os_name(node->tun_wintun));
+        fprintf(stderr,
+                "tun: wintun interface \"%s\" up, IPv6 address configured\n",
+                node->tun_name);
+        (void)fflush(stderr);
+        return;
+    }
+    if (!want_tap) {
+        fprintf(stderr, "tun: wintun backend forced but unavailable; "
+                        "continuing without a TUN interface\n");
+        (void)fflush(stderr);
+        return;
+    }
+    if (ygg_tuntap_open(&node->tun, ifname, 0u, errbuf,
                         sizeof errbuf) != 0) {
         fprintf(stderr,
                 "tun: %s; continuing without a TUN/TAP interface\n", errbuf);
@@ -2004,8 +2088,20 @@ static void node_tun_start(ygg_node *node)
 
 static void node_tun_stop(ygg_node *node)
 {
-    if (node == NULL || node->tun == NULL)
+    if (node == NULL || (node->tun == NULL && node->tun_wintun == NULL))
         return;
+    if (node->tun_wintun != NULL) {
+        ygg_wintun_close(node->tun_wintun);
+        node->tun_wintun = NULL;
+        if (node->tun_netif != NULL) {
+            ygg_netif_destroy(node->tun_netif);
+            node->tun_netif = NULL;
+        }
+        node->tun_configured = 0;
+        node->tun_name[0] = '\0';
+        node->tun_mtu = 0;
+        return;
+    }
     if (node->tun_configured)
         ygg_tuntap_deconfigure(node->tun, node->address);
     ygg_tuntap_close(node->tun);
@@ -2035,7 +2131,8 @@ static void *proto_pump_worker(void *argument)
             /* TUN/TAP up: the operating system owns the yggdrasil address.
              * Subnet traffic and non-TCP/UDP packets (ICMPv6 echo) go into
              * the TAP device instead of the yggstack protocol stack. */
-            if (node->tun != NULL && node->tun_netif != NULL) {
+            if ((node->tun != NULL || node->tun_wintun != NULL) &&
+                node->tun_netif != NULL) {
                 const uint8_t *ipv6 = buf + 1u;
                 size_t ipv6_length = (size_t)n - 1u;
                 if (tun_wants_packet(node, ipv6, ipv6_length)) {
@@ -3619,15 +3716,21 @@ int ygg_node_send_packet(ygg_node *node, const uint8_t *packet, size_t length,
     return result == (int)framed_length ? 0 : -1;
 }
 
+void ygg_node_set_tun_local_delivery(ygg_node *node, int enabled)
+{
+    if (node != NULL)
+        node->tun_local_delivery = enabled ? 1 : 0;
+}
+
 int ygg_node_tun_active(const ygg_node *node)
 {
-    return node != NULL && node->tun != NULL;
+    return node != NULL && (node->tun != NULL || node->tun_wintun != NULL);
 }
 
 int ygg_node_tun_info(const ygg_node *node, char *name, size_t namecap,
                       uint32_t *mtu)
 {
-    if (node == NULL || node->tun == NULL)
+    if (node == NULL || (node->tun == NULL && node->tun_wintun == NULL))
         return -1;
     if (name != NULL && namecap > 0)
         snprintf(name, namecap, "%s", node->tun_name);
@@ -3639,7 +3742,8 @@ int ygg_node_tun_info(const ygg_node *node, char *name, size_t namecap,
 int ygg_node_tun_pump(ygg_node *node)
 {
     int handled = 0;
-    if (node == NULL || node->tun == NULL || node->tun_netif == NULL)
+    if (node == NULL || (node->tun == NULL && node->tun_wintun == NULL) ||
+        node->tun_netif == NULL)
         return 0;
     while (handled < 64 && !node->stopping) {
         static const uint8_t unspecified[16] = {0};
@@ -3653,25 +3757,41 @@ int ygg_node_tun_pump(ygg_node *node)
         uint8_t target[16];
         int is_subnet_target;
 
-        if (ygg_tuntap_read(node->tun, frame, sizeof frame, &frame_length) != 0)
-            break;
-        handled++;
-        if (node->tun_diag_rx < 32u) {
-            node->tun_diag_rx++;
-            fprintf(stderr, "tun: rx frame len=%u ethertype=%04x\n",
-                    (unsigned)frame_length,
-                    (unsigned)(((unsigned)frame[12] << 8) | frame[13]));
-            (void)fflush(stderr);
+        if (node->tun_wintun != NULL) {
+            /* wintun delivers raw layer-3 IPv6 packets, no Ethernet framing. */
+            if (ygg_wintun_read(node->tun_wintun, frame, sizeof frame,
+                                &frame_length) != 0)
+                break;
+            handled++;
+            if (node->tun_diag_rx < 32u) {
+                node->tun_diag_rx++;
+                fprintf(stderr, "tun: rx packet len=%u\n",
+                        (unsigned)frame_length);
+                (void)fflush(stderr);
+            }
+            packet = frame;
+            packet_length = frame_length;
+        } else {
+            if (ygg_tuntap_read(node->tun, frame, sizeof frame, &frame_length) != 0)
+                break;
+            handled++;
+            if (node->tun_diag_rx < 32u) {
+                node->tun_diag_rx++;
+                fprintf(stderr, "tun: rx frame len=%u ethertype=%04x\n",
+                        (unsigned)frame_length,
+                        (unsigned)(((unsigned)frame[12] << 8) | frame[13]));
+                (void)fflush(stderr);
+            }
+            if (ygg_tuntap_unwrap_ethernet(frame, frame_length, &ethertype,
+                                           &offset) != 0 ||
+                ethertype != 0x86DDu)
+                continue;
+            packet = frame + offset;
+            packet_length = frame_length - offset;
         }
-        if (ygg_tuntap_unwrap_ethernet(frame, frame_length, &ethertype,
-                                       &offset) != 0 ||
-            ethertype != 0x86DDu)
-            continue;
-        packet = frame + offset;
-        packet_length = frame_length - offset;
         if (ygg_ip6_parse(packet, packet_length, &view) != YGG_IP6_OK)
             continue;
-        if (view.next_header == YGG_IP6_NH_ICMP6) {
+        if (node->tun_wintun == NULL && view.next_header == YGG_IP6_NH_ICMP6) {
             uint8_t na_packet[128];
             size_t na_length = 0;
             uint8_t na_frame[160];
