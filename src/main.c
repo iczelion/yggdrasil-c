@@ -41,32 +41,63 @@ static void request_stop(int signal_number)
         ygg_node_request_stop(g_node);
 }
 
+/* Go's flag package treats -h, --h, -help and --help (optionally with
+ * =value) identically: print defaults to stderr and exit 0. Mirror that. */
+static int is_help_arg(const char *arg)
+{
+    const char *name;
+    size_t len;
+    if (arg == NULL || arg[0] != '-') {
+        return 0;
+    }
+    name = arg + 1;
+    if (name[0] == '-') {
+        name++;
+    }
+    if (name[0] == '\0') {
+        return 0;
+    }
+    len = strcspn(name, "=");
+    return (len == 1 && name[0] == 'h') ||
+           (len == 4 && memcmp(name, "help", 4) == 0);
+}
+
 static void print_usage(FILE *stream, const char *program)
 {
+    /* Byte-for-byte yggdrasil-go 0.5.16 flag.PrintDefaults output. */
     fprintf(stream,
-        "Usage: %s [--config FILE] [-host-udp HOST:PORT] [-genconf [-json]]\n"
-        "       %s --help\n\n"
-        "Run the Yggdrasil C node core. The gateway (SOCKS5 and TCP\n"
-        "forwards) lives in yggstack-c. -genconf writes a generated\n"
-        "NodeConfig (HJSON; add -json for JSON). Static Peers and Listen\n"
-        "accept standard Yggdrasil TCP URIs:\n"
-        "  tcp://HOST:PORT[?key=HEX&priority=N&password=TEXT&maxbackoff=4m]\n"
-        "The old #<64-hex-key> suffix remains a C-only pin extension.\n"
-        "-host-udp HOST:PORT enables the host UDP endpoint: each datagram\n"
-        "carries one raw IPv6 packet (a TUN-less Core.ReadFrom consumer).\n"
-        "A zero-length datagram attaches the sending socket as the host\n"
-        "application that receives all mesh->host packets.\n"
-        "-logto FILE|stdout appends all daemon output to FILE (default:\n"
-        "-address prints the node IPv6 address from --config and exits;\n"
-        "-subnet prints its /7 subnet (yggdrasil-go -address/-subnet parity,\n"
-        "used by the OpenWrt netifd proto). \"-useconffile FILE\" is accepted\n"
-        "as an alias of --config.\n"
-        "stdout); the file is required for Windows service operation.\n"
-        "When started by the Windows Service Control Manager the daemon\n"
-        "runs as a Windows service and reacts to Stop/Shutdown control\n"
-        "commands like yggdrasil-go (the TUN/TAP interface is created at\n"
-        "startup and removed from the system on shutdown).\n",
-        program, program);
+        "Usage of %s:\n"
+        "  -address\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your IPv6 address\n"
+        "  -autoconf\n"
+        "    \tautomatic mode (dynamic IP, peer with IPv6 neighbors)\n"
+        "  -exportkey\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your private key in PEM format\n"
+        "  -genconf\n"
+        "    \tprint a new config to stdout\n"
+        "  -json\n"
+        "    \tprint configuration from -genconf or -normaliseconf as JSON instead of HJSON\n"
+        "  -loglevel string\n"
+        "    \tloglevel to enable (default \"info\")\n"
+        "  -logto string\n"
+        "    \tfile path to log to, \"syslog\" or \"stdout\" (default \"stdout\")\n"
+        "  -normaliseconf\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your configuration normalised\n"
+        "  -notifyfd int\n"
+        "    \twrite a newline to this file-descriptor to indicate readiness to a service manager (default -1)\n"
+        "  -publickey\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your public key\n"
+        "  -subnet\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your IPv6 subnet\n"
+        "  -useconf\n"
+        "    \tread HJSON/JSON config from stdin\n"
+        "  -useconffile string\n"
+        "    \tread HJSON/JSON config from specified file path\n"
+        "  -user string\n"
+        "    \tuser (and, optionally, group) to set UID/GID to\n"
+        "  -version\n"
+        "    \tprints the version of this build\n",
+        program);
 }
 
 static void log_path_notify(void *context, const uint8_t key[32],
@@ -318,8 +349,8 @@ int main(int argc, char **argv)
     int i;
 
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            print_usage(stdout, argv[0]);
+        if (is_help_arg(argv[i])) {
+            print_usage(stderr, argv[0]);
             return 0;
         }
         if (strcmp(argv[i], "-genconf") == 0) {

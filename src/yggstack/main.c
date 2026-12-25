@@ -59,32 +59,71 @@ static void request_stop(int signal_number)
         yggstack_request_stop(g_stack);
 }
 
+/* Go's flag package treats -h, --h, -help and --help (optionally with
+ * =value) identically: print defaults to stderr and exit 0. Mirror that. */
+static int is_help_arg(const char *arg)
+{
+    const char *name;
+    size_t len;
+    if (arg == NULL || arg[0] != '-') {
+        return 0;
+    }
+    name = arg + 1;
+    if (name[0] == '-') {
+        name++;
+    }
+    if (name[0] == '\0') {
+        return 0;
+    }
+    len = strcspn(name, "=");
+    return (len == 1 && name[0] == 'h') ||
+           (len == 4 && memcmp(name, "help", 4) == 0);
+}
+
 static void print_usage(FILE *stream, const char *program)
 {
+    /* Byte-for-byte yggstack (Go) flag.PrintDefaults output. */
     fprintf(stream,
-        "Usage: %s [-useconffile FILE] [-socks IPv4:PORT]\n"
-        "       %s -genconf [-json]\n"
-        "       %s --help\n\n"
-        "Run the C YggStack gateway: Yggdrasil node core plus the project\n"
-        "IPv6/TCP stack and SOCKS5 proxy (no TUN/TAP).\n"
-        "  -useconffile FILE   Yggdrasil 0.5.x NodeConfig (alias: --config)\n"
-        "  -autoconf           ephemeral identity and defaults, no config file\n"
-        "  -genconf            write a generated NodeConfig (HJSON; -json for JSON)\n"
-        "  -socks IPv4:PORT    SOCKS5 listener (alias: --socks5-bind)\n"
-        "  -remote-tcp P:HOST:PORT\n"
-        "                      expose Yggdrasil TCP port P, relay to HOST:PORT\n"
-        "  -local-tcp HOST:PORT:TARGET:P\n"
-        "                      listen on HOST:PORT, relay to Yggdrasil TARGET:P\n"
-        "  -remote-udp P:HOST:PORT\n"
-        "                      expose Yggdrasil UDP port P, relay to HOST:PORT\n"
-        "  -local-udp HOST:PORT:TARGET:P\n"
-        "                      listen on HOST:PORT, relay to Yggdrasil TARGET:P\n"
-        "  -nameserver [YGG-IPv6]:P\n"
-        "                      DNS server for SOCKS5 hostnames (AAAA over Ygg)\n"
-        "Static Peers and Listen accept standard Yggdrasil TCP URIs:\n"
-        "  tcp://HOST:PORT[?key=HEX&priority=N&password=TEXT&maxbackoff=4m]\n"
-        "The old #<64-hex-key> suffix remains a C-only pin extension.\n",
-        program, program, program);
+        "Usage of %s:\n"
+        "  -address\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your IPv6 address\n"
+        "  -autoconf\n"
+        "    \tautomatic mode (dynamic IP, peer with IPv6 neighbors)\n"
+        "  -exportkey\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your private key in PEM format\n"
+        "  -genconf\n"
+        "    \tprint a new config to stdout\n"
+        "  -json\n"
+        "    \tprint configuration from -genconf or -normaliseconf as JSON instead of HJSON\n"
+        "  -local-tcp value\n"
+        "    \tTCP ports to forward to the remote Yggdradil node, e.g. 22:[a:b:c:d]:22, 127.0.0.1:22:[a:b:c:d]:22\n"
+        "  -local-udp value\n"
+        "    \tUDP ports to forward to the remote Yggdrasil node, e.g. 22:[a:b:c:d]:2022, 127.0.0.1:[a:b:c:d]:22\n"
+        "  -loglevel string\n"
+        "    \tloglevel to enable (default \"info\")\n"
+        "  -logto string\n"
+        "    \tfile path to log to, \"syslog\" or \"stdout\" (default \"stdout\")\n"
+        "  -nameserver string\n"
+        "    \tthe Yggdrasil IPv6 address to use as a DNS server for SOCKS\n"
+        "  -normaliseconf\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your configuration normalised\n"
+        "  -publickey\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your public key\n"
+        "  -remote-tcp value\n"
+        "    \tTCP ports to expose to the network, e.g. 22, 2022:22, 22:192.168.1.1:2022\n"
+        "  -remote-udp value\n"
+        "    \tUDP ports to expose to the network, e.g. 22, 2022:22, 22:192.168.1.1:2022\n"
+        "  -socks string\n"
+        "    \taddress to listen on for SOCKS, i.e. :1080; or UNIX socket file path, i.e. /tmp/yggstack.sock\n"
+        "  -subnet\n"
+        "    \tuse in combination with either -useconf or -useconffile, outputs your IPv6 subnet\n"
+        "  -useconf\n"
+        "    \tread HJSON/JSON config from stdin\n"
+        "  -useconffile string\n"
+        "    \tread HJSON/JSON config from specified file path\n"
+        "  -version\n"
+        "    \tprints the version of this build\n",
+        program);
 }
 
 static int parse_port(const char *text, uint16_t *port_out)
@@ -295,8 +334,8 @@ static int yggstack_main_run(int argc, char **argv)
         return 2;
     }
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            print_usage(stdout, argv[0]);
+        if (is_help_arg(argv[i])) {
+            print_usage(stderr, argv[0]);
             return 0;
         }
         if (strcmp(argv[i], "-json") == 0) {
