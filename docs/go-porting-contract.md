@@ -295,6 +295,22 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
   распространяются), при завершении удаляет его (DIF_REMOVE) — как
   «Удалить» в диспетчере устройств Windows; остаток от аварийного
   завершения удаляется при следующем старте. См. `docs/windows-service.md`.
+- Профили сети NLA на Windows 7 (2026-12-25, по директиве пользователя
+  «чтобы всегда был один и тот же интерфейс»): в Go-оригинале нумерованные
+  профили «Yggdrasil 2/3/…» в NetworkList\Profiles остаются в реестре, а
+  размещение сети спрашивается каждый старт (баг wintun на Win7: запрошенный
+  GUID игнорируется — измерено на DEV-PC, три разных NetCfgInstanceId на
+  один и тот же запрошенный GUID; yggdrasil-go PR #618 — «Yggrasil 8» на Win7,
+  фикс GUID тестировался только на Win10/2016). C-порт — осознанное
+  отклонение: перед созданием wintun-адаптера удаляются устаревшие профили
+  «<IfName> N» и их сигнатуры Signatures\Unmanaged (NLA создаёт свежий
+  профиль со свободным именем ровно «Yggdrasil»), после подъёма адаптера
+  категория свежего профиля восстанавливается в пользовательскую («Частная»)
+  вместо умолчания NLA («Общедоступная»). Детали и протокол —
+  `docs/windows-service.md` §5. Реестр открывается с KEY_WOW64_64KEY
+  (32-битный бинарь на x64 Windows). Для службы Go-оригинала та же логика
+  вынесена в `tools/windows/cleanup-yggdrasil-profiles.ps1` +
+  `install-cleanup-task.bat` (COM API Network List Manager).
 
 ### 2.10. cmd/yggdrasil — CLI демона  [OK → src/main.c, src/yggstack/]
 `yggdrasil -genconf [-json] -useconffile/-c -autoconf …`. C-CLI
