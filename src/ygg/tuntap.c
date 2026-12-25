@@ -6,7 +6,8 @@
  * provides frame I/O plus the netsh address/route configuration that makes
  * the operating system own the node's yggdrasil address.
  *
- * On non-Windows platforms the device functions return "not supported"; the
+ * On Linux the backend is a TAP device from /dev/net/tun; on other
+ * platforms the device functions return "not supported"; the
  * pure Ethernet helpers work everywhere. */
 #include "yggdrasil/tuntap.h"
 
@@ -1026,6 +1027,264 @@ void ygg_tuntap_deconfigure(ygg_tuntap *t, const uint8_t address[16])
              "interface=\"%s\" >nul 2>&1",
              t->os_name);
     (void)system(command);
+}
+
+
+#elif defined(__linux__) /* Linux TAP backend */
+
+/* Linux backend: a TAP device from /dev/net/tun exchanging Ethernet frames,
+ * mirroring the TAP-Windows semantics above (the node core pumps Ethernet
+ * frames through this layer on every platform). TUNSETIFF creates the
+ * device and closing the descriptor removes it again, so open and create
+ * are the same operation here. Address and route configuration is left to
+ * the caller: under OpenWrt netifd owns the interface addressing (the proto
+ * handler registers the address/prefix), and standalone users configure the
+ * address themselves; ygg_tuntap_configure only brings the link up. */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#include <linux/if.h>
+#include <linux/if_tun.h>
+
+#ifndef TUNSETIFF
+#define TUNSETIFF 0x400454ca
+#endif
+#ifndef IFF_TAP
+#define IFF_TAP 0x0002
+#endif
+#ifndef IFF_NO_PI
+#define IFF_NO_PI 0x1000
+#endif
+
+struct ygg_tuntap {
+    int fd;
+    int closed;
+    uint8_t mac[6];
+    uint16_t mtu;
+    char os_name[IFNAMSIZ];
+};
+
+static void tap_set_error(char *errbuf, size_t errcap, const char *message)
+{
+    if (errbuf != NULL && errcap > 0)
+        snprintf(errbuf, errcap, "%s", message);
+}
+
+static int tap_linux_open(ygg_tuntap **out, const char *preferred_name,
+                          uint16_t mtu, char *errbuf, size_t errcap)
+{
+    ygg_tuntap *t;
+    struct ifreq ifr;
+    int sock;
+
+    if (out == NULL) {
+        tap_set_error(errbuf, errcap, "invalid arguments");
+        return -1;
+    }
+    *out = NULL;
+    t = (ygg_tuntap *)calloc(1, sizeof *t);
+    if (t == NULL) {
+        tap_set_error(errbuf, errcap, "out of memory");
+        return -1;
+    }
+    t->fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (t->fd < 0) {
+        if (errbuf != NULL && errcap > 0)
+            snprintf(errbuf, errcap, "could not open /dev/net/tun: %s",
+                     strerror(errno));
+        free(t);
+        return -1;
+    }
+    memset(&ifr, 0, sizeof ifr);
+    ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
+    if (preferred_name != NULL && preferred_name[0] != '\0' &&
+        strcmp(preferred_name, "auto") != 0) {
+        strncpy(ifr.ifr_name, preferred_name, IFNAMSIZ - 1);
+    }
+    if (ioctl(t->fd, TUNSETIFF, &ifr) < 0) {
+        if (errbuf != NULL && errcap > 0)
+            snprintf(errbuf, errcap, "TUNSETIFF failed: %s", strerror(errno));
+        close(t->fd);
+        free(t);
+        return -1;
+    }
+    snprintf(t->os_name, sizeof t->os_name, "%s", ifr.ifr_name);
+
+    sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock >= 0) {
+        struct ifreq mreq;
+
+        if (mtu != 0) {
+            memset(&mreq, 0, sizeof mreq);
+            snprintf(mreq.ifr_name, IFNAMSIZ, "%s", t->os_name);
+            mreq.ifr_mtu = (int)mtu;
+            (void)ioctl(sock, SIOCSIFMTU, &mreq);
+        }
+        memset(&mreq, 0, sizeof mreq);
+        snprintf(mreq.ifr_name, IFNAMSIZ, "%s", t->os_name);
+        if (ioctl(sock, SIOCGIFMTU, &mreq) == 0 &&
+            mreq.ifr_mtu >= 1280 && mreq.ifr_mtu <= 65535)
+            t->mtu = (uint16_t)mreq.ifr_mtu;
+        memset(&mreq, 0, sizeof mreq);
+        snprintf(mreq.ifr_name, IFNAMSIZ, "%s", t->os_name);
+        if (ioctl(sock, SIOCGIFHWADDR, &mreq) == 0)
+            memcpy(t->mac, mreq.ifr_hwaddr.sa_data, 6);
+        close(sock);
+    }
+    if (t->mtu == 0)
+        t->mtu = 1500u;
+    if (t->mac[0] == 0 && t->mac[1] == 0 && t->mac[2] == 0 &&
+        t->mac[3] == 0 && t->mac[4] == 0 && t->mac[5] == 0) {
+        /* Fallback locally administered MAC derived from the device name. */
+        uint32_t h = 2166136261u;
+        const unsigned char *p = (const unsigned char *)t->os_name;
+        while (*p != '\0') {
+            h = (h ^ (uint32_t)*p++) * 16777619u;
+        }
+        t->mac[0] = 0x02u;
+        t->mac[1] = (uint8_t)(h >> 24);
+        t->mac[2] = (uint8_t)(h >> 16);
+        t->mac[3] = (uint8_t)(h >> 8);
+        t->mac[4] = (uint8_t)h;
+        t->mac[5] = (uint8_t)(h >> 20);
+    }
+    *out = t;
+    return 0;
+}
+
+int ygg_tuntap_open(ygg_tuntap **out, const char *preferred_name, uint16_t mtu,
+                    char *errbuf, size_t errcap)
+{
+    return tap_linux_open(out, preferred_name, mtu, errbuf, errcap);
+}
+
+int ygg_tuntap_create(ygg_tuntap **out, const char *preferred_name,
+                      uint16_t mtu, char *errbuf, size_t errcap)
+{
+    /* TUNSETIFF both creates and opens the device; it disappears again when
+     * the descriptor is closed, so there is no stale adapter to remove. */
+    return tap_linux_open(out, preferred_name, mtu, errbuf, errcap);
+}
+
+void ygg_tuntap_close(ygg_tuntap *t)
+{
+    if (t == NULL)
+        return;
+    if (t->fd >= 0)
+        close(t->fd);
+    free(t);
+}
+
+int ygg_tuntap_read(ygg_tuntap *t, uint8_t *frame, size_t capacity,
+                    size_t *length)
+{
+    ssize_t n;
+
+    if (t == NULL || frame == NULL || length == NULL)
+        return -1;
+    if (t->closed || t->fd < 0)
+        return -1;
+    n = read(t->fd, frame, capacity);
+    if (n > 0) {
+        *length = (size_t)n;
+        return 0;
+    }
+    if (n == 0)
+        return 1;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return 1; /* nothing pending */
+    return -1;
+}
+
+int ygg_tuntap_write(ygg_tuntap *t, const uint8_t *frame, size_t length)
+{
+    size_t off = 0;
+    int waits = 0;
+
+    if (t == NULL || frame == NULL || length == 0)
+        return -1;
+    if (t->closed || t->fd < 0)
+        return -1;
+    while (off < length) {
+        ssize_t n = write(t->fd, frame + off, length - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            waits < 10) {
+            struct pollfd pfd;
+            pfd.fd = t->fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            (void)poll(&pfd, 1, 100);
+            waits++;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int ygg_tuntap_mac(const ygg_tuntap *t, uint8_t mac_out[6])
+{
+    if (t == NULL || mac_out == NULL)
+        return -1;
+    memcpy(mac_out, t->mac, 6);
+    return 0;
+}
+
+uint16_t ygg_tuntap_mtu(const ygg_tuntap *t)
+{
+    return t == NULL ? 0 : t->mtu;
+}
+
+const char *ygg_tuntap_os_name(const ygg_tuntap *t)
+{
+    return t == NULL ? "" : t->os_name;
+}
+
+int ygg_tuntap_configure(ygg_tuntap *t, const uint8_t address[16],
+                         const uint8_t subnet[8])
+{
+    struct ifreq ifr;
+    int sock;
+
+    (void)address;
+    (void)subnet;
+    if (t == NULL || t->closed || t->fd < 0)
+        return -1;
+    /* The IPv6 address and routes are owned by the caller (e.g. OpenWrt
+     * netifd via the proto handler); only bring the link up here. */
+    sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0)
+        return -1;
+    memset(&ifr, 0, sizeof ifr);
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", t->os_name);
+    if (ioctl(sock, SIOCGIFFLAGS, &ifr) < 0) {
+        close(sock);
+        return -1;
+    }
+    ifr.ifr_flags |= IFF_UP;
+    if (ioctl(sock, SIOCSIFFLAGS, &ifr) < 0) {
+        close(sock);
+        return -1;
+    }
+    close(sock);
+    return 0;
+}
+
+void ygg_tuntap_deconfigure(ygg_tuntap *t, const uint8_t address[16])
+{
+    (void)t;
+    (void)address;
 }
 
 #else /* !_WIN32 */

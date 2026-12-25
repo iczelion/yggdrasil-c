@@ -57,6 +57,10 @@ static void print_usage(FILE *stream, const char *program)
         "A zero-length datagram attaches the sending socket as the host\n"
         "application that receives all mesh->host packets.\n"
         "-logto FILE|stdout appends all daemon output to FILE (default:\n"
+        "-address prints the node IPv6 address from --config and exits;\n"
+        "-subnet prints its /7 subnet (yggdrasil-go -address/-subnet parity,\n"
+        "used by the OpenWrt netifd proto). \"-useconffile FILE\" is accepted\n"
+        "as an alias of --config.\n"
         "stdout); the file is required for Windows service operation.\n"
         "When started by the Windows Service Control Manager the daemon\n"
         "runs as a Windows service and reacts to Stop/Shutdown control\n"
@@ -310,6 +314,7 @@ int main(int argc, char **argv)
     const char *config_path = NULL;
     const char *logto_path = NULL;
     int genconf = 0, genconf_json = 0;
+    int show_address = 0, show_subnet = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -325,7 +330,16 @@ int main(int argc, char **argv)
             genconf_json = 1;
             continue;
         }
+        if (strcmp(argv[i], "-address") == 0) {
+            show_address = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "-subnet") == 0) {
+            show_subnet = 1;
+            continue;
+        }
         if ((strcmp(argv[i], "--config") == 0 ||
+             strcmp(argv[i], "-useconffile") == 0 ||
              strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
             config_path = argv[++i];
             continue;
@@ -393,6 +407,42 @@ int main(int argc, char **argv)
         }
         fwrite(buffer, 1, length, stdout);
         free(buffer);
+        ygg_config_free(&config);
+        return 0;
+    }
+
+    if (show_address || show_subnet) {
+        /* yggdrasil-go parity: print the node address (or its /7 subnet)
+         * derived from the config identity and exit; used by the OpenWrt
+         * netifd proto to register the interface address/prefix. */
+        uint8_t address[16];
+        char address_text[46];
+        if (config_path != NULL) {
+            if (!ygg_config_load_file(config_path, &config, &config_error)) {
+                fprintf(stderr, "config error %s: %s\n",
+                        config_error.field, config_error.message);
+                return 2;
+            }
+        } else if (!ygg_config_init_defaults(&config, &config_error)) {
+            fprintf(stderr, "config defaults failed: %s\n", config_error.message);
+            return 2;
+        }
+        if (!config.has_private_key) {
+            fprintf(stderr, "config has no PrivateKey\n");
+            ygg_config_free(&config);
+            return 2;
+        }
+        /* private_key[64] layout: signing key || public key (bytes 32..63) */
+        ygg_addr_for_key(config.private_key + 32, address);
+        if (show_subnet) {
+            memset(address + 1, 0, sizeof address - 1);
+            address[0] &= 0xfeu; /* keep the top 7 bits: 200::/7 or 300::/7 */
+        }
+        ygg_addr_format(address, address_text);
+        if (show_subnet)
+            printf("%s/7\n", address_text);
+        else
+            printf("%s\n", address_text);
         ygg_config_free(&config);
         return 0;
     }

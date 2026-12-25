@@ -1,0 +1,10 @@
+{
+	"luci-proto-yggdrasilc": {
+		"description": "Grant access to LuCI Yggdrasil (C) procedures",
+		"write": {
+			"ubus": {
+				"luci.yggdrasilc": [ "generateKeyPair", "getPeers" ]
+			}
+		}
+	}
+}

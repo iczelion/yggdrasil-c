@@ -83,6 +83,7 @@ else
   YGG_SOCKS5_SERVER_TEST := test_ygg_socks5_server
   YGG_APP := yggdrasil-c
   YGG_STACK_APP := yggstack-c
+  YGG_CTL_APP := yggdrasilctl-c
 endif
 
 # release: size-optimized stripped binaries in dist/ (the dev ironwood
