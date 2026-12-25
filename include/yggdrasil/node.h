@@ -44,7 +44,9 @@ typedef enum ygg_link_scheme {
     YGG_LINK_SOCKSTLS,
     YGG_LINK_WS,
     YGG_LINK_WSS,
-    YGG_LINK_QUIC   /* accepted at addPeer; dialing is a documented deviation */
+    YGG_LINK_QUIC,
+    YGG_LINK_KCP    /* C-only extension: udp+kcp hole-punched link
+                     * (no Go counterpart; see udp_link.h) */
 } ygg_link_scheme;
 
 /* config is borrowed and must stay valid until ygg_node_destroy. */

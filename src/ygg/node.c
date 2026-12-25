@@ -12,6 +12,7 @@
 #include "yggdrasil/tls13.h"
 #include "yggdrasil/linkproto.h"
 #include "yggdrasil/quic.h"
+#include "yggdrasil/udp_link.h"
 #include "yggdrasil/json.h"
 #include "yggdrasil/session_crypto.h"
 #include "ironwood/iw_conn.h"
@@ -88,11 +89,13 @@ typedef struct node_listener {
     ygg_node *owner;
     peer_endpoint endpoint;
     iw_tcp_listener *socket;   /* TCP/TLS listen socket (kind 0) */
-    int kind;                  /* 0 = tcp/tls, 1 = ws, 2 = unix, 3 = quic */
+    int kind;                  /* 0 = tcp/tls, 1 = ws, 2 = unix, 3 = quic,
+                                  4 = kcp (C extension) */
     ygg_ws_listener *ws;       /* kind 1 */
     ygg_unix_listener *unix_l; /* kind 2 */
     char unix_path[128];
     ygg_quic_listener *quic;   /* kind 3 */
+    ygg_udp_endpoint *kcp;     /* kind 4 */
     char *uri;                 /* raw configured URI (owned) */
     char link_err[160];        /* kind -2: Go link-layer rejection text */
 } node_listener;
@@ -1243,7 +1246,8 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
         ascii_strcmp_public(scheme, "sockstls") != 0 &&
         ascii_strcmp_public(scheme, "ws") != 0 &&
         ascii_strcmp_public(scheme, "wss") != 0 &&
-        ascii_strcmp_public(scheme, "quic") != 0) {
+        ascii_strcmp_public(scheme, "quic") != 0 &&
+        ascii_strcmp_public(scheme, "kcp") != 0) {
         /* Unknown scheme: url.Parse still validates the authority
          * (invalid port / bad host character) before links.add
          * reports "link schema unknown". */
@@ -1282,6 +1286,8 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
         endpoint_out->scheme = YGG_LINK_WSS;
     else if (ascii_strcmp_public(scheme, "quic") == 0)
         endpoint_out->scheme = YGG_LINK_QUIC;
+    else if (ascii_strcmp_public(scheme, "kcp") == 0)
+        endpoint_out->scheme = YGG_LINK_KCP;
     else {
         snprintf(err, errcap, "link schema unknown");
         return URI_ERR_LINK;
@@ -2758,6 +2764,7 @@ static void *peer_worker(void *argument)
         case YGG_LINK_WSS:  scheme = "wss"; break;
         case YGG_LINK_UNIX: scheme = "unix"; break;
         case YGG_LINK_QUIC: scheme = "quic"; break;
+        case YGG_LINK_KCP:  scheme = "kcp"; break;
         default:            scheme = endpoint.use_tls ? "tls" : "tcp"; break;
         }
         if (endpoint.scheme == YGG_LINK_UNIX) {
@@ -2773,6 +2780,9 @@ static void *peer_worker(void *argument)
             else if (endpoint.scheme == YGG_LINK_QUIC)
                 got_addr = ygg_quic_conn_peer_addr6(addr_source, &is_v6, addr,
                                                     &scope, &port) == 0;
+            else if (endpoint.scheme == YGG_LINK_KCP)
+                got_addr = ygg_udp_conn_peer_addr6(addr_source, &is_v6, addr,
+                                                   &scope, &port) == 0;
             else
                 got_addr = iw_tcp_conn_peer_addr6(addr_source, &is_v6, addr,
                                                   &scope, &port) == 0;
@@ -3158,6 +3168,46 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
         *conn_out = connection;
         return 0;
     }
+    case YGG_LINK_KCP: {
+        /* kcp://HOST:PORT — C-only extension (no Go counterpart):
+         * KCP stream over one bound UDP socket (udp_link.c). */
+        char kerr[192];
+        char hostport[80];
+        link_format_hostport(endpoint, hostport, sizeof hostport);
+        if (endpoint->family != 4 && endpoint->family != 6) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap,
+                         "dial kcp %s: no such host", hostport);
+            return -1;
+        }
+        if (endpoint->port == 0) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap,
+                         "dial kcp %s: missing port in address", hostport);
+            return -1;
+        }
+        kerr[0] = '\0';
+        if (endpoint->family == 6) {
+            if (ygg_udp_dial6(endpoint->ipv6_addr, endpoint->scope_id,
+                              endpoint->port, &connection, kerr,
+                              sizeof kerr) != 0) {
+                if (err_out != NULL)
+                    snprintf(err_out, errcap, "dial kcp %s: %s", hostport,
+                             kerr[0] != '\0' ? kerr : "connect failed");
+                return -1;
+            }
+        } else {
+            if (ygg_udp_dial4(endpoint->ipv4_host_order, endpoint->port,
+                              &connection, kerr, sizeof kerr) != 0) {
+                if (err_out != NULL)
+                    snprintf(err_out, errcap, "dial kcp %s: %s", hostport,
+                             kerr[0] != '\0' ? kerr : "connect failed");
+                return -1;
+            }
+        }
+        *conn_out = connection;
+        return 0;
+    }
     default:
         break;
     }
@@ -3316,6 +3366,12 @@ static void *listener_worker(void *argument)
         } else if (listener->kind == 3) {
             int r = ygg_quic_listener_accept(listener->quic, &connection,
                                              200);
+            if (r < 0)
+                break;
+            if (r == 0)
+                continue;
+        } else if (listener->kind == 4) {
+            int r = ygg_udp_accept(listener->kcp, &connection, 200);
             if (r < 0)
                 break;
             if (r == 0)
@@ -3585,6 +3641,8 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                          parsed.unix_path);
         } else if (parsed.scheme == YGG_LINK_QUIC) {
             listener->kind = 3;
+        } else if (parsed.scheme == YGG_LINK_KCP) {
+            listener->kind = 4;
         }
         listener->endpoint = parsed;
     }
@@ -3939,6 +3997,60 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
             }
             continue;
         }
+        if (listener->kind == 4) {
+            /* kcp:// listener (C extension) */
+            char kerr[192];
+            int lrc;
+            if (listener_precheck_failed(node, listener, "udp"))
+                continue;
+            kerr[0] = '\0';
+            if (listener->endpoint.family == 6)
+                lrc = ygg_udp_listen6(listener->endpoint.ipv6_addr,
+                                      listener->endpoint.scope_id,
+                                      listener->endpoint.port,
+                                      &listener->kcp, kerr, sizeof kerr);
+            else
+                lrc = ygg_udp_listen4(listener->endpoint.ipv4_host_order,
+                                      listener->endpoint.port,
+                                      &listener->kcp, kerr, sizeof kerr);
+            if (lrc != 0) {
+                char addrbuf[128];
+                char ebuf[192];
+                int oe = capture_os_error();
+                format_endpoint_addr(&listener->endpoint, 0, addrbuf,
+                                     sizeof addrbuf);
+                if (oe != 0) {
+                    char tbuf[128];
+                    go_errno_text(oe, tbuf, sizeof tbuf);
+                    snprintf(ebuf, sizeof ebuf, "bind: %s", tbuf);
+                } else if (kerr[0] != '\0') {
+                    snprintf(ebuf, sizeof ebuf, "%s", kerr);
+                } else {
+                    snprintf(ebuf, sizeof ebuf, "bind: unknown error");
+                }
+                node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                         "Failed to start listener \"%s\": listen udp %s: "
+                         "%s",
+                         listener->uri, addrbuf, ebuf);
+                continue;
+            }
+            listener->endpoint.port = ygg_udp_listen_port(listener->kcp);
+            if (listener->endpoint.port == 0 ||
+                !start_worker(node, listener_worker, listener,
+                              WORKER_LISTENER)) {
+                set_error(error, "Listen",
+                          "could not start KCP peer accept worker");
+                return YGG_NODE_ERR_RUNTIME;
+            }
+            {
+                char addrbuf[128];
+                format_endpoint_addr(&listener->endpoint, 1, addrbuf,
+                                     sizeof addrbuf);
+                node_log(node, YGG_NODE_LOG_INFO, 1,
+                         "KCP listener started on %s", addrbuf);
+            }
+            continue;
+        }
         if (listener_precheck_failed(node, listener, "tcp"))
             continue;
         if (endpoint_listen(&listener->endpoint, &listener->socket) != 0) {
@@ -4028,6 +4140,10 @@ ygg_node_result ygg_node_stop(ygg_node *node)
         if (node->listeners[i].quic != NULL) {
             ygg_quic_listener_close(node->listeners[i].quic);
             node->listeners[i].quic = NULL;
+        }
+        if (node->listeners[i].kcp != NULL) {
+            ygg_udp_endpoint_close(node->listeners[i].kcp);
+            node->listeners[i].kcp = NULL;
         }
     }
     /* Closing PacketConn terminates active Ironwood streams. Outbound workers
