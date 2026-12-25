@@ -6,6 +6,7 @@
 #include "yggdrasil/addr.h"
 #include "yggdrasil/config.h"
 #include "yggdrasil/gocli.h"
+#include "yggdrasil/stun_client.h"
 #include "yggdrasil/goquote.h"
 #include "yggdrasil/multicast.h"
 #include "yggdrasil/hostudp.h"
@@ -873,6 +874,14 @@ int main(int argc, char **argv)
 
     /* Go's os.Stdout writes are unbuffered. */
     setvbuf(stdout, NULL, _IONBF, 0);
+    /* C-only extension (no Go counterpart): `yggdrasil-c --stun-test`
+     * discovers the reflexive UDP endpoint via STUN (udp+kcp link,
+     * stun_client.c). Intercepted before flag parsing, so the Go help
+     * surface is unchanged. */
+    if (argc > 1 &&
+        (strcmp(argv[1], "-stun-test") == 0 ||
+         strcmp(argv[1], "--stun-test") == 0))
+        return ygg_stun_test_cli(argc - 1, argv + 1);
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
 #endif

@@ -261,3 +261,25 @@ Documented deviations (deliberate, tested):
   keeps them in the stored URI string).
 - The ws listener performs the WebSocket upgrade inline without an Origin
   allow-list unless `?origin=` options are configured.
+
+## C-only extension: udp+kcp link (STUN + hole punching, no WebRTC)
+
+Not present in yggdrasil-go; documented deviation, like the `#<64-hex>`
+peer pin and `IfBackend`. A `kcp://` peer link (stages 2-3) runs over a
+single bound UDP socket carrying, demultiplexed by first bytes:
+RFC 5389 STUN (bytes [4..7] == magic cookie), `"YGP1"` punch/keepalive
+packets, and KCP segments (`third_party/kcp`, skywind3000, MIT) whose
+byte stream carries the ordinary yggdrasil link handshake — encryption
+and authentication come from ironwood session crypto, no DTLS/SCTP.
+
+Stage 1 (landed): `src/ygg/stun_client.c` — self-written minimal STUN
+client (Binding Request/response, XOR-MAPPED preferred,
+MAPPED fallback, IPv4) querying over a caller-bound socket, plus the
+demultiplexer classifier in `src/ygg/udp_link.c`. Console check:
+`yggdrasil-c --stun-test [--port N] [--timeout MS] [host[:port] ...]`
+(hidden pre-flag intercept in `src/main.c`; Go help surface unchanged)
+or `tests/test_stun.c` (`make test_ygg_stun`). Windows XP safe:
+ws2_32 `select()` only, `iw_now_ms()` (GetTickCount) timing, no
+`inet_pton`/`inet_ntop`. Verified: 37/37 loopback self-tests (Linux,
+Win64, Win32 NTDDI 0x0501) and a live query against
+stun.l.google.com.
