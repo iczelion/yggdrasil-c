@@ -29,9 +29,13 @@ int ygg_wintun_available(void);
 /* Create (or reuse) the Wintun adapter named ifname (UTF-8), start the
  * session and configure the yggdrasil IPv6 address (address/prefix_len)
  * plus the interface MTU. mtu 0 selects the yggdrasil Windows default
- * (65535); the effective value is clamped to [1280, 65535]. Returns 0 on
- * success; on failure returns -1 and stores a description in errbuf (may
- * be NULL). */
+ * (65535); the effective value is clamped to [1280, 65535]. On Windows the
+ * NetworkList network profiles of previous runs ("Yggdrasil N", the known
+ * wintun/Windows 7 numbering bug) are removed before the adapter is created
+ * and the network category of the fresh "Yggdrasil" profile is restored —
+ * a deliberate deviation from yggdrasil-go (which leaves them behind and
+ * re-asks for the network location on every start). Returns 0 on success;
+ * on failure returns -1 and stores a description in errbuf (may be NULL). */
 int ygg_wintun_open(ygg_wintun **out, const char *ifname,
                     const uint8_t address[16], unsigned prefix_len,
                     uint64_t mtu, char *errbuf, size_t errcap);
@@ -77,5 +81,13 @@ int ygg_wintun_format_address(const uint8_t address[16], unsigned prefix_len,
 /* The fixed adapter GUID yggdrasil-go 0.5.16 requests on Windows:
  * {8f59971a-7872-4aa6-b2eb-061fc4e9d0a7} (mixed-endian Windows layout). */
 void ygg_wintun_requested_guid(uint8_t out[16]);
+
+/* Non-zero when profile_name is a NetworkList network profile name that
+ * Windows generated for an adapter named ifname: the exact name, or the
+ * duplicate forms "Name 2" / "Name  18" (spaces + digits) and "Name (8)".
+ * Case-insensitive; pure helper (used by the NLA profile hygiene on
+ * Windows, unit-tested on every platform). */
+int ygg_wintun_profile_name_matches(const char *ifname,
+                                    const char *profile_name);
 
 #endif /* YGGDRASIL_WINTUN_H */

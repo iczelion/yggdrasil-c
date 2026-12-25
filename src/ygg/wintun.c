@@ -72,6 +72,59 @@ void ygg_wintun_requested_guid(uint8_t out[16])
     memcpy(out, guid, sizeof guid);
 }
 
+static int wintun_char_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+static int wintun_is_digit(int c)
+{
+    return c >= '0' && c <= '9';
+}
+
+/* 1 when profile_name is a NetworkList profile name generated for an adapter
+ * named ifname: the exact name, or the name Windows produces for duplicate
+ * network profiles — "Name 2" (one or more spaces, then digits) or
+ * "Name (8)" (the netbird "wt0 (8)" form). Case-insensitive. This is the
+ * pure part of the NLA profile hygiene below and is unit-tested on every
+ * platform. */
+int ygg_wintun_profile_name_matches(const char *ifname,
+                                    const char *profile_name)
+{
+    const char *a = ifname;
+    const char *b = profile_name;
+    if (ifname == NULL || profile_name == NULL || ifname[0] == '\0')
+        return 0;
+    while (*a != '\0' && *b != '\0') {
+        if (wintun_char_lower((unsigned char)*a) !=
+            wintun_char_lower((unsigned char)*b))
+            return 0;
+        a++;
+        b++;
+    }
+    if (*a != '\0')
+        return 0; /* profile name shorter than the adapter name */
+    if (*b == '\0')
+        return 1; /* exact match */
+    if (*b != ' ')
+        return 0;
+    while (*b == ' ')
+        b++;
+    if (*b == '(') {
+        b++;
+        if (!wintun_is_digit((unsigned char)*b))
+            return 0;
+        while (wintun_is_digit((unsigned char)*b))
+            b++;
+        return *b == ')' && b[1] == '\0';
+    }
+    if (!wintun_is_digit((unsigned char)*b))
+        return 0;
+    while (wintun_is_digit((unsigned char)*b))
+        b++;
+    return *b == '\0';
+}
+
 #ifndef _WIN32
 
 /* ---- non-Windows stubs ---- */
@@ -344,6 +397,335 @@ static int wintun_utf8_to_wide(const char *in, wchar_t *out, size_t cap)
     return 0;
 }
 
+/* ---- NLA network profile hygiene (Windows 7 wintun bug) ----
+ *
+ * Measured on DEV-PC (Windows 7 SP1 x64): WintunCreateAdapter is called
+ * with the fixed requested GUID {8f59971a-7872-4aa6-b2eb-061fc4e9d0a7}
+ * (same as yggdrasil-go 0.5.16), yet every created adapter gets a NEW
+ * NetCfgInstanceId — Windows 7 ignores the requested GUID. NLA therefore
+ * sees a "new network" after every service start and adds a numbered
+ * profile "Yggdrasil 2", "Yggdrasil 3", ... under
+ * NetworkList\Profiles (the user-visible network name!). This is the known
+ * wintun bug on Windows 7: Mullvad — "This is due to a bug in Wintun
+ * adapter and the developers for Wintun have decided not to fix it for
+ * Win7"; in yggdrasil-go PR #618 a Windows 7 user reported the very same
+ * "Yggrasil 8" numbering and the author answered that his GUID-reuse fix
+ * was "only tested ... on Windows 10 and Windows Server 2016". Windows 7
+ * NLA has behaved like this since 2009 (new adapter identity = new network
+ * profile); it is not caused by any Windows update.
+ *
+ * Minimal, deliberate deviation from yggdrasil-go 0.5.16 (which leaves the
+ * numbered profiles behind and re-asks for the network location each run):
+ * before the adapter is created, remove the stale profiles and their NLA
+ * signatures so the freed name makes NLA create one profile named plain
+ * "Yggdrasil" again, and afterwards restore the network category the user
+ * chose (Windows defaults new networks to Public and asks for a location). */
+
+#define WINTUN_REG_PROFILES                                                   \
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Profiles"
+#define WINTUN_REG_SIGS                                                       \
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Signatures\\Unmanaged"
+#define WINTUN_REG_OURKEY L"SOFTWARE\\YggdrasilC"
+
+static int wintun_wide_to_utf8(const wchar_t *in, char *out, size_t cap)
+{
+    int written;
+    if (in == NULL || out == NULL || cap == 0)
+        return -1;
+    written = WideCharToMultiByte(CP_UTF8, 0, in, -1, out, (int)cap, NULL, NULL);
+    if (written <= 0)
+        return -1;
+    out[cap - 1] = '\0';
+    return 0;
+}
+
+/* Query a REG_SZ value as UTF-8. Returns 0 on success. */
+static int wintun_reg_query_sz(HKEY key, const wchar_t *name, char *out,
+                               size_t cap)
+{
+    wchar_t buf[192];
+    DWORD type = 0;
+    DWORD size = (DWORD)sizeof buf;
+    LONG rc = RegQueryValueExW(key, name, NULL, &type, (LPBYTE)buf, &size);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ))
+        return -1;
+    buf[sizeof buf / sizeof buf[0] - 1] = L'\0';
+    return wintun_wide_to_utf8(buf, out, cap);
+}
+
+/* Query a REG_DWORD value. Returns 0 on success. */
+static int wintun_reg_query_dword(HKEY key, const wchar_t *name, DWORD *out)
+{
+    DWORD type = 0;
+    DWORD size = sizeof *out;
+    LONG rc = RegQueryValueExW(key, name, NULL, &type, (LPBYTE)out, &size);
+    if (rc != ERROR_SUCCESS || type != REG_DWORD)
+        return -1;
+    return 0;
+}
+
+/* Query a 16-byte REG_BINARY SYSTEMTIME. Returns 0 on success. */
+static int wintun_reg_query_systemtime(HKEY key, const wchar_t *name,
+                                       SYSTEMTIME *out)
+{
+    DWORD type = 0;
+    DWORD size = sizeof *out;
+    LONG rc = RegQueryValueExW(key, name, NULL, &type, (LPBYTE)out, &size);
+    if (rc != ERROR_SUCCESS || type != REG_BINARY || size != sizeof *out)
+        return -1;
+    return 0;
+}
+
+/* Lexicographic compare of two SYSTEMTIMEs (only to pick the newest). */
+static int wintun_systemtime_cmp(const SYSTEMTIME *a, const SYSTEMTIME *b)
+{
+    if (a->wYear != b->wYear)
+        return a->wYear < b->wYear ? -1 : 1;
+    if (a->wMonth != b->wMonth)
+        return a->wMonth < b->wMonth ? -1 : 1;
+    if (a->wDay != b->wDay)
+        return a->wDay < b->wDay ? -1 : 1;
+    if (a->wHour != b->wHour)
+        return a->wHour < b->wHour ? -1 : 1;
+    if (a->wMinute != b->wMinute)
+        return a->wMinute < b->wMinute ? -1 : 1;
+    if (a->wSecond != b->wSecond)
+        return a->wSecond < b->wSecond ? -1 : 1;
+    return 0;
+}
+
+/* Remove every NetworkList profile and every unmanaged NLA signature whose
+ * name was generated for this adapter ("Yggdrasil", "Yggdrasil 2", ...).
+ * Returns the network category (1 = private) to restore on the fresh
+ * profile NLA is about to create. */
+static DWORD wintun_cleanup_network_profiles(const char *ifname)
+{
+    HKEY profiles = NULL;
+    HKEY sigs = NULL;
+    HKEY our = NULL;
+    HKEY sub = NULL;
+    DWORD saved_cat = 0;
+    int exact_cat_found = 0;
+    SYSTEMTIME best_when;
+    int have_best = 0;
+    DWORD i;
+    DWORD removed_profiles = 0;
+    DWORD removed_sigs = 0;
+    LONG rc;
+
+    memset(&best_when, 0, sizeof best_when);
+
+    rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_PROFILES, 0,
+                       KEY_READ | KEY_WRITE | DELETE, &profiles);
+    if (rc == ERROR_SUCCESS) {
+        /* Pass 1: scan the matching profiles and pick the category to
+         * restore — the exact "Yggdrasil" profile with a user-chosen
+         * (non-zero) category wins, else the newest numbered one with a
+         * non-zero category (0 is the NLA default for new networks, not a
+         * user choice), else the value remembered below, else private. */
+        for (i = 0;; i++) {
+            wchar_t subname[192];
+            DWORD sublen = (DWORD)(sizeof subname / sizeof subname[0]);
+            char name[192];
+            rc = RegEnumKeyExW(profiles, i, subname, &sublen, NULL, NULL, NULL,
+                               NULL);
+            if (rc != ERROR_SUCCESS)
+                break;
+            if (RegOpenKeyExW(profiles, subname, 0, KEY_READ, &sub) !=
+                ERROR_SUCCESS)
+                continue;
+            if (wintun_reg_query_sz(sub, L"ProfileName", name, sizeof name) ==
+                    0 &&
+                ygg_wintun_profile_name_matches(ifname, name)) {
+                DWORD cat = 0;
+                SYSTEMTIME when;
+                int have_cat = (wintun_reg_query_dword(sub, L"Category",
+                                                        &cat) == 0);
+                int have_when = (wintun_reg_query_systemtime(
+                                     sub, L"DateCreated", &when) == 0);
+                if (have_cat && cat != 0) {
+                    if (strcmp(name, ifname) == 0) {
+                        saved_cat = cat;
+                        exact_cat_found = 1;
+                    } else if (!exact_cat_found &&
+                               (!have_best ||
+                                (have_when && wintun_systemtime_cmp(
+                                                  &when, &best_when) >= 0))) {
+                        saved_cat = cat;
+                        if (have_when) {
+                            best_when = when;
+                            have_best = 1;
+                        }
+                    }
+                }
+            }
+            RegCloseKey(sub);
+            sub = NULL;
+        }
+        /* Pass 2: delete the matches (restart the scan after every delete,
+         * RegEnumKeyEx indices shift). */
+        for (;;) {
+            int changed = 0;
+            for (i = 0;; i++) {
+                wchar_t subname[192];
+                DWORD sublen = (DWORD)(sizeof subname / sizeof subname[0]);
+                char name[192];
+                rc = RegEnumKeyExW(profiles, i, subname, &sublen, NULL, NULL,
+                                   NULL, NULL);
+                if (rc != ERROR_SUCCESS)
+                    break;
+                if (RegOpenKeyExW(profiles, subname, 0, KEY_READ, &sub) !=
+                    ERROR_SUCCESS)
+                    continue;
+                if (wintun_reg_query_sz(sub, L"ProfileName", name,
+                                        sizeof name) == 0 &&
+                    ygg_wintun_profile_name_matches(ifname, name)) {
+                    RegCloseKey(sub);
+                    sub = NULL;
+                    if (RegDeleteKeyW(profiles, subname) == ERROR_SUCCESS)
+                        removed_profiles++;
+                    changed = 1;
+                    break;
+                }
+                RegCloseKey(sub);
+                sub = NULL;
+            }
+            if (!changed)
+                break;
+        }
+        RegCloseKey(profiles);
+    }
+
+    /* The unmanaged NLA signatures reference the deleted profiles and would
+     * pile up as well; remove the ones carrying our names. */
+    rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_SIGS, 0,
+                       KEY_READ | KEY_WRITE | DELETE, &sigs);
+    if (rc == ERROR_SUCCESS) {
+        for (;;) {
+            int changed = 0;
+            for (i = 0;; i++) {
+                wchar_t subname[192];
+                DWORD sublen = (DWORD)(sizeof subname / sizeof subname[0]);
+                char desc[192];
+                char first[192];
+                int match = 0;
+                rc = RegEnumKeyExW(sigs, i, subname, &sublen, NULL, NULL, NULL,
+                                   NULL);
+                if (rc != ERROR_SUCCESS)
+                    break;
+                if (RegOpenKeyExW(sigs, subname, 0, KEY_READ, &sub) !=
+                    ERROR_SUCCESS)
+                    continue;
+                if (wintun_reg_query_sz(sub, L"Description", desc,
+                                        sizeof desc) == 0 &&
+                    ygg_wintun_profile_name_matches(ifname, desc))
+                    match = 1;
+                if (!match &&
+                    wintun_reg_query_sz(sub, L"FirstNetwork", first,
+                                        sizeof first) == 0 &&
+                    ygg_wintun_profile_name_matches(ifname, first))
+                    match = 1;
+                RegCloseKey(sub);
+                sub = NULL;
+                if (match) {
+                    if (RegDeleteKeyW(sigs, subname) == ERROR_SUCCESS)
+                        removed_sigs++;
+                    changed = 1;
+                    break;
+                }
+            }
+            if (!changed)
+                break;
+        }
+        RegCloseKey(sigs);
+    }
+
+    /* Remember the chosen category for the next run (survives when all
+     * profiles are Public defaults) and fall back to it, then to private. */
+    if (saved_cat != 0) {
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_OURKEY, 0, NULL, 0,
+                            KEY_WRITE, NULL, &our, NULL) == ERROR_SUCCESS) {
+            RegSetValueExW(our, L"ProfileCategory", 0, REG_DWORD,
+                           (const BYTE *)&saved_cat, sizeof saved_cat);
+            RegCloseKey(our);
+        }
+    } else if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_OURKEY, 0,
+                             KEY_READ, &our) == ERROR_SUCCESS) {
+        DWORD v = 0;
+        if (wintun_reg_query_dword(our, L"ProfileCategory", &v) == 0 && v != 0)
+            saved_cat = v;
+        RegCloseKey(our);
+    }
+    if (saved_cat == 0)
+        saved_cat = 1; /* private, as configured on this machine */
+
+    if (removed_profiles != 0 || removed_sigs != 0) {
+        fprintf(stderr,
+                "wintun: network profile cleanup for \"%s\": removed %lu "
+                "stale profile(s) and %lu signature(s)\n",
+                ifname, (unsigned long)removed_profiles,
+                (unsigned long)removed_sigs);
+        (void)fflush(stderr);
+    }
+    return saved_cat;
+}
+
+/* NLA creates the fresh network profile a few seconds after the adapter
+ * comes up; its name is plain "Yggdrasil" again because the stale profiles
+ * were removed first. Poll for it and pin the category, so Windows does
+ * not ask the user to choose a network location on every start. */
+static void wintun_fixup_network_profile(const char *ifname, DWORD category)
+{
+    HKEY profiles = NULL;
+    HKEY sub = NULL;
+    int attempt;
+    DWORD i;
+    LONG rc;
+
+    for (attempt = 0; attempt < 8; attempt++) {
+        Sleep(1000);
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_PROFILES, 0,
+                          KEY_READ | KEY_WRITE, &profiles) != ERROR_SUCCESS)
+            return;
+        for (i = 0;; i++) {
+            wchar_t subname[192];
+            DWORD sublen = (DWORD)(sizeof subname / sizeof subname[0]);
+            char name[192];
+            rc = RegEnumKeyExW(profiles, i, subname, &sublen, NULL, NULL, NULL,
+                               NULL);
+            if (rc != ERROR_SUCCESS)
+                break;
+            if (RegOpenKeyExW(profiles, subname, 0, KEY_READ | KEY_WRITE,
+                              &sub) != ERROR_SUCCESS)
+                continue;
+            if (wintun_reg_query_sz(sub, L"ProfileName", name, sizeof name) ==
+                    0 &&
+                strcmp(name, ifname) == 0) {
+                DWORD cat = category;
+                RegSetValueExW(sub, L"Category", 0, REG_DWORD,
+                               (const BYTE *)&cat, sizeof cat);
+                RegCloseKey(sub);
+                RegCloseKey(profiles);
+                fprintf(stderr,
+                        "wintun: network profile \"%s\" category set to "
+                        "%s\n",
+                        ifname, category == 1 ? "private" : "public");
+                (void)fflush(stderr);
+                return;
+            }
+            RegCloseKey(sub);
+            sub = NULL;
+        }
+        RegCloseKey(profiles);
+        profiles = NULL;
+    }
+    fprintf(stderr,
+            "wintun: network profile \"%s\" not created yet, it will be fixed "
+            "on the next start\n",
+            ifname);
+    (void)fflush(stderr);
+}
+
 /* Assign address/prefix (Go: setupAddress) and the interface MTU (Go:
  * setupMTU) through the NetIO API. Returns 0 when the address is in place. */
 static int wintun_configure(ygg_wintun *t, const uint8_t address[16],
@@ -427,6 +809,7 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     DWORD capacity = 0x800000u; /* 8 MiB, wireguard-go NativeTun parity */
     uint32_t effective_mtu;
     DWORD driver_version;
+    DWORD profile_category;
 
     if (out == NULL || ifname == NULL || address == NULL || prefix_len > 128u) {
         wintun_set_error(errbuf, errcap, "invalid arguments", 0);
@@ -455,6 +838,11 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     snprintf(t->os_name, sizeof t->os_name, "%s", ifname);
     t->mtu = (uint16_t)effective_mtu;
     ygg_wintun_requested_guid((uint8_t *)&guid);
+
+    /* NLA profile hygiene: drop the numbered "Yggdrasil N" profiles left by
+     * previous runs BEFORE the adapter is created, so NLA names the fresh
+     * profile plain "Yggdrasil" again (see the block comment above). */
+    profile_category = wintun_cleanup_network_profiles(ifname);
 
     driver_version = g_wintun.GetRunningDriverVersion();
     if (driver_version != 0)
@@ -499,6 +887,10 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
         free(t);
         return -1;
     }
+    /* NLA creates the network profile for the new adapter asynchronously;
+     * wait for it and restore the category, so Windows does not ask for a
+     * network location again on every start. */
+    wintun_fixup_network_profile(ifname, profile_category);
     *out = t;
     return 0;
 }

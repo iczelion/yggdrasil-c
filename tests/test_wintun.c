@@ -89,6 +89,37 @@ static void test_requested_guid(void)
     CHECK(memcmp(guid, expect, sizeof expect) == 0);
 }
 
+static void test_profile_name_matches(void)
+{
+    /* NLA profile hygiene: which NetworkList profile names belong to the
+     * adapter "Yggdrasil" (Windows 7 wintun numbering bug, DEV-PC) */
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Yggdrasil") == 1);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Yggdrasil 2") == 1);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Yggdrasil  18") == 1);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Yggdrasil 13") == 1);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Yggdrasil (8)") == 1);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "yggdrasil") == 1);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "YGGDRASIL 2") == 1);
+    /* everything else is left alone (LAN profiles, other names) */
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Сеть") == 0);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Сеть  2") == 0);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "YggdrasilX") == 0);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Yggdrasil2") == 0);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Yggdrasil 2a") == 0);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "YggdrasilHome") == 0);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "") == 0);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", "Yggdrasil ") == 0);
+    /* custom interface names work the same way */
+    CHECK(ygg_wintun_profile_name_matches("MyTap", "MyTap") == 1);
+    CHECK(ygg_wintun_profile_name_matches("MyTap", "MyTap 3") == 1);
+    CHECK(ygg_wintun_profile_name_matches("MyTap", "Yggdrasil 3") == 0);
+    /* invalid arguments */
+    CHECK(ygg_wintun_profile_name_matches(NULL, "Yggdrasil") == 0);
+    CHECK(ygg_wintun_profile_name_matches("Yggdrasil", NULL) == 0);
+    CHECK(ygg_wintun_profile_name_matches("", "Yggdrasil") == 0);
+    CHECK(ygg_wintun_profile_name_matches("", "") == 0);
+}
+
 static void test_availability_probe(void)
 {
     /* On this build host the probe must answer deterministically: 0 on
@@ -106,6 +137,7 @@ int main(void)
     test_clamp_mtu();
     test_format_address();
     test_requested_guid();
+    test_profile_name_matches();
     test_availability_probe();
     if (failures == 0) {
         printf("test_ygg_wintun: all checks passed\n");
