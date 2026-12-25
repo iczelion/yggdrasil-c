@@ -202,6 +202,7 @@ uint16_t ygg_wintun_mtu(const ygg_wintun *t)
 #include <ifdef.h>
 #include <ws2ipdef.h>
 #include <netioapi.h>
+#include <wchar.h>
 
 /* Third-party header; silence its MSVC pragmas under GCC. */
 #pragma GCC diagnostic push
@@ -366,6 +367,7 @@ struct ygg_wintun {
     WINTUN_ADAPTER_HANDLE adapter;
     WINTUN_SESSION_HANDLE session;
     int created; /* 1 = adapter created by us (removed on close) */
+    int persist; /* Win7: keep the adapter across runs (pinned, re-opened) */
     NET_LUID luid;
     uint16_t mtu;
     uint8_t address[16]; /* assigned IPv6 address, removed on reuse close */
@@ -803,6 +805,224 @@ static int wintun_configure(ygg_wintun *t, const uint8_t address[16],
     return 0;
 }
 
+/* ---- Windows 7 persistent adapter (NLA profile stability) ----
+ *
+ * Measured on DEV-PC (Win7 SP1 x64, 2026-12-25): no registry value makes
+ * Win7 netsetup honour a chosen NetCfgInstanceId. NetSetupAnticipatedInstanceId
+ * and SuggestedInstanceId are ignored (they are Win8/10 netsetupsvc
+ * mechanisms); pre-writing NetCfgInstanceId does register the GUID, but the
+ * device then fails to start (CM_PROB_FAILED_START, code 31) and neither the
+ * wintun session nor IP assignment works; rewriting it after install
+ * desynchronises the stack (the GUID stays unknown to ConvertInterfaceGuidToLuid).
+ * The only stable identity on Win7 is therefore the adapter itself: create it
+ * once, pin its OwningProcess property to the System process (PID 4) so
+ * wintun's AdapterCleanupOrphanedDevicesWin7 never treats it as orphaned
+ * while this boot lasts, and on later starts re-open it with
+ * WintunOpenAdapter instead of creating a new one. Same NetCfgInstanceId =>
+ * NLA reuses the single existing profile => no numbered "Yggdrasil N"
+ * profiles and nothing to clean up. After a reboot the PID 4 creation time
+ * changes, the pin goes stale and the profile hygiene below takes over for
+ * that one start.
+ *
+ * The pin cannot be set with SetupDi property APIs from this 32-bit daemon:
+ * under WOW64 on x64 Windows SetupDiGetClassDevsExW fails with
+ * ERROR_INVALID_DATA, which is exactly why wintun itself spawns a native
+ * rundll32 for instance creation. So the instance is located through the
+ * registry (Enum -> class key -> connection name, all plain registry reads)
+ * and the property is set by the tiny native helper wintunpin64.exe
+ * (tools/windows/wintunpin64.c) spawned directly — a plain x64 executable
+ * next to the daemon, mirroring wintun's own native-process workaround
+ * without rundll32 (which silently refuses mingw DLLs here). Without the
+ * helper (or on 32-bit Windows) pinning silently degrades to the
+ * pre-persistence behaviour: fresh adapter + profile cleanup on every start. */
+
+typedef void (WINAPI *PFN_RtlGetNtVersionNumbers)(LPDWORD, LPDWORD, LPDWORD);
+
+static int wintun_is_windows7(void)
+{
+    static int cached = -1;
+    HMODULE ntdll;
+    PFN_RtlGetNtVersionNumbers fn;
+    DWORD major = 0, minor = 0, build = 0;
+    if (cached >= 0)
+        return cached;
+    cached = 0;
+    ntdll = GetModuleHandleW(L"ntdll.dll");
+    fn = ntdll ? (PFN_RtlGetNtVersionNumbers)GetProcAddress(
+                     ntdll, "RtlGetNtVersionNumbers")
+               : NULL;
+    if (fn != NULL) {
+        fn(&major, &minor, &build);
+        cached = (major == 6 && minor == 1) ? 1 : 0;
+    }
+    return cached;
+}
+
+/* Read a REG_SZ value into a wide buffer. Returns 1 on success. */
+static int wintun_reg_query_wsz(HKEY key, const wchar_t *name,
+                                wchar_t *out, size_t cap)
+{
+    DWORD type = 0, size = (DWORD)(cap * sizeof *out);
+    if (RegQueryValueExW(key, name, NULL, &type, (BYTE *)out, &size) !=
+        ERROR_SUCCESS)
+        return 0;
+    if (type != REG_SZ || size < sizeof(WCHAR))
+        return 0;
+    out[cap - 1] = L'\0';
+    return 1;
+}
+
+/* Find the wintun adapter instance ("ROOT\Wintun\0000") whose connection
+ * name equals wide_name, purely through registry reads:
+ * Enum\ROOT\Wintun\<n>\Driver -> Control\Class\<driver>\NetCfgInstanceId ->
+ * Control\Network\{4D36E972-...}\<NetCfgInstanceId>\Connection\Name.
+ * Returns 1 and fills instance on success. */
+static int wintun_find_adapter_instance(const wchar_t *wide_name,
+                                        wchar_t *instance, size_t cap)
+{
+    static const wchar_t *enum_root =
+        L"SYSTEM\\CurrentControlSet\\Enum\\ROOT\\Wintun";
+    HKEY root = NULL;
+    DWORD index;
+    int found = 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enum_root, 0,
+                      KEY_READ | KEY_WOW64_64KEY, &root) != ERROR_SUCCESS)
+        return 0;
+    for (index = 0; !found; index++) {
+        wchar_t sub[128];
+        DWORD sublen = (DWORD)(sizeof sub / sizeof sub[0]);
+        HKEY dev = NULL, cls = NULL, conn = NULL;
+        wchar_t driver[256], cfgid[64], connname[128], path[800];
+        if (RegEnumKeyExW(root, index, sub, &sublen, NULL, NULL, NULL,
+                          NULL) != ERROR_SUCCESS)
+            break;
+        if (RegOpenKeyExW(root, sub, 0, KEY_READ | KEY_WOW64_64KEY, &dev) !=
+            ERROR_SUCCESS)
+            continue;
+        if (wintun_reg_query_wsz(dev, L"Driver", driver,
+                                 sizeof driver / sizeof driver[0])) {
+            _snwprintf_s(path, sizeof path / sizeof path[0], _TRUNCATE,
+                         L"SYSTEM\\CurrentControlSet\\Control\\Class\\%s",
+                         driver);
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0,
+                              KEY_READ | KEY_WOW64_64KEY, &cls) ==
+                    ERROR_SUCCESS &&
+                wintun_reg_query_wsz(cls, L"NetCfgInstanceId", cfgid,
+                                     sizeof cfgid / sizeof cfgid[0])) {
+                _snwprintf_s(path, sizeof path / sizeof path[0], _TRUNCATE,
+                             L"SYSTEM\\CurrentControlSet\\Control\\Network\\"
+                             L"{4D36E972-E325-11CE-BFC1-08002BE10318}\\%s\\"
+                             L"Connection",
+                             cfgid);
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0,
+                                  KEY_READ | KEY_WOW64_64KEY, &conn) ==
+                        ERROR_SUCCESS &&
+                    wintun_reg_query_wsz(conn, L"Name", connname,
+                                         sizeof connname /
+                                             sizeof connname[0]) &&
+                    _wcsicmp(connname, wide_name) == 0) {
+                    _snwprintf_s(instance, cap, _TRUNCATE,
+                                 L"ROOT\\Wintun\\%s", sub);
+                    found = 1;
+                }
+                if (conn != NULL)
+                    RegCloseKey(conn);
+            }
+            if (cls != NULL)
+                RegCloseKey(cls);
+        }
+        RegCloseKey(dev);
+    }
+    RegCloseKey(root);
+    return found;
+}
+
+/* Pin the wintun adapter named wide_name (if present) to the System process
+ * so wintun's orphan cleanup keeps it across our restarts (see above).
+ * Best effort: returns 1 when the helper reported success. */
+static int wintun_pin_adapter(const wchar_t *wide_name)
+{
+    struct {
+        DWORD pid;
+        FILETIME ft;
+    } pin;
+    HANDLE proc;
+    FILETIME unused;
+    wchar_t instance[256];
+    char exedir[MAX_PATH], helper[MAX_PATH], result[MAX_PATH];
+    char inst_a[MAX_PATH], cmdline[MAX_PATH * 2];
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    FILE *f;
+    char buf[64];
+    size_t got;
+    int spawned;
+
+    memset(&pin, 0, sizeof pin);
+    proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 4);
+    if (proc != NULL &&
+        GetProcessTimes(proc, &pin.ft, &unused, &unused, &unused)) {
+        pin.pid = 4; /* System: alive for the whole boot */
+    } else {
+        pin.pid = GetCurrentProcessId(); /* fallback: own process */
+        GetProcessTimes(GetCurrentProcess(), &pin.ft, &unused, &unused,
+                        &unused);
+    }
+    if (proc != NULL)
+        CloseHandle(proc);
+    if (!wintun_find_adapter_instance(wide_name, instance,
+                                     sizeof instance / sizeof instance[0])) {
+        fprintf(stderr, "wintun: pin: adapter instance not found\n");
+        return 0;
+    }
+    if (GetModuleFileNameA(NULL, exedir, MAX_PATH) == 0)
+        return 0;
+    {
+        char *slash = strrchr(exedir, '\\');
+        if (slash == NULL)
+            return 0;
+        slash[1] = '\0';
+    }
+    snprintf(helper, sizeof helper, "%swintunpin64.exe", exedir);
+    snprintf(result, sizeof result, "%swintunpin64.result", exedir);
+    DeleteFileA(result);
+    WideCharToMultiByte(CP_ACP, 0, instance, -1, inst_a, sizeof inst_a,
+                        NULL, NULL);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    snprintf(cmdline, sizeof cmdline, "\"%s\" %s %lu %lu %lu", helper,
+             inst_a, (unsigned long)pin.pid,
+             (unsigned long)pin.ft.dwLowDateTime,
+             (unsigned long)pin.ft.dwHighDateTime);
+    spawned = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL,
+                             NULL, &si, &pi) != FALSE;
+    if (!spawned) {
+        fprintf(stderr, "wintun: pin: cannot spawn helper %s (error %lu)\n",
+                helper, (unsigned long)GetLastError());
+        return 0;
+    }
+    WaitForSingleObject(pi.hProcess, 10000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    memset(buf, 0, sizeof buf);
+    f = fopen(result, "r");
+    if (f != NULL) {
+        got = fread(buf, 1, sizeof buf - 1, f);
+        (void)got;
+        fclose(f);
+        DeleteFileA(result);
+    }
+    if (strcmp(buf, "OK") == 0) {
+        fprintf(stderr,
+                "wintun: adapter pinned for persistent reuse (owner pid %lu)\n",
+                (unsigned long)pin.pid);
+        return 1;
+    }
+    fprintf(stderr, "wintun: pin helper failed: %s\n",
+            buf[0] != '\0' ? buf : "(no result, helper missing?)");
+    return 0;
+}
+
 int ygg_wintun_open(ygg_wintun **out, const char *ifname,
                     const uint8_t address[16], unsigned prefix_len,
                     uint64_t mtu, char *errbuf, size_t errcap)
@@ -815,6 +1035,8 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     uint32_t effective_mtu;
     DWORD driver_version;
     DWORD profile_category;
+    int win7 = 0;
+    int fresh_profile = 0;
 
     if (out == NULL || ifname == NULL || address == NULL || prefix_len > 128u) {
         wintun_set_error(errbuf, errcap, "invalid arguments", 0);
@@ -844,10 +1066,21 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     t->mtu = (uint16_t)effective_mtu;
     ygg_wintun_requested_guid((uint8_t *)&guid);
 
-    /* NLA profile hygiene: drop the numbered "Yggdrasil N" profiles left by
-     * previous runs BEFORE the adapter is created, so NLA names the fresh
-     * profile plain "Yggdrasil" again (see the block comment above). */
-    profile_category = wintun_cleanup_network_profiles(ifname);
+    /* Windows 7: reuse a persistent adapter when one is already there.
+     * Same NetCfgInstanceId => NLA reuses the single existing profile, so
+     * no profile cleanup is needed at all on this path. */
+    win7 = wintun_is_windows7();
+    t->persist = win7 ? 1 : 0;
+    profile_category = 0;
+    if (win7) {
+        wintun_pin_adapter(wide_name);
+        t->adapter = g_wintun.OpenAdapter(wide_name);
+        if (t->adapter != NULL) {
+            t->created = 0;
+            fprintf(stderr,
+                    "wintun: reusing persistent adapter \"%s\"\n", ifname);
+        }
+    }
 
     driver_version = g_wintun.GetRunningDriverVersion();
     if (driver_version != 0)
@@ -855,26 +1088,51 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
                 (unsigned long)(driver_version >> 16),
                 (unsigned long)(driver_version & 0xffffu));
 
-    /* Same requested GUID as yggdrasil-go 0.5.16 on Windows, so a node
-     * started after the Go daemon reuses the very same adapter. */
-    t->adapter = g_wintun.CreateAdapter(wide_name, wide_type, &guid);
-    if (t->adapter != NULL) {
-        t->created = 1;
-    } else {
-        t->adapter = g_wintun.OpenAdapter(wide_name);
-        if (t->adapter == NULL) {
-            wintun_set_error(errbuf, errcap,
-                             "could not create or open the wintun adapter",
-                             GetLastError());
-            free(t);
-            return -1;
+    if (t->adapter == NULL) {
+        /* NLA profile hygiene: drop the numbered "Yggdrasil N" profiles left by
+         * previous runs BEFORE the adapter is created, so NLA names the fresh
+         * profile plain "Yggdrasil" again (see the block comment above). */
+        fresh_profile = 1;
+        profile_category = wintun_cleanup_network_profiles(ifname);
+
+        /* Same requested GUID as yggdrasil-go 0.5.16 on Windows, so a node
+         * started after the Go daemon reuses the very same adapter. */
+        t->adapter = g_wintun.CreateAdapter(wide_name, wide_type, &guid);
+        if (t->adapter != NULL) {
+            t->created = 1;
+            if (win7)
+                wintun_pin_adapter(wide_name);
+        } else {
+            t->adapter = g_wintun.OpenAdapter(wide_name);
+            if (t->adapter == NULL) {
+                wintun_set_error(errbuf, errcap,
+                                 "could not create or open the wintun adapter",
+                                 GetLastError());
+                free(t);
+                return -1;
+            }
+            t->created = 0; /* reused: close must not remove it */
         }
-        t->created = 0; /* reused: close must not remove it */
     }
     /* Go: "Waiting for TUN to come up" — one second after adapter
      * creation before the address is assigned. */
     Sleep(1000);
     t->session = g_wintun.StartSession(t->adapter, capacity);
+    if (t->session == NULL && t->persist && !t->created) {
+        /* The reused adapter vanished under us (its orphan cleanup won the
+         * race against the pin): fall back to a fresh adapter. */
+        fprintf(stderr,
+                "wintun: persistent adapter unavailable, creating a fresh one\n");
+        fresh_profile = 1;
+        profile_category = wintun_cleanup_network_profiles(ifname);
+        g_wintun.CloseAdapter(t->adapter);
+        t->adapter = g_wintun.CreateAdapter(wide_name, wide_type, &guid);
+        if (t->adapter != NULL) {
+            t->created = 1;
+            wintun_pin_adapter(wide_name);
+            t->session = g_wintun.StartSession(t->adapter, capacity);
+        }
+    }
     if (t->session == NULL) {
         wintun_set_error(errbuf, errcap, "could not start the wintun session",
                          GetLastError());
@@ -888,14 +1146,17 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     if (wintun_configure(t, address, prefix_len, effective_mtu, errbuf,
                          errcap) != 0) {
         g_wintun.EndSession(t->session);
-        g_wintun.CloseAdapter(t->adapter);
+        if (!(t->persist && t->created))
+            g_wintun.CloseAdapter(t->adapter); /* persistent: leave in place */
         free(t);
         return -1;
     }
     /* NLA creates the network profile for the new adapter asynchronously;
      * wait for it and restore the category, so Windows does not ask for a
-     * network location again on every start. */
-    wintun_fixup_network_profile(ifname, profile_category);
+     * network location again on every start. A reused persistent adapter
+     * already has its profile with the right category — leave it alone. */
+    if (fresh_profile)
+        wintun_fixup_network_profile(ifname, profile_category);
     *out = t;
     return 0;
 }
@@ -907,9 +1168,10 @@ void ygg_wintun_close(ygg_wintun *t)
     if (t->session != NULL)
         g_wintun.EndSession(t->session);
     if (t->adapter != NULL) {
-        if (!t->created && g_wintun.ipapi_ready) {
-            /* Reused adapter: drop the address we assigned (the created
-             * case removes the whole adapter, which drops its addresses). */
+        if ((!t->created || t->persist) && g_wintun.ipapi_ready) {
+            /* Reused (or persistent) adapter: drop the address we assigned
+             * (the plain created case removes the whole adapter, which
+             * drops its addresses by itself). */
             MIB_UNICASTIPADDRESS_ROW row;
             memset(&row, 0, sizeof row);
             row.InterfaceLuid = t->luid;
@@ -918,7 +1180,17 @@ void ygg_wintun_close(ygg_wintun *t)
             row.OnLinkPrefixLength = (UINT8)t->prefix_len;
             (void)g_wintun.DeleteUnicastIpAddressEntry(&row);
         }
-        g_wintun.CloseAdapter(t->adapter); /* removes it when created */
+        if (t->persist && t->created) {
+            /* Persistent adapter: intentionally leak the handle instead of
+             * calling WintunCloseAdapter, which would remove the device
+             * and strand its NLA profile. The OS reclaims the handle at
+             * process exit; the device stays for the next start. */
+            fprintf(stderr,
+                    "wintun: leaving adapter \"%s\" in place for reuse\n",
+                    t->os_name);
+        } else {
+            g_wintun.CloseAdapter(t->adapter); /* removes it when created */
+        }
     }
     free(t);
 }

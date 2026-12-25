@@ -16,8 +16,8 @@ rem Usage:
 rem   install-service.bat [install^|remove^|start^|stop] [ServiceName] [ConfigFile]
 rem
 rem When the service receives Stop/Shutdown from the Service Control
-rem Manager the daemon shuts down cleanly and removes its TAP-Windows
-rem adapter from the system (see docs/windows-service.md).
+rem Manager the daemon shuts down cleanly; on Windows 7 it leaves the
+rem wintun adapter in place for reuse (pinned, see docs/windows-service.md).
 setlocal
 set ACTION=%~1
 if "%ACTION%"=="" set ACTION=install
@@ -39,6 +39,11 @@ exit /b 2
 if not exist "%EXE%" (
   echo yggdrasil-c.exe not found next to this script: %EXE%
   exit /b 1
+)
+if not exist "%~dp0wintunpin64.exe" (
+  echo Warning: wintunpin64.exe not found next to yggdrasil-c.exe.
+  echo On 64-bit Windows 7 the persistent-adapter pin stays disabled and
+  echo the daemon falls back to a fresh adapter + profile cleanup per start.
 )
 if not exist "%ALLUSERSPROFILE%\Yggdrasil" mkdir "%ALLUSERSPROFILE%\Yggdrasil"
 if not exist "%CONF%" (
