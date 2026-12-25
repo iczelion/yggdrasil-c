@@ -341,17 +341,48 @@ static int go_split_hostport(const char *s, char *host, size_t hostcap,
     }
 }
 
+/* XP-safe IP literal parser (inet_pton is absent from the XP
+ * headers / ws2_32): strict dotted-quad for IPv4 (no leading zeros,
+ * like inet_pton) and the project's own IPv6 parser. */
+static int go_parse_ipv4_strict(const char *s, uint8_t out[4])
+{
+    int part;
+    unsigned long v;
+    const char *p = s;
+    char *end;
+    if (s == NULL || *s == '\0')
+        return 0;
+    for (part = 0; part < 4; part++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+        v = strtoul(p, &end, 10);
+        if (v > 255 || end == p)
+            return 0;
+        if (end - p > 1 && *p == '0')
+            return 0; /* no leading zeros, like inet_pton */
+        out[part] = (uint8_t)v;
+        p = end;
+        if (part < 3) {
+            if (*p != '.')
+                return 0;
+            p++;
+        }
+    }
+    return *p == '\0';
+}
+
 static int go_parse_ip(const char *s, int *kind_out, uint32_t *v4_out,
                        uint8_t v6_out[16])
 {
-    struct in_addr a4;
+    uint8_t a4[4];
     uint8_t a6[16];
-    if (inet_pton(AF_INET, s, &a4) == 1) {
+    if (s != NULL && go_parse_ipv4_strict(s, a4)) {
         *kind_out = ADDR_V4;
-        *v4_out = ntohl(a4.s_addr);
+        *v4_out = ((uint32_t)a4[0] << 24) | ((uint32_t)a4[1] << 16) |
+                  ((uint32_t)a4[2] << 8) | (uint32_t)a4[3];
         return 1;
     }
-    if (inet_pton(AF_INET6, s, a6) == 1) {
+    if (s != NULL && ygg_addr_parse(s, a6)) {
         *kind_out = ADDR_V6;
         memcpy(v6_out, a6, 16);
         return 1;
