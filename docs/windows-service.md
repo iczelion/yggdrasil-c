@@ -237,15 +237,17 @@ Windows 7: wintun.dll **игнорирует запрошенный GUID ада�
    уже существующий адаптер «Yggdrasil» за System (пин `OwningProcess` → {pid 4,
    FILETIME создания System}) и переоткрывает его через `WintunOpenAdapter`: тот же
    `NetCfgInstanceId` — тот же профиль NLA, нумерованные профили не рождаются вовсе.
-   Пин ставит нативный 64-битный helper `wintunpin64.exe` (исходник
-   `tools/windows/wintunpin64.c`, собирается только x64-компилятором:
-   `x86_64-w64-mingw32-gcc -O2 -static-libgcc -o wintunpin64.exe tools\windows\wintunpin64.c -lsetupapi`;
-   кладётся рядом с `yggdrasil-c.exe`) — SetupDi-свойства из 32-битного демона под
-   WOW64 на x64-Win7 падают с ошибкой 13 (`ERROR_INVALID_DATA`), поэтому инстанс
-   адаптера демон находит чтением реестра (Enum → класс → имя подключения), а
-   свойство пишет helper прямым запуском (rundll32 mingw-DLL на этой машине молча
-   не вызывает). Без helper'а или на 32-битной Windows пин деградирует к фолбэку
-   ниже. После перезагрузки время создания PID 4 меняется и пин устаревает: первый
+   Инстанс адаптера демон находит чтением реестра (Enum → класс → имя
+   подключения). Свойство ставит 64-битный демон напрямую через SetupDi — на
+   родной битности это работает. 32-битному демону SetupDi-свойства недоступны
+   (под WOW64 на x64-Win7 `SetupDiGetClassDevsExW` падает с ошибкой 13,
+   `ERROR_INVALID_DATA`), поэтому он запускает нативный 64-битный helper
+   `wintunpin64.exe` (исходник `tools/windows/wintunpin64.c`, собирается только
+   x64-компилятором: `x86_64-w64-mingw32-gcc -O2 -static-libgcc -o wintunpin64.exe
+   tools\windows\wintunpin64.c -lsetupapi`; кладётся рядом с `yggdrasil-c.exe`)
+   прямым запуском exe (rundll32 mingw-DLL на этой машине молча не вызывает).
+   Без helper'а (32-битный демон) или на 32-битной Windows пин деградирует
+   к фолбэку ниже. После перезагрузки время создания PID 4 меняется и пин устаревает: первый
    старт после reboot идёт фолбэком, затем адаптер снова запинен. Если переоткрыть
    адаптер не удалось, демон создаёт свежий. **Фолбэк:** при старте, до создания
    адаптера, удаляет устаревшие профили «Yggdrasil»/«Yggdrasil N» и их сигнатуры
@@ -296,3 +298,27 @@ we're Windows 8, and then hack around the limitation in Windows 7 below». Ко�
 тега 0.14.1 (версия на DEV-PC) идентичен. Т.е. проблема GUID на Win7 — не сбой, а
 отсутствующая возможность в исходниках wintun; недокументированный API nci.h умеет
 только переименовывать подключение.
+
+
+## 6. Разработка и сборка на DEV-PC (с 2026-12-25)
+
+Основное рабочее дерево переехало с Windows XP на DEV-PC (Windows 7 SP1 x64):
+репозиторий — `C:\yggdrasil-c`, Git — `C:\Git\bin\git.exe`, компилятор —
+`C:\w64devkit-x64` (w64devkit 2.12.1, multilib: x64 по умолчанию, i686 через
+`i686-w64-mingw32-gcc`). XP после переноса выключена; 32-битная сборка с базой
+Windows XP по-прежнему собирается этим же китом (`-m32`).
+
+64-битная сборка (PE32+, `_WIN32_WINNT=0x0601`):
+
+```
+cd C:\yggdrasil-c
+tools\windows\build64.bat
+REM вручную:
+set PATH=C:\w64devkit-x64\bin;C:\Git\bin;%PATH%
+mingw32-make WIN64=1 CC=gcc yggdrasil-c.exe yggdrasilctl-c.exe
+```
+
+Без `WIN64=1` Makefile собирает прежнюю 32-битную версию
+(`_WIN32_WINNT=0x0501 -m32`). 64-битному демону helper `wintunpin64.exe` не
+нужен: пин `OwningProcess` он ставит напрямую через SetupDi (см. п. 1 выше);
+helper остаётся для 32-битной сборки на x64-Windows.

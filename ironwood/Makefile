@@ -9,8 +9,13 @@ LDFLAGS ?=
 LIBS    :=
 
 ifeq ($(OS),Windows_NT)
+ifeq ($(WIN64),1)
+  CFLAGS  += -D_WIN32_WINNT=0x0601 -m64
+  LDFLAGS += -m64
+else
   CFLAGS  += -D_WIN32_WINNT=0x0501 -m32
   LDFLAGS += -m32
+endif
   LIBS    += -ladvapi32 -lws2_32
   RANDOM_SRC := src/os/iw_random_win.c
   OS_SRC     := src/os/iw_os_win.c

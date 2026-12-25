@@ -8,8 +8,15 @@ LDFLAGS ?=
 LIBS    :=
 
 ifeq ($(OS),Windows_NT)
+ifeq ($(WIN64),1)
+  # 64-bit build (DEV-PC, x64 w64devkit): PE32+, Windows 7+ baseline.
+  CFLAGS  += -D_WIN32_WINNT=0x0601 -m64
+  LDFLAGS += -m64
+else
+  # 32-bit build: Windows XP baseline (the historical default).
   CFLAGS  += -D_WIN32_WINNT=0x0501 -m32
   LDFLAGS += -m32
+endif
   LIBS    += -ladvapi32 -lws2_32 -liphlpapi -lsetupapi
   YGG_ADDR_TEST := test_ygg_addr.exe
   YGG_IP6_TEST  := test_ygg_ip6.exe

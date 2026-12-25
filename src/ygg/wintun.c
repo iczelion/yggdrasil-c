@@ -203,6 +203,22 @@ uint16_t ygg_wintun_mtu(const ygg_wintun *t)
 #include <ws2ipdef.h>
 #include <netioapi.h>
 #include <wchar.h>
+#ifdef _WIN64
+#include <setupapi.h>
+#include <devpropdef.h>
+
+/* SetupDiSetDevicePropertyW is not declared by mingw-w64's setupapi.h at
+ * every _WIN32_WINNT; declare it here (the property type is a plain ULONG
+ * in the ABI). The 64-bit daemon sets the Win7 pin directly; the 32-bit
+ * daemon cannot (SetupDi fails under WOW64) and spawns wintunpin64.exe. */
+BOOL WINAPI SetupDiSetDevicePropertyW(HDEVINFO, PSP_DEVINFO_DATA,
+                                      const DEVPROPKEY *, ULONG,
+                                      const BYTE *, DWORD, DWORD);
+static const DEVPROPKEY DEVPKEY_Wintun_OwningProcess = {
+    { 0x3361c968, 0x2f2e, 0x4660,
+      { 0xb4, 0x7e, 0x69, 0x9c, 0xdc, 0x4c, 0x32, 0xb9 } },
+    DEVPROPID_FIRST_USABLE + 3 };
+#endif
 
 /* Third-party header; silence its MSVC pragmas under GCC. */
 #pragma GCC diagnostic push
@@ -832,9 +848,11 @@ static int wintun_configure(ygg_wintun *t, const uint8_t address[16],
  * and the property is set by the tiny native helper wintunpin64.exe
  * (tools/windows/wintunpin64.c) spawned directly — a plain x64 executable
  * next to the daemon, mirroring wintun's own native-process workaround
- * without rundll32 (which silently refuses mingw DLLs here). Without the
- * helper (or on 32-bit Windows) pinning silently degrades to the
- * pre-persistence behaviour: fresh adapter + profile cleanup on every start. */
+ * without rundll32 (which silently refuses mingw DLLs here). The 64-bit
+ * daemon (WIN64=1) needs no helper: at native bitness SetupDi device
+ * properties work, so it sets the pin directly in wintun_pin_adapter().
+ * Without the helper (32-bit daemon) or on 32-bit Windows, pinning
+ * silently degrades to the pre-persistence behaviour: fresh adapter + profile cleanup on every start. */
 
 typedef void (WINAPI *PFN_RtlGetNtVersionNumbers)(LPDWORD, LPDWORD, LPDWORD);
 
@@ -939,7 +957,8 @@ static int wintun_find_adapter_instance(const wchar_t *wide_name,
 
 /* Pin the wintun adapter named wide_name (if present) to the System process
  * so wintun's orphan cleanup keeps it across our restarts (see above).
- * Best effort: returns 1 when the helper reported success. */
+ * Best effort: returns 1 on success (directly on x64, via the helper
+ * on the 32-bit daemon). */
 static int wintun_pin_adapter(const wchar_t *wide_name)
 {
     struct {
@@ -949,6 +968,7 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
     HANDLE proc;
     FILETIME unused;
     wchar_t instance[256];
+#ifndef _WIN64
     char exedir[MAX_PATH], helper[MAX_PATH], result[MAX_PATH];
     char inst_a[MAX_PATH], cmdline[MAX_PATH * 2];
     STARTUPINFOA si;
@@ -957,6 +977,7 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
     char buf[64];
     size_t got;
     int spawned;
+#endif
 
     memset(&pin, 0, sizeof pin);
     proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 4);
@@ -975,6 +996,43 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
         fprintf(stderr, "wintun: pin: adapter instance not found\n");
         return 0;
     }
+#ifdef _WIN64
+    {
+        HDEVINFO devinfo =
+            SetupDiCreateDeviceInfoListExW(NULL, NULL, NULL, NULL);
+        SP_DEVINFO_DATA data;
+        int ok = 0;
+        if (devinfo == INVALID_HANDLE_VALUE) {
+            fprintf(stderr,
+                    "wintun: pin: SetupDiCreateDeviceInfoListExW failed "
+                    "(error %lu)\n",
+                    (unsigned long)GetLastError());
+            return 0;
+        }
+        memset(&data, 0, sizeof data);
+        data.cbSize = sizeof data;
+        if (SetupDiOpenDeviceInfoW(devinfo, instance, NULL,
+                                   DIOD_INHERIT_CLASSDRVS, &data) &&
+            SetupDiSetDevicePropertyW(devinfo, &data,
+                                      &DEVPKEY_Wintun_OwningProcess,
+                                      DEVPROP_TYPE_BINARY,
+                                      (const BYTE *)&pin, sizeof pin, 0)) {
+            ok = 1;
+        } else {
+            fprintf(stderr,
+                    "wintun: pin: SetupDiSetDevicePropertyW failed "
+                    "(error %lu)\n",
+                    (unsigned long)GetLastError());
+        }
+        SetupDiDestroyDeviceInfoList(devinfo);
+        if (!ok)
+            return 0;
+        fprintf(stderr,
+                "wintun: adapter pinned for persistent reuse (owner pid %lu)\n",
+                (unsigned long)pin.pid);
+        return 1;
+    }
+#else
     if (GetModuleFileNameA(NULL, exedir, MAX_PATH) == 0)
         return 0;
     {
@@ -1021,6 +1079,7 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
     fprintf(stderr, "wintun: pin helper failed: %s\n",
             buf[0] != '\0' ? buf : "(no result, helper missing?)");
     return 0;
+#endif
 }
 
 int ygg_wintun_open(ygg_wintun **out, const char *ifname,

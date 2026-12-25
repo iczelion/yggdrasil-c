@@ -28,8 +28,8 @@
 | `/home/user/ИТОГИ-проекта.md`, `/home/user/wintun-devpc/ОТЧЁТ-wintun-DEV-PC.md`, `/home/user/README-win7.md` | исторические отчёты |
 | `~/.ssh/` | ключи: `id_rsa_xp` (XP), `id_rsa_2288` (freeSSHd XP), `id_ed25519_ygg` (DEV-PC) |
 | `/tmp/` | живые референсы и стенд: `/tmp/yggfull` (Go-исходники 0.5.16), `/tmp/ygg0516ext` (релизные бинари), `/tmp/ctlref` (байтовые эталоны), `/tmp/cnode` (стенд, admin :19500), `/tmp/msquic-ref` (эталон QUIC) — /tmp может очищаться, восстановление описано в `docs/rag/09-references.md` |
-| XP-VM `C:\yggdrasil-c` | второе рабочее дерево проекта (свой git `C:\Git\bin\git.exe`), служба `yggstackd` |
-| DEV-PC `C:\yggtest` | живые прогоны на Win7, Go-служба Yggdrasil :9001 |
+| DEV-PC `C:\yggdrasil-c` | главное рабочее дерево (с 2026-12-25; XP выведена и выключена): git `C:\Git\bin\git.exe`, x64-кит `C:\w64devkit-x64`, 64-битная сборка — `tools\windows\build64.bat` |
+| DEV-PC `C:\yggtest` | живые прогоны на Win7, Go-служба Yggdrasil :9001, 64-битный C-демон |
 
 ## 3. RAG-база и Work-Log
 

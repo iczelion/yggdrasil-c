@@ -41,9 +41,10 @@ if not exist "%EXE%" (
   exit /b 1
 )
 if not exist "%~dp0wintunpin64.exe" (
-  echo Warning: wintunpin64.exe not found next to yggdrasil-c.exe.
-  echo On 64-bit Windows 7 the persistent-adapter pin stays disabled and
-  echo the daemon falls back to a fresh adapter + profile cleanup per start.
+  echo Note: wintunpin64.exe not found next to yggdrasil-c.exe.
+  echo Only the 32-bit daemon needs it on 64-bit Windows 7; the 64-bit
+  echo daemon sets the persistent-adapter pin directly. Without it the
+  echo 32-bit daemon falls back to a fresh adapter + profile cleanup.
 )
 if not exist "%ALLUSERSPROFILE%\Yggdrasil" mkdir "%ALLUSERSPROFILE%\Yggdrasil"
 if not exist "%CONF%" (
