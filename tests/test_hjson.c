@@ -43,12 +43,19 @@ static void test_upstream_shaped_config(void)
         "    wss://example.net:443/path\n"
         "  ]\n"
         "  InterfacePeers: {\n"
-        "    eth0: [ tcp://[::1]:1234 ]\n"
+        "    eth0: [\n"
+        "      tcp://[::1]:1234\n"
+        "    ]\n"
         "  }\n"
         "  Listen: []\n"
         "  AdminListen: tcp://localhost:9001\n"
         "  MulticastInterfaces: [\n"
-        "    { Regex: .* Beacon: true Listen: true Password: \"\" }\n"
+        "    {\n"
+        "      Regex: .*\n"
+        "      Beacon: true\n"
+        "      Listen: true\n"
+        "      Password: \"\"\n"
+        "    }\n"
         "  ]\n"
         "  AllowedPublicKeys: []\n"
         "  GroupPassword: \"\"\n"
@@ -155,7 +162,8 @@ static void test_json_and_rootless_hjson(void)
         value = get(root, "Name", YGG_HJSON_STRING);
         CHECK(string_is(value, "caf\xc3\xa9"), "Unicode escape decoded");
         value = get(root, "emoji", YGG_HJSON_STRING);
-        CHECK(string_is(value, "\xf0\x9f\x98\x80"), "surrogate pair decoded");
+        /* hjson-go does not combine surrogate pairs: each becomes U+FFFD */
+        CHECK(string_is(value, "\xef\xbf\xbd\xef\xbf\xbd"), "Go surrogate handling");
         value = get(root, "items", YGG_HJSON_ARRAY);
         CHECK(value != NULL && value->as.array.count == 4,
               "JSON array types parsed");
@@ -208,7 +216,6 @@ static void test_errors(void)
         "{a: [1, 2}",
         "{a: \"unterminated}",
         "{a: \"bad\\q\"}",
-        "{a: '\\ud800'}",
         "{a: '''\nnot closed\n}",
         "{a: 1} trailing",
         "{a: 1 /* unterminated",

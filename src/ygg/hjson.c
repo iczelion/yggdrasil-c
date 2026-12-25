@@ -62,6 +62,62 @@ static void parser_error(hjson_parser *p, const char *message)
     }
 }
 
+/* hjson-go errAt(): renders "<msg> at line L,C >>> <20 bytes>" where
+ * the snippet starts at go_at-col and go_at is the index just past the
+ * offending character. Positions past the end yield the bare message. */
+static void parser_error_at(hjson_parser *p, const char *message,
+                            size_t go_at)
+{
+    if (p->failed)
+        return;
+    p->failed = 1;
+    if (p->error == NULL)
+        return;
+    if (go_at == 0 || go_at > p->length) {
+        p->error->line = p->line;
+        p->error->column = p->column;
+        (void)snprintf(p->error->message, sizeof p->error->message,
+                       "%s", message);
+        return;
+    }
+    {
+        size_t i = go_at - 1;
+        size_t col = 0;
+        size_t line = 1;
+        size_t j;
+        size_t start, end;
+        while (i > 0 && p->input[i] != '\n') {
+            col++;
+            i--;
+        }
+        for (j = i; j > 0; j--) {
+            if (p->input[j] == '\n')
+                line++;
+        }
+        start = go_at - col;
+        end = start + 20;
+        if (end > p->length)
+            end = p->length;
+        p->error->line = line;
+        p->error->column = col;
+        (void)snprintf(p->error->message, sizeof p->error->message,
+                       "%s at line %lu,%lu >>> %.*s", message,
+                       (unsigned long)line, (unsigned long)col,
+                       (int)(end - start), p->input + start);
+    }
+}
+
+static int hjson_is_punctuator(char c)
+{
+    return c == '{' || c == '}' || c == '[' || c == ']' || c == ',' ||
+           c == ':';
+}
+
+#define GO_EOF_OBJECT_MSG \
+    "End of input while parsing an object (did you forget a closing '}'?)"
+#define GO_EOF_ARRAY_MSG \
+    "End of input while parsing an array (did you forget a closing ']'?)"
+
 static int buffer_reserve(hjson_parser *p, hjson_buffer *b, size_t extra)
 {
     size_t need;
@@ -202,10 +258,8 @@ static int parser_skip_space_comments(hjson_parser *p)
             while (parser_peek(p) != '\0' &&
                    !(parser_peek(p) == '*' && parser_peek_at(p, 1) == '/'))
                 parser_advance(p);
-            if (parser_peek(p) == '\0') {
-                parser_error(p, "unterminated block comment");
-                return consumed_newline;
-            }
+            if (parser_peek(p) == '\0')
+                return consumed_newline; /* Go: comment runs to EOF */
             parser_advance(p);
             parser_advance(p);
             continue;
@@ -227,10 +281,8 @@ static int append_codepoint(hjson_parser *p, hjson_buffer *b, uint32_t cp)
         bytes[1] = (char)(0x80u | (cp & 0x3fu));
         n = 2;
     } else if (cp <= 0xffffu) {
-        if (cp >= 0xd800u && cp <= 0xdfffu) {
-            parser_error(p, "invalid Unicode surrogate");
-            return 0;
-        }
+        if (cp >= 0xd800u && cp <= 0xdfffu)
+            cp = 0xfffdu;
         bytes[0] = (char)(0xe0u | (cp >> 12));
         bytes[1] = (char)(0x80u | ((cp >> 6) & 0x3fu));
         bytes[2] = (char)(0x80u | (cp & 0x3fu));
@@ -242,8 +294,11 @@ static int append_codepoint(hjson_parser *p, hjson_buffer *b, uint32_t cp)
         bytes[3] = (char)(0x80u | (cp & 0x3fu));
         n = 4;
     } else {
-        parser_error(p, "invalid Unicode code point");
-        return 0;
+        cp = 0xfffdu;
+        bytes[0] = (char)(0xe0u | (cp >> 12));
+        bytes[1] = (char)(0x80u | ((cp >> 6) & 0x3fu));
+        bytes[2] = (char)(0x80u | (cp & 0x3fu));
+        n = 3;
     }
     return buffer_append(p, b, bytes, n);
 }
@@ -259,7 +314,9 @@ static int read_hex4(hjson_parser *p, uint32_t *out)
         else if (c >= 'a' && c <= 'f') digit = (unsigned)(c - 'a' + 10);
         else if (c >= 'A' && c <= 'F') digit = (unsigned)(c - 'A' + 10);
         else {
-            parser_error(p, "invalid Unicode escape");
+            char msg[40];
+            (void)snprintf(msg, sizeof msg, "Bad \\u char %c", c);
+            parser_error_at(p, msg, p->position + 1);
             return 0;
         }
         value = (value << 4) | digit;
@@ -273,10 +330,11 @@ static int parse_escape(hjson_parser *p, hjson_buffer *b, char quote)
 {
     char c;
     uint32_t cp;
+    (void)quote;
     parser_advance(p); /* backslash */
     c = parser_peek(p);
     if (c == '\0') {
-        parser_error(p, "unterminated escape sequence");
+        parser_error(p, "Bad string");
         return 0;
     }
     parser_advance(p);
@@ -293,31 +351,17 @@ static int parse_escape(hjson_parser *p, hjson_buffer *b, char quote)
     case 'u':
         if (!read_hex4(p, &cp))
             return 0;
-        if (cp >= 0xd800u && cp <= 0xdbffu) {
-            uint32_t low;
-            if (parser_peek(p) != '\\' || parser_peek_at(p, 1) != 'u') {
-                parser_error(p, "missing low surrogate");
-                return 0;
-            }
-            parser_advance(p);
-            parser_advance(p);
-            if (!read_hex4(p, &low))
-                return 0;
-            if (low < 0xdc00u || low > 0xdfffu) {
-                parser_error(p, "invalid low surrogate");
-                return 0;
-            }
-            cp = 0x10000u + ((cp - 0xd800u) << 10) + (low - 0xdc00u);
-        } else if (cp >= 0xdc00u && cp <= 0xdfffu) {
-            parser_error(p, "unexpected low surrogate");
-            return 0;
-        }
+        /* hjson-go does not combine surrogate pairs; WriteRune turns
+         * each lone surrogate into U+FFFD. */
+        if (cp >= 0xd800u && cp <= 0xdfffu)
+            cp = 0xfffdu;
         return append_codepoint(p, b, cp);
-    default:
-        if (c == quote) /* HJSON single-quote extension */
-            return buffer_append_byte(p, b, c);
-        parser_error(p, "invalid escape sequence");
+    default: {
+        char msg[40];
+        (void)snprintf(msg, sizeof msg, "Bad escape \\%c", c);
+        parser_error_at(p, msg, p->position);
         return 0;
+    }
     }
 }
 
@@ -354,11 +398,9 @@ static ygg_hjson_value *parse_multiline_string(hjson_parser *p, char quote)
     while (parser_peek(p) == ' ' || parser_peek(p) == '\t' ||
            parser_peek(p) == '\r')
         parser_advance(p);
-    if (parser_peek(p) != '\n') {
-        parser_error(p, "multiline string opener must end its line");
-        return NULL;
-    }
-    parser_advance(p);
+    if (parser_peek(p) == '\n')
+        parser_advance(p);
+    /* Go also accepts content starting on the opener line. */
     content_start = p->position;
 
     i = p->position;
@@ -367,7 +409,7 @@ static ygg_hjson_value *parse_multiline_string(hjson_parser *p, char quote)
              p->input[i + 2] == quote))
         i++;
     if (i + 2 >= p->length) {
-        parser_error(p, "unterminated multiline string");
+        parser_error(p, "Bad multiline string");
         return NULL;
     }
     delimiter_position = i;
@@ -464,8 +506,9 @@ static ygg_hjson_value *parse_quoted_string(hjson_parser *p)
             }
             continue;
         }
-        if ((unsigned char)c < 0x20u) {
-            parser_error(p, "control character in quoted string");
+        if (c == '\n' || c == '\r') {
+            parser_error_at(p, "Bad string containing newline",
+                            p->position + 1);
             free(buffer.data);
             return NULL;
         }
@@ -475,7 +518,7 @@ static ygg_hjson_value *parse_quoted_string(hjson_parser *p)
         }
         parser_advance(p);
     }
-    parser_error(p, "unterminated quoted string");
+    parser_error(p, "Bad string");
     free(buffer.data);
     return NULL;
 }
@@ -519,95 +562,104 @@ static int is_number_lexeme(const char *s, size_t length)
     return i == length;
 }
 
-static int value_boundary(char c)
+static int token_is_go_number(const char *text, size_t length)
 {
-    return c == '\0' || c == '\n' || c == '\r' || c == ',' ||
-           c == ']' || c == '}' || c == ' ' || c == '\t' || c == '#' ||
-           (c == '/' );
+    char copy[128];
+    double value;
+    if (!is_number_lexeme(text, length))
+        return 0;
+    if (length >= sizeof copy)
+        return 1;
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    value = strtod(copy, NULL);
+    /* Go tryParseNumber rejects overflow to +/-Inf */
+    return value >= -1.7976931348623157e308 &&
+           value <= 1.7976931348623157e308;
 }
 
+/* hjson-go readTfnns(): a quoteless token ends at EOL/EOF, or at a
+ * ,}]# terminator only when the token-so-far is true/false/null or a
+ * number; otherwise the terminator is swallowed into the token and
+ * scanning continues (which usually ends in an EOF error in the
+ * enclosing object/array). */
 static ygg_hjson_value *parse_unquoted(hjson_parser *p)
 {
-    size_t start = p->position;
-    size_t end;
     hjson_buffer buffer = {0};
     ygg_hjson_value *value;
-
-    if (parser_peek(p) == '\0' || parser_peek(p) == ',' ||
-        parser_peek(p) == ']' || parser_peek(p) == '}' ||
-        parser_peek(p) == '{' || parser_peek(p) == '[' ||
-        parser_peek(p) == ':' || parser_peek(p) == '"' ||
-        parser_peek(p) == '\'' || parser_peek(p) == '#' ||
-        (parser_peek(p) == '/' &&
-         (parser_peek_at(p, 1) == '/' || parser_peek_at(p, 1) == '*'))) {
-        parser_error(p, "expected a value");
+    char first = parser_peek(p);
+    if (hjson_is_punctuator(first)) {
+        char msg[160];
+        (void)snprintf(msg, sizeof msg,
+            "Found a punctuator character '%c' when expecting a quoteless string (check your syntax)",
+            first);
+        parser_error_at(p, msg, p->position + 1);
         return NULL;
     }
-    while (p->position < p->length) {
+    for (;;) {
         char c = parser_peek(p);
-        if (c == '\n' || c == '\r' || c == ',')
-            break;
-        if ((c == ']' || c == '}') && value_boundary(parser_peek_at(p, 1)))
-            break;
-        parser_advance(p);
-    }
-    end = p->position;
-    while (end > start && (p->input[end - 1] == ' ' || p->input[end - 1] == '\t'))
-        end--;
-    if (end == start) {
-        parser_error(p, "empty unquoted string");
-        return NULL;
-    }
-
-    {
-        size_t token_end = start;
-        size_t rest;
-        int comment_after = 0;
-        size_t token_length;
-        while (token_end < end && p->input[token_end] != ' ' &&
-               p->input[token_end] != '\t')
-            token_end++;
-        token_length = token_end - start;
-        rest = token_end;
-        while (rest < end && (p->input[rest] == ' ' || p->input[rest] == '\t'))
-            rest++;
-        if (rest == end || p->input[rest] == '#' ||
-            (p->input[rest] == '/' && rest + 1 < end &&
-             (p->input[rest + 1] == '/' || p->input[rest + 1] == '*')))
-            comment_after = 1;
-
-        if (comment_after &&
-            ((token_length == 4 && memcmp(p->input + start, "true", 4) == 0) ||
-             (token_length == 5 && memcmp(p->input + start, "false", 5) == 0) ||
-             (token_length == 4 && memcmp(p->input + start, "null", 4) == 0))) {
-            if (token_length == 4 && memcmp(p->input + start, "null", 4) == 0)
-                return value_new(p, YGG_HJSON_NULL);
-            value = value_new(p, YGG_HJSON_BOOL);
-            if (value != NULL)
-                value->as.boolean = p->input[start] == 't';
-            return value;
-        }
-        if (comment_after && is_number_lexeme(p->input + start, token_length)) {
-            value = value_new(p, YGG_HJSON_NUMBER);
-            if (value == NULL)
-                return NULL;
-            value->as.scalar.text = (char *)malloc(token_length + 1);
-            if (value->as.scalar.text == NULL) {
-                free(value);
-                parser_error(p, "out of memory");
+        int is_eol = (c == '\0' || c == '\n' || c == '\r');
+        int is_term = is_eol || c == ',' || c == '}' || c == ']' ||
+                      c == '#' ||
+                      (c == '/' && (parser_peek_at(p, 1) == '/' ||
+                                    parser_peek_at(p, 1) == '*'));
+        if (is_term) {
+            size_t end = buffer.length;
+            while (end > 0 && (buffer.data[end - 1] == ' ' ||
+                               buffer.data[end - 1] == '\t'))
+                end--;
+            if ((end == 4 && memcmp(buffer.data, "true", 4) == 0) ||
+                (end == 5 && memcmp(buffer.data, "false", 5) == 0) ||
+                (end == 4 && memcmp(buffer.data, "null", 4) == 0)) {
+                int is_null = end == 4 && memcmp(buffer.data, "null", 4) == 0;
+                int is_true = end == 4 && memcmp(buffer.data, "true", 4) == 0;
+                free(buffer.data);
+                value = value_new(p, is_null ? YGG_HJSON_NULL
+                                             : YGG_HJSON_BOOL);
+                if (value != NULL && !is_null)
+                    value->as.boolean = is_true;
+                return value;
+            }
+            if (buffer.length > 0 && token_is_go_number(buffer.data, end)) {
+                value = value_new(p, YGG_HJSON_NUMBER);
+                if (value == NULL) {
+                    free(buffer.data);
+                    return NULL;
+                }
+                value->as.scalar.text = (char *)malloc(end + 1);
+                if (value->as.scalar.text == NULL) {
+                    free(value);
+                    free(buffer.data);
+                    parser_error(p, "out of memory");
+                    return NULL;
+                }
+                memcpy(value->as.scalar.text, buffer.data, end);
+                value->as.scalar.text[end] = '\0';
+                value->as.scalar.length = end;
+                free(buffer.data);
+                return value;
+            }
+            if (is_eol) {
+                if (buffer.data != NULL) {
+                    buffer.length = end;
+                    buffer.data[end] = '\0';
+                }
+                return value_string_take(p, &buffer);
+            }
+            /* swallow the terminator into the token and keep going */
+            if (!buffer_append_byte(p, &buffer, c)) {
+                free(buffer.data);
                 return NULL;
             }
-            memcpy(value->as.scalar.text, p->input + start, token_length);
-            value->as.scalar.text[token_length] = '\0';
-            value->as.scalar.length = token_length;
-            return value;
+            parser_advance(p);
+            continue;
         }
+        if (!buffer_append_byte(p, &buffer, c)) {
+            free(buffer.data);
+            return NULL;
+        }
+        parser_advance(p);
     }
-    if (!buffer_append(p, &buffer, p->input + start, end - start)) {
-        free(buffer.data);
-        return NULL;
-    }
-    return value_string_take(p, &buffer);
 }
 
 static ygg_hjson_value *parse_value(hjson_parser *p, size_t depth);
@@ -649,7 +701,7 @@ static ygg_hjson_value *parse_array(hjson_parser *p, size_t depth)
             return array;
         }
         if (parser_peek(p) == '\0') {
-            parser_error(p, "unterminated array");
+            parser_error(p, GO_EOF_ARRAY_MSG);
             break;
         }
         item = parse_value(p, depth + 1);
@@ -670,10 +722,10 @@ static char *parse_key(hjson_parser *p, size_t *key_length)
 {
     hjson_buffer buffer = {0};
     size_t start;
-    size_t end;
-    char *key;
+    long space = -1;
     if (parser_peek(p) == '"' || parser_peek(p) == '\'') {
         ygg_hjson_value *str = parse_quoted_string(p);
+        char *key;
         if (str == NULL)
             return NULL;
         key = str->as.scalar.text;
@@ -683,28 +735,58 @@ static char *parse_key(hjson_parser *p, size_t *key_length)
         return key;
     }
     start = p->position;
-    while (p->position < p->length && parser_peek(p) != ':' &&
-           parser_peek(p) != '\n' && parser_peek(p) != '\r' &&
-           parser_peek(p) != '{' && parser_peek(p) != '}' &&
-           parser_peek(p) != '[' && parser_peek(p) != ']' &&
-           parser_peek(p) != ',')
-        parser_advance(p);
-    end = p->position;
-    while (end > start && (p->input[end - 1] == ' ' || p->input[end - 1] == '\t'))
-        end--;
-    while (start < end && (p->input[start] == ' ' || p->input[start] == '\t'))
-        start++;
-    if (end == start || parser_peek(p) != ':') {
-        parser_error(p, "expected object key followed by ':'");
-        return NULL;
+    for (;;) {
+        char c = parser_peek(p);
+        if (c == ':') {
+            if (buffer.length == 0) {
+                parser_error_at(p,
+                    "Found ':' but no key name (for an empty key name use quotes)",
+                    p->position + 1);
+                free(buffer.data);
+                return NULL;
+            }
+            if (space >= 0 && (size_t)space != buffer.length) {
+                parser_error_at(p,
+                    "Found whitespace in your key name (use quotes to include)",
+                    start + 1 + (size_t)space);
+                free(buffer.data);
+                return NULL;
+            }
+            break;
+        } else if (c == '\0') {
+            parser_error(p,
+                "Found EOF while looking for a key name (check your syntax)");
+            free(buffer.data);
+            return NULL;
+        } else if (c <= ' ') {
+            if (space < 0)
+                space = (long)buffer.length;
+            parser_advance(p);
+        } else if (hjson_is_punctuator(c)) {
+            char msg[192];
+            (void)snprintf(msg, sizeof msg,
+                "Found '%c' where a key name was expected (check your syntax or use quotes if the key name includes {}[],: or whitespace)",
+                c);
+            parser_error_at(p, msg, p->position + 1);
+            free(buffer.data);
+            return NULL;
+        } else {
+            if (!buffer_append_byte(p, &buffer, c)) {
+                free(buffer.data);
+                return NULL;
+            }
+            parser_advance(p);
+        }
     }
-    if (!buffer_append(p, &buffer, p->input + start, end - start)) {
-        free(buffer.data);
-        return NULL;
+    if (buffer.data == NULL) {
+        buffer.data = (char *)calloc(1, 1);
+        if (buffer.data == NULL) {
+            parser_error(p, "out of memory");
+            return NULL;
+        }
     }
     *key_length = buffer.length;
-    key = buffer.data;
-    return key;
+    return buffer.data;
 }
 
 static int object_append(hjson_parser *p, ygg_hjson_value *object,
@@ -754,12 +836,29 @@ static ygg_hjson_value *parse_object(hjson_parser *p, size_t depth,
         if (parser_peek(p) == '\0') {
             if (root && !explicit_braces)
                 return object;
-            parser_error(p, "unterminated object");
+            parser_error(p, GO_EOF_OBJECT_MSG);
             break;
         }
         key = parse_key(p, &key_length);
         if (key == NULL)
             break;
+        (void)parser_skip_space_comments(p);
+        if (p->failed) {
+            free(key);
+            break;
+        }
+        if (parser_peek(p) != ':') {
+            if (parser_peek(p) == '\0') {
+                parser_error(p, "Expected ':' instead of ''");
+            } else {
+                char msg[64];
+                (void)snprintf(msg, sizeof msg,
+                               "Expected ':' instead of '%c'", parser_peek(p));
+                parser_error_at(p, msg, p->position + 1);
+            }
+            free(key);
+            break;
+        }
         parser_advance(p); /* colon */
         (void)parser_skip_space_comments(p);
         if (p->failed) {
@@ -785,7 +884,7 @@ static ygg_hjson_value *parse_value(hjson_parser *p, size_t depth)
 {
     char c;
     if (depth > YGG_HJSON_MAX_DEPTH) {
-        parser_error(p, "maximum nesting depth exceeded");
+        parser_error_at(p, "Exceeded max depth (10000)", p->position + 1);
         return NULL;
     }
     (void)parser_skip_space_comments(p);
@@ -874,7 +973,9 @@ int ygg_hjson_parse(const char *input, size_t input_length,
     (void)parser_skip_space_comments(&parser);
     if (parser.failed || parser.position != parser.length) {
         if (!parser.failed)
-            parser_error(&parser, "trailing data after root value");
+            parser_error_at(&parser,
+                            "Syntax error, found trailing characters",
+                            parser.position + 1);
         ygg_hjson_free(root);
         return 0;
     }

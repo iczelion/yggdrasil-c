@@ -96,6 +96,26 @@ int ygg_node_tun_pump(ygg_node *node);
  * operating system owns the address completely — the Go yggdrasil 0.5.16
  * behavior used by yggdrasil-c. */
 void ygg_node_set_tun_local_delivery(ygg_node *node, int enabled);
+/* Startup log sink (Go core listener messages). level is one of the
+ * YGG_NODE_LOG_* values; deferred messages are listener-started lines
+ * the Go core emits from goroutines after core.New returns, so the
+ * front end queues them until after its own "Your ..." lines. */
+enum {
+    YGG_NODE_LOG_ALWAYS = 0, /* logger.Printf level: always printed */
+    YGG_NODE_LOG_ERROR,
+    YGG_NODE_LOG_WARN,
+    YGG_NODE_LOG_INFO,
+    YGG_NODE_LOG_DEBUG
+};
+typedef void (*ygg_node_log_fn)(void *context, int level, int deferred,
+                                const char *message);
+void ygg_node_set_log_fn(ygg_node *node, ygg_node_log_fn fn, void *context);
+/* Defer the TUN start out of ygg_node_start (daemon main starts it at
+ * the Go-equivalent point via ygg_node_start_tun and treats failure as
+ * fatal, like tun.New in yggdrasil-go's main). */
+void ygg_node_set_tun_deferred(ygg_node *node, int deferred);
+ygg_node_result ygg_node_start_tun(ygg_node *node, ygg_node_error *error);
+
 /* Disable the TUN/TAP interface entirely (call before ygg_node_start).
  * Mirrors yggstack-go, which never creates a TUN module at all: the
  * userland stack must work in environments where no TUN interface can

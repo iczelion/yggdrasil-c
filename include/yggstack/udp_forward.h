@@ -33,6 +33,10 @@ ygg_udp_forward_mgr *ygg_udp_forward_create(ygg_event_loop *loop,
 int ygg_udp_forward_add(ygg_udp_forward_mgr *mgr,
                         const ygg_udp_forward_spec *spec);
 int ygg_udp_forward_start(ygg_udp_forward_mgr *mgr);
+/* Start a single registered forward; os_error_out (when non-NULL) receives
+ * the host errno on bind failure. 1 on ok. */
+int ygg_udp_forward_start_one(ygg_udp_forward_mgr *mgr, size_t index,
+                              int *os_error_out);
 /* Feed one received UDP datagram; returns 1 when the forward manager
  * consumed it (matched an entry or a live flow). */
 int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,

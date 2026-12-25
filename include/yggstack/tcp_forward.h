@@ -31,6 +31,10 @@ ygg_tcp_forward_mgr *ygg_tcp_forward_create(ygg_event_loop *loop,
 int ygg_tcp_forward_add(ygg_tcp_forward_mgr *mgr,
                         const ygg_tcp_forward_spec *spec);
 int ygg_tcp_forward_start(ygg_tcp_forward_mgr *mgr); /* 1 on ok */
+/* Start a single registered forward; os_error_out (when non-NULL) receives
+ * the host errno on bind/listen failure. 1 on ok. */
+int ygg_tcp_forward_start_one(ygg_tcp_forward_mgr *mgr, size_t index,
+                              int *os_error_out);
 size_t ygg_tcp_forward_count(const ygg_tcp_forward_mgr *mgr);
 uint16_t ygg_tcp_forward_local_port(const ygg_tcp_forward_mgr *mgr,
                                     size_t index);

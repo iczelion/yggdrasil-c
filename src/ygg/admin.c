@@ -24,12 +24,16 @@
 #include <ws2tcpip.h>
 #else
 #include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #endif
 
 #define ADMIN_MAX_REQUEST (1024u * 1024u)
@@ -1304,66 +1308,374 @@ static int parse_host_token(const char *host, uint32_t *ip_out)
     return 0;
 }
 
-static int parse_admin_listen(const char *text, char *host, size_t hostcap,
-                              unsigned *port, char *unix_path,
-                              size_t unixcap, int *is_unix)
+/* ---- Go admin.New listen semantics (admin.go) ---- */
+
+static void admin_go_errno(int e, char *buf, size_t cap)
 {
-    const char *p;
-    *is_unix = 0;
-    if (strncasecmp(text, "unix://", 7) == 0) {
-        *is_unix = 1;
-        snprintf(unix_path, unixcap, "%s", text + 7);
-        return 1;
+    const char *s = NULL;
+    switch (e) {
+    case EACCES: s = "permission denied"; break;
+    case EPERM: s = "operation not permitted"; break;
+    case EADDRINUSE: s = "address already in use"; break;
+    case EADDRNOTAVAIL: s = "cannot assign requested address"; break;
+    case EINVAL: s = "invalid argument"; break;
+    case ENOENT: s = "no such file or directory"; break;
+    case EISDIR: s = "is a directory"; break;
+    case ENOTDIR: s = "not a directory"; break;
+    case EMFILE: s = "too many open files"; break;
+    case ENFILE: s = "too many open files in system"; break;
+    case ENAMETOOLONG: s = "file name too long"; break;
+    case EAFNOSUPPORT: s = "address family not supported by protocol"; break;
+    default: break;
     }
-    if (strncasecmp(text, "tcp://", 6) == 0)
-        text += 6;
-    p = strrchr(text, ':');
-    if (p == NULL)
-        return 0;
-    {
-        char tail[32];
-        size_t host_len = (size_t)(p - text);
-        char *end = NULL;
-        unsigned long value;
-        if (host_len >= hostcap || strlen(p + 1) >= sizeof tail)
-            return 0;
-        memcpy(host, text, host_len);
-        host[host_len] = '\0';
-        snprintf(tail, sizeof tail, "%s", p + 1);
-        value = strtoul(tail, &end, 10);
-        if (end == tail || *end != '\0' || value > 65535ul)
-            return 0;
-        *port = (unsigned)value;
+    if (s == NULL) {
+        char tmp[128];
+        const char *e2 = strerror(e != 0 ? e : EINVAL);
+        size_t i;
+        for (i = 0; i + 1 < sizeof tmp && e2[i] != '\0'; i++)
+            tmp[i] = (char)tolower((unsigned char)e2[i]);
+        tmp[i] = '\0';
+        snprintf(buf, cap, "%s", tmp);
+        return;
     }
-    return 1;
+    snprintf(buf, cap, "%s", s);
 }
 
-int ygg_admin_server_start(ygg_node *node, const char *admin_listen,
-                           ygg_admin_server **server_out)
+static int admin_capture_error(void)
+{
+#ifdef _WIN32
+    int wsa = WSAGetLastError();
+    switch (wsa) {
+    case WSAEACCES: return EACCES;
+    case WSAEADDRINUSE: return EADDRINUSE;
+    case WSAEADDRNOTAVAIL: return EADDRNOTAVAIL;
+    case WSAEINVAL: return EINVAL;
+    case WSAEAFNOSUPPORT: return EAFNOSUPPORT;
+    case WSAEMFILE: return EMFILE;
+#ifdef WSAENFILE
+    case WSAENFILE: return ENFILE;
+#endif
+    default: return errno;
+    }
+#else
+    return errno;
+#endif
+}
+
+/* Percent-decode like Go url.URL.Path; -1 on bad escape / control char. */
+static int admin_url_unescape(const char *in, size_t len, char *out,
+                              size_t cap)
+{
+    size_t i, o = 0;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c < 0x20 || c == 0x7F)
+            return -1;
+        if (c == '%') {
+            int hi, lo;
+            if (i + 2 >= len)
+                return -1;
+            hi = (in[i + 1] >= '0' && in[i + 1] <= '9') ? in[i + 1] - '0' :
+                 (in[i + 1] >= 'a' && in[i + 1] <= 'f') ? in[i + 1] - 'a' + 10 :
+                 (in[i + 1] >= 'A' && in[i + 1] <= 'F') ? in[i + 1] - 'A' + 10 : -1;
+            lo = (in[i + 2] >= '0' && in[i + 2] <= '9') ? in[i + 2] - '0' :
+                 (in[i + 2] >= 'a' && in[i + 2] <= 'f') ? in[i + 2] - 'a' + 10 :
+                 (in[i + 2] >= 'A' && in[i + 2] <= 'F') ? in[i + 2] - 'A' + 10 : -1;
+            if (hi < 0 || lo < 0)
+                return -1;
+            if (o + 1 >= cap)
+                return -1;
+            out[o++] = (char)((hi << 4) | lo);
+            i += 2;
+        } else {
+            if (o + 1 >= cap)
+                return -1;
+            out[o++] = (char)c;
+        }
+    }
+    if (cap > 0)
+        out[o] = '\0';
+    return 0;
+}
+
+/* Go net.SplitHostPort + net.Listen("tcp", addr) error surface.
+ * Returns 0 on success (srv->tcp bound), -1 with errbuf = the
+ * "listen tcp ..." error text. */
+static int admin_listen_tcp(ygg_admin_server *srv, const char *addr,
+                            char *errbuf, size_t errcap, char *bound,
+                            size_t boundcap)
+{
+    char host[300];
+    char porttext[128];
+    int bracketed = 0;
+    int host_empty;
+    unsigned port;
+    uint32_t ip4 = 0;
+    uint8_t ip6[16];
+    int family = 4;
+    int lrc;
+    if (addr[0] == '[') {
+        const char *cb = strchr(addr, ']');
+        size_t hlen;
+        if (cb == NULL) {
+            snprintf(errbuf, errcap,
+                     "listen tcp: address %s: missing ']' in address", addr);
+            return -1;
+        }
+        if (cb[1] == '\0') {
+            snprintf(errbuf, errcap,
+                     "listen tcp: address %s: missing port in address", addr);
+            return -1;
+        }
+        if (cb[1] != ':') {
+            snprintf(errbuf, errcap,
+                     "listen tcp: address %s: too many colons in address",
+                     addr);
+            return -1;
+        }
+        bracketed = 1;
+        hlen = (size_t)(cb - (addr + 1));
+        if (hlen >= sizeof host) {
+            snprintf(errbuf, errcap, "listen tcp: lookup %.*s: no such host",
+                     (int)hlen, addr + 1);
+            return -1;
+        }
+        memcpy(host, addr + 1, hlen);
+        host[hlen] = '\0';
+        snprintf(porttext, sizeof porttext, "%s", cb + 2);
+    } else {
+        const char *colon = strchr(addr, ':');
+        size_t hlen;
+        if (colon == NULL) {
+            snprintf(errbuf, errcap,
+                     "listen tcp: address %s: missing port in address", addr);
+            return -1;
+        }
+        if (strchr(colon + 1, ':') != NULL) {
+            snprintf(errbuf, errcap,
+                     "listen tcp: address %s: too many colons in address",
+                     addr);
+            return -1;
+        }
+        hlen = (size_t)(colon - addr);
+        if (hlen >= sizeof host)
+            hlen = sizeof host - 1;
+        memcpy(host, addr, hlen);
+        host[hlen] = '\0';
+        snprintf(porttext, sizeof porttext, "%s", colon + 1);
+    }
+    host_empty = (host[0] == '\0');
+    /* port: numeric (range-checked), empty (0), or service name */
+    if (porttext[0] == '\0') {
+        port = 0;
+    } else {
+        const char *q;
+        int numeric = 1;
+        for (q = porttext; *q != '\0'; q++)
+            if (!isdigit((unsigned char)*q))
+                numeric = 0;
+        if (numeric) {
+            unsigned long v = strtoul(porttext, NULL, 10);
+            if (v > 65535ul) {
+                snprintf(errbuf, errcap,
+                         "listen tcp: address %s: invalid port", porttext);
+                return -1;
+            }
+            port = (unsigned)v;
+        } else {
+            struct servent *se = getservbyname(porttext, "tcp");
+            if (se == NULL) {
+                snprintf(errbuf, errcap,
+                         "listen tcp: lookup tcp/%s: unknown port", porttext);
+                return -1;
+            }
+            port = (unsigned)ntohs((uint16_t)se->s_port);
+        }
+    }
+    /* host resolution */
+    if (bracketed) {
+        char *pct = strchr(host, '%');
+        if (pct != NULL)
+            *pct = '\0'; /* zone ignored (scope 0), like iw_tcp_listen6 */
+        if (ygg_addr_parse(host, ip6)) {
+            family = 6;
+        } else if (parse_host_token(host, &ip4)) {
+            family = 4;
+        } else {
+            snprintf(errbuf, errcap, "listen tcp: lookup %s: no such host",
+                     host);
+            return -1;
+        }
+    } else if (!host_empty) {
+        if (!parse_host_token(host, &ip4)) {
+            struct addrinfo hints;
+            struct addrinfo *results = NULL;
+            struct addrinfo *item;
+            int grc;
+            memset(&hints, 0, sizeof hints);
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            grc = getaddrinfo(host, NULL, &hints, &results);
+            if (grc != 0 || results == NULL) {
+                const char *reason = "no such host";
+#if !defined(_WIN32)
+                if (grc == EAI_AGAIN || grc == EAI_FAIL)
+                    reason = "server misbehaving";
+#endif
+                snprintf(errbuf, errcap, "listen tcp: lookup %s: %s", host,
+                         reason);
+                if (results != NULL)
+                    freeaddrinfo(results);
+                return -1;
+            }
+            for (item = results; item != NULL; item = item->ai_next) {
+                if (item->ai_family == AF_INET && item->ai_addr != NULL) {
+                    const struct sockaddr_in *sa =
+                        (const struct sockaddr_in *)item->ai_addr;
+                    ip4 = ntohl(sa->sin_addr.s_addr);
+                    break;
+                }
+            }
+            freeaddrinfo(results);
+        }
+    }
+    if (family == 6)
+        lrc = iw_tcp_listen6(ip6, 0, (uint16_t)port, &srv->tcp);
+    else
+        lrc = iw_tcp_listen(ip4, (uint16_t)port, &srv->tcp);
+    if (lrc != 0) {
+        char ebuf[128];
+        char iptext[64];
+        int oe = admin_capture_error();
+        admin_go_errno(oe, ebuf, sizeof ebuf);
+        if (family == 6) {
+            char ip[46];
+            ygg_addr_format(ip6, ip);
+            snprintf(iptext, sizeof iptext, "[%s]", ip);
+        } else {
+            snprintf(iptext, sizeof iptext, "%u.%u.%u.%u",
+                     (unsigned)(ip4 >> 24), (unsigned)(ip4 >> 16) & 0xffu,
+                     (unsigned)(ip4 >> 8) & 0xffu,
+                     (unsigned)ip4 & 0xffu);
+        }
+        snprintf(errbuf, errcap, "listen tcp %s:%u: bind: %s", iptext, port,
+                 ebuf);
+        return -1;
+    }
+    srv->tcp_ip = ip4;
+    srv->tcp_port = iw_tcp_listener_port(srv->tcp);
+    if (family == 6) {
+        char ip[46];
+        ygg_addr_format(ip6, ip);
+        snprintf(bound, boundcap, "[%s]:%u", ip, srv->tcp_port);
+    } else if (host_empty) {
+        snprintf(bound, boundcap, "[::]:%u", srv->tcp_port);
+    } else {
+        snprintf(bound, boundcap, "%u.%u.%u.%u:%u",
+                 (unsigned)(ip4 >> 24), (unsigned)(ip4 >> 16) & 0xffu,
+                 (unsigned)(ip4 >> 8) & 0xffu, (unsigned)ip4 & 0xffu,
+                 srv->tcp_port);
+    }
+    return 0;
+}
+
+#ifndef _WIN32
+/* Go admin unix cleanup: stat -> DialTimeout(2s) probe -> Remove stale.
+ * Returns 0 ready to bind, -1 with errbuf = full Go log line otherwise. */
+static int admin_unix_prepare(const char *path, char *errbuf, size_t errcap)
+{
+    struct stat st;
+    int fd;
+    struct sockaddr_un addr;
+    int in_use = 0;
+    if (stat(path, &st) != 0)
+        return 0;
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0 && strlen(path) < sizeof addr.sun_path) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        int cr;
+        memset(&addr, 0, sizeof addr);
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
+        if (flags >= 0)
+            (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        cr = connect(fd, (struct sockaddr *)&addr, sizeof addr);
+        if (cr == 0) {
+            in_use = 1;
+        } else if (errno == EINPROGRESS) {
+            fd_set wfds;
+            struct timeval tv;
+            int sr;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+            tv.tv_sec = 2;
+            tv.tv_usec = 0;
+            sr = select(fd + 1, NULL, &wfds, NULL, &tv);
+            if (sr > 0) {
+                int soerr = 0;
+                socklen_t slen = sizeof soerr;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0)
+                    in_use = (soerr == 0);
+            } else {
+                in_use = 1; /* dial timeout: Go counts it as in use */
+            }
+        }
+        close(fd);
+    }
+    if (in_use) {
+        snprintf(errbuf, errcap,
+                 "Admin socket %s already exists and is in use by another "
+                 "process",
+                 path);
+        return -1;
+    }
+    if (unlink(path) != 0) {
+        char ebuf[128];
+        int oe = errno;
+        admin_go_errno(oe, ebuf, sizeof ebuf);
+        snprintf(errbuf, errcap,
+                 "Admin socket %s already exists and was not cleaned up: "
+                 "remove %s: %s",
+                 path, path, ebuf);
+        return -1;
+    }
+    return 0;
+}
+#endif
+
+int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
+                              ygg_admin_server **server_out,
+                              char *errbuf, size_t errcap, int *kind_out,
+                              char *bound_out, size_t boundcap)
 {
     ygg_admin_server *srv;
-    char host[256], unix_path[256];
-    unsigned port = 0;
+    char scheme[32];
+    char host[320];
+    char path[320];
+    const char *addr;
     int is_unix = 0;
-    uint32_t ip = 0;
+    char listen_err[512];
+    if (errbuf != NULL && errcap > 0)
+        errbuf[0] = '\0';
+    if (kind_out != NULL)
+        *kind_out = 0;
+    if (bound_out != NULL && boundcap > 0)
+        bound_out[0] = '\0';
     if (server_out == NULL)
         return -1;
     *server_out = NULL;
-    if (node == NULL || admin_listen == NULL)
-        return -1;
-    if (admin_listen[0] == '\0' || strcmp(admin_listen, "none") == 0)
-        return 0; /* disabled */
-    if (!parse_admin_listen(admin_listen, host, sizeof host, &port,
-                            unix_path, sizeof unix_path, &is_unix)) {
-        fprintf(stderr, "Admin socket failed to listen: invalid AdminListen\n");
+    if (node == NULL || admin_listen == NULL) {
+        if (errbuf != NULL)
+            snprintf(errbuf, errcap,
+                     "Admin socket failed to listen: invalid AdminListen");
         return -1;
     }
+    if (admin_listen[0] == '\0' || strcmp(admin_listen, "none") == 0)
+        return 0; /* disabled */
     srv = (ygg_admin_server *)calloc(1, sizeof *srv);
     if (srv == NULL)
         return -1;
 #ifndef _WIN32
-    /* POSIX: admin replies to a client that already disconnected must
-     * fail with EPIPE, not kill the daemon (Go runtime behaviour). */
     signal(SIGPIPE, SIG_IGN);
 #endif
     srv->node = node;
@@ -1373,59 +1685,196 @@ int ygg_admin_server_start(ygg_node *node, const char *admin_listen,
         free(srv);
         return -1;
     }
-    if (is_unix) {
+    /* Go: url.Parse; on error Listen("tcp", whole string). */
+    scheme[0] = '\0';
+    host[0] = '\0';
+    path[0] = '\0';
+    addr = admin_listen;
+    {
+        const char *s = admin_listen;
+        size_t i = 0;
+        int have_scheme = 0;
+        if (isalpha((unsigned char)s[0])) {
+            size_t j = 0;
+            while (s[j] != '\0' && s[j] != ':' && s[j] != '/' &&
+                   s[j] != '?' && s[j] != '#') {
+                unsigned char c = (unsigned char)s[j];
+                if (!isalnum(c) && c != '+' && c != '-' && c != '.')
+                    break;
+                j++;
+            }
+            if (s[j] == ':' && j > 0 && j < sizeof scheme) {
+                have_scheme = 1;
+                for (i = 0; i < j; i++)
+                    scheme[i] = (char)tolower((unsigned char)s[i]);
+                scheme[j] = '\0';
+                addr = s + j + 1;
+            }
+        }
+        if (have_scheme) {
+            int parse_ok = 1;
+            const char *p = addr;
+            const char *auth_end;
+            const char *pend;
+            if (p[0] == '/' && p[1] == '/') {
+                const char *at = NULL;
+                const char *q;
+                auth_end = p + 2;
+                while (*auth_end != '\0' && *auth_end != '/' &&
+                       *auth_end != '?' && *auth_end != '#')
+                    auth_end++;
+                for (q = p + 2; q < auth_end; q++)
+                    if (*q == '@')
+                        at = q;
+                if (at != NULL)
+                    p = at + 1;
+                else
+                    p = p + 2;
+                if ((size_t)(auth_end - p) >= sizeof host)
+                    parse_ok = 0;
+                else {
+                    memcpy(host, p, (size_t)(auth_end - p));
+                    host[auth_end - p] = '\0';
+                }
+                pend = auth_end;
+            } else {
+                pend = p;
+            }
+            if (parse_ok) {
+                const char *path_start = pend;
+                const char *path_end = pend;
+                while (*path_end != '\0' && *path_end != '?' &&
+                       *path_end != '#')
+                    path_end++;
+                if (!(path_start[0] == '/' && path_start[1] == '/')) {
+                    if (admin_url_unescape(path_start,
+                                           (size_t)(path_end - path_start),
+                                           path, sizeof path) != 0)
+                        parse_ok = 0;
+                } else {
+                    if (admin_url_unescape(path_start,
+                                           (size_t)(path_end - path_start),
+                                           path, sizeof path) != 0)
+                        parse_ok = 0;
+                }
+            }
+            if (!parse_ok) {
+                /* Go: url.Parse error -> Listen("tcp", listenaddr) */
+                scheme[0] = '\0';
+                host[0] = '\0';
+                path[0] = '\0';
+                addr = admin_listen;
+            }
+        }
+    }
+    listen_err[0] = '\0';
+    if (strcmp(scheme, "unix") == 0) {
+        is_unix = 1;
 #ifdef _WIN32
-        fprintf(stderr, "Admin socket failed to listen: unix sockets are "
-                        "not supported on this platform\n");
+        (void)srv;
+        (void)listen_err;
+        if (errbuf != NULL)
+            snprintf(errbuf, errcap,
+                     "Admin socket failed to listen: unix sockets are not "
+                     "supported on this platform");
         iw_mutex_destroy(srv->lock);
         free(srv);
         return -1;
 #else
-        struct sockaddr_un addr;
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0 || strlen(unix_path) >= sizeof addr.sun_path) {
-            fprintf(stderr, "Admin socket failed to listen: %s\n", unix_path);
-            if (fd >= 0)
+        {
+            char prep_err[512];
+            struct sockaddr_un saddr;
+            int fd;
+            prep_err[0] = '\0';
+            if (admin_unix_prepare(path, prep_err, sizeof prep_err) != 0) {
+                if (errbuf != NULL)
+                    snprintf(errbuf, errcap, "%s", prep_err);
+                iw_mutex_destroy(srv->lock);
+                free(srv);
+                return -1;
+            }
+            fd = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd < 0 || strlen(path) >= sizeof saddr.sun_path) {
+                char ebuf[128];
+                int oe = admin_capture_error();
+                admin_go_errno(oe, ebuf, sizeof ebuf);
+                if (errbuf != NULL)
+                    snprintf(errbuf, errcap,
+                             "Admin socket failed to listen: listen unix "
+                             "%s: bind: %s",
+                             path, ebuf);
+                if (fd >= 0)
+                    close(fd);
+                iw_mutex_destroy(srv->lock);
+                free(srv);
+                return -1;
+            }
+            memset(&saddr, 0, sizeof saddr);
+            saddr.sun_family = AF_UNIX;
+            snprintf(saddr.sun_path, sizeof saddr.sun_path, "%s", path);
+            if (bind(fd, (struct sockaddr *)&saddr, sizeof saddr) != 0 ||
+                listen(fd, 8) != 0) {
+                char ebuf[128];
+                int oe = admin_capture_error();
+                admin_go_errno(oe, ebuf, sizeof ebuf);
+                if (errbuf != NULL)
+                    snprintf(errbuf, errcap,
+                             "Admin socket failed to listen: listen unix "
+                             "%s: bind: %s",
+                             path, ebuf);
                 close(fd);
-            iw_mutex_destroy(srv->lock);
-            free(srv);
-            return -1;
+                iw_mutex_destroy(srv->lock);
+                free(srv);
+                return -1;
+            }
+            srv->unix_fd = fd;
+            snprintf(srv->unix_path, sizeof srv->unix_path, "%s", path);
+            if (kind_out != NULL)
+                *kind_out = 2;
+            if (bound_out != NULL)
+                snprintf(bound_out, boundcap, "%s", path);
+            if (path[0] != '@' && chmod(path, 0660) != 0) {
+                if (errbuf != NULL)
+                    snprintf(errbuf, errcap,
+                             "WARNING: %s may have unsafe permissions!", path);
+                srv->accept_thread = iw_thread_create(accept_worker, srv);
+                if (srv->accept_thread == NULL) {
+                    close(srv->unix_fd);
+                    unlink(srv->unix_path);
+                    iw_mutex_destroy(srv->lock);
+                    free(srv);
+                    return -1;
+                }
+                *server_out = srv;
+                return 2; /* success with pending warning line */
+            }
         }
-        memset(&addr, 0, sizeof addr);
-        addr.sun_family = AF_UNIX;
-        snprintf(addr.sun_path, sizeof addr.sun_path, "%s", unix_path);
-        unlink(unix_path);
-        if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
-            listen(fd, 8) != 0) {
-            fprintf(stderr, "Admin socket failed to listen: %s\n", unix_path);
-            close(fd);
-            iw_mutex_destroy(srv->lock);
-            free(srv);
-            return -1;
-        }
-        (void)chmod(unix_path, 0660);
-        srv->unix_fd = fd;
-        snprintf(srv->unix_path, sizeof srv->unix_path, "%s", unix_path);
-        fprintf(stdout, "UNIX admin socket listening on %s\n", unix_path);
 #endif
     } else {
-        if (!parse_host_token(host, &ip)) {
-            fprintf(stderr, "Admin socket failed to listen: %s\n", host);
+        const char *tcp_addr;
+        char boundbuf[160];
+        boundbuf[0] = '\0';
+        if (strcmp(scheme, "tcp") == 0)
+            tcp_addr = host;
+        else
+            tcp_addr = admin_listen;
+        if (admin_listen_tcp(srv, tcp_addr, listen_err, sizeof listen_err,
+                             boundbuf, sizeof boundbuf) != 0) {
+            if (errbuf != NULL)
+                snprintf(errbuf, errcap,
+                         "Admin socket failed to listen: %s", listen_err);
+            if (srv->tcp != NULL)
+                iw_tcp_listener_close(srv->tcp);
             iw_mutex_destroy(srv->lock);
             free(srv);
             return -1;
         }
-        if (iw_tcp_listen(ip, (uint16_t)port, &srv->tcp) != 0) {
-            fprintf(stderr, "Admin socket failed to listen: %s\n",
-                    admin_listen);
-            iw_mutex_destroy(srv->lock);
-            free(srv);
-            return -1;
-        }
-        srv->tcp_ip = ip;
-        srv->tcp_port = iw_tcp_listener_port(srv->tcp);
-        fprintf(stdout, "TCP admin socket listening on %s\n", admin_listen);
+        if (kind_out != NULL)
+            *kind_out = 1;
+        if (bound_out != NULL)
+            snprintf(bound_out, boundcap, "%s", boundbuf);
     }
+    (void)is_unix;
     srv->accept_thread = iw_thread_create(accept_worker, srv);
     if (srv->accept_thread == NULL) {
         if (srv->tcp != NULL)
@@ -1438,10 +1887,30 @@ int ygg_admin_server_start(ygg_node *node, const char *admin_listen,
 #endif
         iw_mutex_destroy(srv->lock);
         free(srv);
+        if (errbuf != NULL)
+            snprintf(errbuf, errcap,
+                     "Admin socket failed to listen: could not start accept "
+                     "thread");
         return -1;
     }
     *server_out = srv;
     return 0;
+}
+
+int ygg_admin_server_start(ygg_node *node, const char *admin_listen,
+                           ygg_admin_server **server_out)
+{
+    char errbuf[640];
+    int rc = ygg_admin_server_start_ex(node, admin_listen, server_out, errbuf,
+                                       sizeof errbuf, NULL, NULL, 0);
+    if (rc == 0)
+        return 0;
+    if (rc == 2) {
+        fprintf(stderr, "%s\n", errbuf);
+        return 0;
+    }
+    fprintf(stderr, "%s\n", errbuf);
+    return -1;
 }
 
 unsigned ygg_admin_server_port(const ygg_admin_server *srv)
@@ -1488,8 +1957,6 @@ void ygg_admin_server_stop(ygg_admin_server *srv)
     if (srv == NULL)
         return;
     srv->stopping = 1;
-    fprintf(stderr, "stop: admin stop begin\n");
-    (void)fflush(stderr);
     wake_accept(srv);
     if (srv->tcp != NULL)
         iw_tcp_listener_close(srv->tcp);
@@ -1504,8 +1971,6 @@ void ygg_admin_server_stop(ygg_admin_server *srv)
         iw_thread_join(srv->accept_thread);
         srv->accept_thread = NULL;
     }
-    fprintf(stderr, "stop: admin accept joined\n");
-    (void)fflush(stderr);
     /* close and join active connections */
     for (;;) {
         admin_conn *ac;
@@ -1527,8 +1992,6 @@ void ygg_admin_server_stop(ygg_admin_server *srv)
             iw_sleep_ms(10);
         }
     }
-    fprintf(stderr, "stop: admin conns done\n");
-    (void)fflush(stderr);
     iw_mutex_destroy(srv->lock);
     free(srv);
 }

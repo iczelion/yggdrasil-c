@@ -72,6 +72,22 @@ yggstack_result yggstack_set_nameserver(yggstack *stack,
 
 yggstack_result yggstack_start(yggstack *stack, yggstack_error *error);
 
+/* Granular startup steps (the CLI front end drives these in Go order;
+ * yggstack_start composes them for embedders). Each is idempotent. */
+yggstack_result yggstack_start_node(yggstack *stack, yggstack_error *error);
+yggstack_result yggstack_start_multicast(yggstack *stack,
+                                         yggstack_error *error);
+/* Bind the configured SOCKS5 listener; os_error_out receives the host
+ * errno on failure (may be NULL). */
+yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out);
+/* Start one registered forward by its per-protocol manager index. */
+yggstack_result yggstack_start_tcp_forward(yggstack *stack, size_t index,
+                                           int *os_error_out);
+yggstack_result yggstack_start_udp_forward(yggstack *stack, size_t index,
+                                           int *os_error_out);
+yggstack_result yggstack_start_forwards(yggstack *stack,
+                                        yggstack_error *error);
+
 /* Embedded node access (admin API, diagnostics). */
 struct ygg_node;
 struct ygg_node *yggstack_get_node(yggstack *stack);

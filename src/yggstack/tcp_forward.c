@@ -180,14 +180,20 @@ static fwd_socket socket_connect_start(uint32_t ipv4_host_order,
 }
 
 static fwd_socket socket_listen_start(uint32_t ipv4_host_order,
-                                      uint16_t port, uint16_t *bound_port)
+                                      uint16_t port, uint16_t *bound_port,
+                                      int *os_error_out)
 {
     struct sockaddr_in address;
     fwd_socket handle;
     socklen_t length = (socklen_t)sizeof address;
+    if (os_error_out != NULL)
+        *os_error_out = 0;
     handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (handle == FWD_INVALID_SOCKET)
+    if (handle == FWD_INVALID_SOCKET) {
+        if (os_error_out != NULL)
+            *os_error_out = socket_last_error();
         return FWD_INVALID_SOCKET;
+    }
     {
         int enabled = 1;
         (void)setsockopt(handle, SOL_SOCKET, SO_REUSEADDR,
@@ -203,6 +209,8 @@ static fwd_socket socket_listen_start(uint32_t ipv4_host_order,
     address.sin_addr.s_addr = htonl(ipv4_host_order);
     if (bind(handle, (const struct sockaddr *)&address, sizeof address) != 0 ||
         listen(handle, (int)FWD_LISTEN_BACKLOG) != 0) {
+        if (os_error_out != NULL)
+            *os_error_out = socket_last_error();
         socket_close(handle);
         return FWD_INVALID_SOCKET;
     }
@@ -568,33 +576,56 @@ int ygg_tcp_forward_add(ygg_tcp_forward_mgr *mgr,
     return 1;
 }
 
-int ygg_tcp_forward_start(ygg_tcp_forward_mgr *mgr)
+static int forward_ensure_timer(ygg_tcp_forward_mgr *mgr)
 {
-    size_t i;
-    if (mgr == NULL || mgr->started)
-        return 0;
-    for (i = 0; i < mgr->entry_count; i++) {
-        fwd_entry *entry = &mgr->entries[i];
-        if (entry->spec.remote) {
-            if (entry->spec.ygg_port == 0)
-                return 0;
-            entry->ygg_listener = ygg_tcp_listen(mgr->stack,
-                                    entry->spec.ygg_port, FWD_LISTEN_BACKLOG);
-            if (entry->ygg_listener == NULL)
-                return 0;
-            entry->bound_port = entry->spec.ygg_port;
-        } else {
-            entry->host_listener = socket_listen_start(
-                entry->spec.listen_ipv4_host_order, entry->spec.listen_port,
-                &entry->bound_port);
-            if (entry->host_listener == FWD_INVALID_SOCKET)
-                return 0;
-        }
-    }
+    if (mgr->timer_id != 0)
+        return 1;
     mgr->started = 1;
     return ygg_event_loop_add_timer(mgr->loop, FWD_POLL_INTERVAL_MS,
                                     forward_tick, mgr, &mgr->timer_id) ==
            YGG_EVENT_LOOP_OK;
+}
+
+int ygg_tcp_forward_start_one(ygg_tcp_forward_mgr *mgr, size_t index,
+                              int *os_error_out)
+{
+    fwd_entry *entry;
+    if (os_error_out != NULL)
+        *os_error_out = 0;
+    if (mgr == NULL || index >= mgr->entry_count)
+        return 0;
+    entry = &mgr->entries[index];
+    if (entry->spec.remote) {
+        if (entry->ygg_listener != NULL)
+            return forward_ensure_timer(mgr);
+        if (entry->spec.ygg_port == 0)
+            return 0;
+        entry->ygg_listener = ygg_tcp_listen(mgr->stack,
+                                entry->spec.ygg_port, FWD_LISTEN_BACKLOG);
+        if (entry->ygg_listener == NULL)
+            return 0;
+        entry->bound_port = entry->spec.ygg_port;
+    } else {
+        if (entry->host_listener != FWD_INVALID_SOCKET)
+            return forward_ensure_timer(mgr);
+        entry->host_listener = socket_listen_start(
+            entry->spec.listen_ipv4_host_order, entry->spec.listen_port,
+            &entry->bound_port, os_error_out);
+        if (entry->host_listener == FWD_INVALID_SOCKET)
+            return 0;
+    }
+    return forward_ensure_timer(mgr);
+}
+
+int ygg_tcp_forward_start(ygg_tcp_forward_mgr *mgr)
+{
+    size_t i;
+    if (mgr == NULL)
+        return 0;
+    for (i = 0; i < mgr->entry_count; i++)
+        if (!ygg_tcp_forward_start_one(mgr, i, NULL))
+            return 0;
+    return forward_ensure_timer(mgr);
 }
 
 size_t ygg_tcp_forward_count(const ygg_tcp_forward_mgr *mgr)

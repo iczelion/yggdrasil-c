@@ -28,6 +28,8 @@ struct yggstack {
     ygg_socks5_server *socks5;
     ygg_tcp_forward_mgr *forwards;
     ygg_udp_forward_mgr *udp_forwards;
+    int node_started;
+    int multicast_started;
     int nameserver_set;
     uint8_t nameserver_addr[16];
     uint16_t nameserver_port;
@@ -54,9 +56,9 @@ static void log_path_notify(void *context, const uint8_t key[32],
     (void)context;
     if (!newly_added)
         return;
-    ygg_addr_for_key(key, address);
-    ygg_addr_format(address, address_text);
-    fprintf(stderr, "PathNotify learned IPv6 route %s\n", address_text);
+    (void)key;
+    (void)address;
+    (void)address_text;
 }
 
 static int route_adapter(void *context, const uint8_t destination[16],
@@ -156,8 +158,6 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
          * IfName from the config is ignored on purpose so yggstack runs
          * where a TUN interface cannot exist (e.g. Termux on Android). */
         ygg_node_set_tun_disabled(node, 1);
-        fprintf(stderr,
-                "yggstack: userland stack only, no TUN/TAP interface\n");
         stack->node = node;
     }
     ygg_node_set_path_notify(stack->node, log_path_notify, NULL);
@@ -334,45 +334,124 @@ struct ygg_node *yggstack_get_node(yggstack *stack)
     return stack != NULL ? stack->node : NULL;
 }
 
-yggstack_result yggstack_start(yggstack *stack, yggstack_error *error)
+yggstack_result yggstack_start_node(yggstack *stack, yggstack_error *error)
 {
     ygg_node_error node_error;
     if (stack == NULL)
         return YGGSTACK_ERR_ARGUMENT;
+    if (stack->node_started)
+        return YGGSTACK_OK;
     if (ygg_node_start(stack->node, &node_error) != YGG_NODE_OK) {
         set_error(error, node_error.field, node_error.message);
         return YGGSTACK_ERR_RUNTIME;
     }
-    if (stack->config->multicast_interfaces_count > 0) {
-        if (ygg_multicast_start(stack->node, stack->config, &stack->multicast,
-                                &node_error) != YGG_NODE_OK) {
-            fprintf(stderr, "multicast error %s: %s\n", node_error.field,
-                    node_error.message);
-            stack->multicast = NULL;
-        }
+    stack->node_started = 1;
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_start_multicast(yggstack *stack,
+                                         yggstack_error *error)
+{
+    ygg_node_error node_error;
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    if (stack->multicast_started ||
+        stack->config->multicast_interfaces_count == 0)
+        return YGGSTACK_OK;
+    if (ygg_multicast_start(stack->node, stack->config, &stack->multicast,
+                            &node_error) != YGG_NODE_OK) {
+        set_error(error, node_error.field, node_error.message);
+        stack->multicast = NULL;
+        return YGGSTACK_ERR_RUNTIME;
     }
-    if (ygg_tcp_forward_count(stack->forwards) != 0 &&
-        !ygg_tcp_forward_start(stack->forwards)) {
-        set_error(error, "forwards", "could not bind TCP forward listeners");
+    stack->multicast_started = 1;
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out)
+{
+    if (os_error_out != NULL)
+        *os_error_out = 0;
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    if (!stack->socks_enabled || stack->socks5 != NULL)
+        return YGGSTACK_OK;
+    if (ygg_socks5_server_create(stack->event_loop, stack->tcp_stack,
+                                 stack->netif, stack->socks_ipv4,
+                                 stack->socks_port, &stack->socks5,
+                                 os_error_out) != YGG_SOCKS5_SERVER_OK) {
+        stack->socks5 = NULL;
         return YGGSTACK_ERR_SOCKET;
     }
-    if (ygg_udp_forward_count(stack->udp_forwards) != 0 &&
-        !ygg_udp_forward_start(stack->udp_forwards)) {
-        set_error(error, "udp_forwards", "could not bind UDP forward listeners");
-        return YGGSTACK_ERR_SOCKET;
-    }
-    if (stack->socks_enabled) {
-        if (ygg_socks5_server_create(stack->event_loop, stack->tcp_stack,
-                                     stack->netif, stack->socks_ipv4,
-                                     stack->socks_port, &stack->socks5,
-                                     NULL) != YGG_SOCKS5_SERVER_OK) {
-            set_error(error, "socks", "could not bind SOCKS5 listener");
+    if (stack->nameserver_set)
+        ygg_socks5_server_set_nameserver(stack->socks5,
+                                         stack->nameserver_addr,
+                                         stack->nameserver_port);
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_start_tcp_forward(yggstack *stack, size_t index,
+                                           int *os_error_out)
+{
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    return ygg_tcp_forward_start_one(stack->forwards, index, os_error_out) ?
+           YGGSTACK_OK : YGGSTACK_ERR_SOCKET;
+}
+
+yggstack_result yggstack_start_udp_forward(yggstack *stack, size_t index,
+                                           int *os_error_out)
+{
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    return ygg_udp_forward_start_one(stack->udp_forwards, index,
+                                     os_error_out) ?
+           YGGSTACK_OK : YGGSTACK_ERR_SOCKET;
+}
+
+yggstack_result yggstack_start_forwards(yggstack *stack,
+                                        yggstack_error *error)
+{
+    size_t i, count;
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    count = ygg_tcp_forward_count(stack->forwards);
+    for (i = 0; i < count; i++) {
+        if (yggstack_start_tcp_forward(stack, i, NULL) != YGGSTACK_OK) {
+            set_error(error, "forwards",
+                      "could not bind TCP forward listeners");
             return YGGSTACK_ERR_SOCKET;
         }
-        if (stack->nameserver_set)
-            ygg_socks5_server_set_nameserver(stack->socks5,
-                                             stack->nameserver_addr,
-                                             stack->nameserver_port);
+    }
+    count = ygg_udp_forward_count(stack->udp_forwards);
+    for (i = 0; i < count; i++) {
+        if (yggstack_start_udp_forward(stack, i, NULL) != YGGSTACK_OK) {
+            set_error(error, "udp_forwards",
+                      "could not bind UDP forward listeners");
+            return YGGSTACK_ERR_SOCKET;
+        }
+    }
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_start(yggstack *stack, yggstack_error *error)
+{
+    yggstack_result result;
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    result = yggstack_start_node(stack, error);
+    if (result != YGGSTACK_OK)
+        return result;
+    result = yggstack_start_multicast(stack, error);
+    if (result != YGGSTACK_OK)
+        return result;
+    result = yggstack_start_forwards(stack, error);
+    if (result != YGGSTACK_OK)
+        return result;
+    result = yggstack_start_socks(stack, NULL);
+    if (result != YGGSTACK_OK) {
+        set_error(error, "socks", "could not bind SOCKS5 listener");
+        return result;
     }
     stack->started = 1;
     return YGGSTACK_OK;
@@ -421,8 +500,6 @@ yggstack_result yggstack_stop(yggstack *stack)
 {
     if (stack == NULL)
         return YGGSTACK_ERR_ARGUMENT;
-    fprintf(stderr, "stop: teardown begin\n");
-    (void)fflush(stderr);
     if (stack->socks5 != NULL) {
         ygg_socks5_server_destroy(stack->socks5);
         stack->socks5 = NULL;
@@ -439,28 +516,18 @@ yggstack_result yggstack_stop(yggstack *stack)
         ygg_event_loop_destroy(stack->event_loop);
         stack->event_loop = NULL;
     }
-    fprintf(stderr, "stop: event_loop done\n");
-    (void)fflush(stderr);
     ygg_multicast_destroy(stack->multicast);
     stack->multicast = NULL;
-    fprintf(stderr, "stop: multicast done\n");
-    (void)fflush(stderr);
     if (stack->node != NULL)
         (void)ygg_node_stop(stack->node);
-    fprintf(stderr, "stop: node done\n");
-    (void)fflush(stderr);
     if (stack->tcp_stack != NULL) {
         ygg_tcp_stack_destroy(stack->tcp_stack);
         stack->tcp_stack = NULL;
     }
-    fprintf(stderr, "stop: tcp_stack done\n");
-    (void)fflush(stderr);
     if (stack->netif != NULL) {
         ygg_netif_destroy(stack->netif);
         stack->netif = NULL;
     }
-    fprintf(stderr, "stop: netif done\n");
-    (void)fflush(stderr);
     stack->started = 0;
     return YGGSTACK_OK;
 }

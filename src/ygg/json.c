@@ -28,6 +28,96 @@ static const char *skip_ws(const char *p, const char *end)
 static int scan_value(const char *p, const char *end, ygg_json_val *val,
                       const char **out_end, char *err, size_t errcap);
 
+/* Go encoding/json scanner quoteChar(). */
+static void go_quote_char(char *buf, size_t cap, unsigned char c)
+{
+    switch (c) {
+    case '\'': snprintf(buf, cap, "'\\''"); return;
+    case '"': snprintf(buf, cap, "'\"'"); return;
+    case '\n': snprintf(buf, cap, "'\\n'"); return;
+    case '\r': snprintf(buf, cap, "'\\r'"); return;
+    case '\t': snprintf(buf, cap, "'\\t'"); return;
+    default:
+        if (c >= 0x20 && c < 0x7f)
+            snprintf(buf, cap, "'%c'", c);
+        else
+            snprintf(buf, cap, "'\\x%02x'", c);
+        return;
+    }
+}
+
+static void set_err_char(char *err, size_t errcap, const char *context,
+                         unsigned char c)
+{
+    char qc[16], tmp[192];
+    go_quote_char(qc, sizeof qc, c);
+    snprintf(tmp, sizeof tmp, "invalid character %s %s", qc, context);
+    set_err(err, errcap, tmp, 0);
+}
+
+/* Go encoding/json scanner quoteString(): backquotes when possible,
+ * else strconv.Quote (byte-wise approximation for non-ASCII). */
+static void go_quote_string(char *buf, size_t cap, const char *s, size_t len)
+{
+    size_t i;
+    int can_backquote = 1;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '`' || c == '\r' || (c < 0x20 && c != '\t') || c >= 0x7f) {
+            can_backquote = 0;
+            break;
+        }
+    }
+    if (can_backquote) {
+        if (cap > len + 2) {
+            buf[0] = '`';
+            memcpy(buf + 1, s, len);
+            buf[len + 1] = '`';
+            buf[len + 2] = '\0';
+        } else if (cap > 0) {
+            buf[0] = '\0';
+        }
+        return;
+    }
+    {
+        size_t o = 0;
+        if (cap == 0)
+            return;
+        if (o + 1 < cap)
+            buf[o++] = '"';
+        for (i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)s[i];
+            char esc[8];
+            const char *rep = NULL;
+            switch (c) {
+            case '"': rep = "\\\""; break;
+            case '\\': rep = "\\\\"; break;
+            case '\n': rep = "\\n"; break;
+            case '\r': rep = "\\r"; break;
+            case '\t': rep = "\\t"; break;
+            default:
+                if (c >= 0x20 && c < 0x7f) {
+                    esc[0] = (char)c;
+                    esc[1] = '\0';
+                    rep = esc;
+                } else {
+                    snprintf(esc, sizeof esc, "\\x%02x", c);
+                    rep = esc;
+                }
+                break;
+            }
+            if (o + strlen(rep) + 1 < cap) {
+                size_t rl = strlen(rep);
+                memcpy(buf + o, rep, rl);
+                o += rl;
+            }
+        }
+        if (o + 1 < cap)
+            buf[o++] = '"';
+        buf[o] = '\0';
+    }
+}
+
 static int scan_string(const char *p, const char *end, ygg_json_val *val,
                        const char **out_end, char *err, size_t errcap)
 {
@@ -40,14 +130,11 @@ static int scan_string(const char *p, const char *end, ygg_json_val *val,
     while (p < end && *p != '"') {
         unsigned char c = (unsigned char)*p;
         if (c < 0x20) {
-            set_err(err, errcap,
-                    "invalid character '\\x%02x' in string literal", (char)0);
-            if (err && errcap)
-                snprintf(err, errcap,
-                         "invalid character '\\x%02x' in string literal", c);
+            set_err_char(err, errcap, "in string", c);
             return 0;
         }
         if (c == '\\') {
+            const char *esc_start = p;
             p++;
             if (p >= end)
                 goto truncated;
@@ -65,18 +152,27 @@ static int scan_string(const char *p, const char *end, ygg_json_val *val,
                     h = *p;
                     if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
                           (h >= 'A' && h <= 'F'))) {
-                        set_err(err, errcap,
-                                "invalid character '%c' in string escape code",
-                                h);
+                        char qs[64], tmp[128];
+                        size_t sl = (size_t)(end - esc_start);
+                        if (sl > 6)
+                            sl = 6;
+                        go_quote_string(qs, sizeof qs, esc_start, sl);
+                        snprintf(tmp, sizeof tmp,
+                                 "invalid escape sequence %s in string", qs);
+                        set_err(err, errcap, tmp, 0);
                         return 0;
                     }
                 }
                 break;
             }
-            default:
-                set_err(err, errcap, "invalid character '%c' in string escape code",
-                        *p);
+            default: {
+                char qs[64], tmp[128];
+                go_quote_string(qs, sizeof qs, esc_start, 2);
+                snprintf(tmp, sizeof tmp,
+                         "invalid escape sequence %s in string", qs);
+                set_err(err, errcap, tmp, 0);
                 return 0;
+            }
             }
             p++;
         } else {
@@ -134,9 +230,11 @@ static int scan_number(const char *p, const char *end, ygg_json_val *val,
     *out_end = p;
     return 1;
 bad:
-    set_err(err, errcap,
-            "invalid character '%c' looking for beginning of value",
-            (p < end ? *p : 0));
+    if (p >= end) {
+        set_err(err, errcap, "unexpected end of JSON input", 0);
+        return 0;
+    }
+    set_err_char(err, errcap, "in numeric literal", (unsigned char)*p);
     return 0;
 }
 
@@ -166,9 +264,9 @@ static int scan_container(const char *p, const char *end, ygg_json_val *val,
         if (open == '{') {
             if (expect_key) {
                 if (*p != '"') {
-                    set_err(err, errcap,
-                            "invalid character '%c' looking for beginning of object key string",
-                            *p);
+                    set_err_char(err, errcap,
+                                 "looking for beginning of object key string",
+                                 (unsigned char)*p);
                     return 0;
                 }
                 if (!scan_string(p, end, &item, &p, err, errcap))
@@ -177,8 +275,8 @@ static int scan_container(const char *p, const char *end, ygg_json_val *val,
                 if (p >= end)
                     goto truncated;
                 if (*p != ':') {
-                    set_err(err, errcap, "invalid character '%c' after object key",
-                            *p);
+                    set_err_char(err, errcap, "after object key",
+                                 (unsigned char)*p);
                     return 0;
                 }
                 p++;
@@ -199,8 +297,8 @@ static int scan_container(const char *p, const char *end, ygg_json_val *val,
                 p++;
                 break;
             }
-            set_err(err, errcap,
-                    "invalid character '%c' after property value in object", *p);
+            set_err_char(err, errcap, "after object key:value pair",
+                         (unsigned char)*p);
             return 0;
         } else {
             if (!scan_value(p, end, &item, &p, err, errcap))
@@ -216,8 +314,8 @@ static int scan_container(const char *p, const char *end, ygg_json_val *val,
                 p++;
                 break;
             }
-            set_err(err, errcap, "invalid character '%c' after array element",
-                    *p);
+            set_err_char(err, errcap, "after array element",
+                         (unsigned char)*p);
             return 0;
         }
     }
@@ -230,6 +328,35 @@ static int scan_container(const char *p, const char *end, ygg_json_val *val,
 truncated:
     set_err(err, errcap, "unexpected end of JSON input", 0);
     return 0;
+}
+
+static int scan_literal(const char *p, const char *end, const char *lit,
+                        size_t litlen, int type, int boolean,
+                        ygg_json_val *val, const char **out_end, char *err,
+                        size_t errcap)
+{
+    size_t i;
+    for (i = 1; i < litlen; i++) {
+        if (p + i >= end) {
+            set_err(err, errcap, "unexpected end of JSON input", 0);
+            return 0;
+        }
+        if (p[i] != lit[i]) {
+            char qc[16], tmp[160];
+            go_quote_char(qc, sizeof qc, (unsigned char)p[i]);
+            snprintf(tmp, sizeof tmp,
+                     "invalid character %s in literal %s (expecting '%c')",
+                     qc, lit, lit[i]);
+            set_err(err, errcap, tmp, 0);
+            return 0;
+        }
+    }
+    val->type = type;
+    val->start = p;
+    val->length = litlen;
+    val->boolean = boolean;
+    *out_end = p + litlen;
+    return 1;
 }
 
 static int scan_value(const char *p, const char *end, ygg_json_val *val,
@@ -247,42 +374,26 @@ static int scan_value(const char *p, const char *end, ygg_json_val *val,
     case '"':
         return scan_string(p, end, val, out_end, err, errcap);
     case 't':
-        if ((size_t)(end - p) >= 4 && memcmp(p, "true", 4) == 0) {
-            val->type = YGG_JSON_BOOL;
-            val->start = p;
-            val->length = 4;
-            val->boolean = 1;
-            *out_end = p + 4;
-            return 1;
-        }
-        break;
+        return scan_literal(p, end, "true", 4, YGG_JSON_BOOL, 1, val,
+                            out_end, err, errcap);
     case 'f':
-        if ((size_t)(end - p) >= 5 && memcmp(p, "false", 5) == 0) {
-            val->type = YGG_JSON_BOOL;
-            val->start = p;
-            val->length = 5;
-            val->boolean = 0;
-            *out_end = p + 5;
-            return 1;
-        }
-        break;
+        return scan_literal(p, end, "false", 5, YGG_JSON_BOOL, 0, val,
+                            out_end, err, errcap);
     case 'n':
-        if ((size_t)(end - p) >= 4 && memcmp(p, "null", 4) == 0) {
-            val->type = YGG_JSON_NULL;
-            val->start = p;
-            val->length = 4;
-            val->boolean = 0;
-            *out_end = p + 4;
-            return 1;
-        }
-        break;
+        return scan_literal(p, end, "null", 4, YGG_JSON_NULL, 0, val,
+                            out_end, err, errcap);
     default:
         if (*p == '-' || (*p >= '0' && *p <= '9'))
             return scan_number(p, end, val, out_end, err, errcap);
         break;
     }
-    set_err(err, errcap,
-            "invalid character '%c' looking for beginning of value", *p);
+    {
+        char qc[16], tmp[160];
+        go_quote_char(qc, sizeof qc, (unsigned char)*p);
+        snprintf(tmp, sizeof tmp,
+                 "invalid character %s looking for beginning of value", qc);
+        set_err(err, errcap, tmp, 0);
+    }
     return 0;
 }
 

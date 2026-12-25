@@ -557,6 +557,10 @@ int ctl_parse_flags(int argc, char **argv, ctl_opts *o,
             size_t nlen;
             if (a[1] == '-')
                 name = a + 2;
+            if (name[0] == '-' || name[0] == '=') {
+                snprintf(errmsg, errcap, "bad flag syntax: %s", a);
+                return 2;
+            }
             eq = strchr(name, '=');
             nlen = eq != NULL ? (size_t)(eq - name) : strlen(name);
             if (nlen >= sizeof namebuf)
@@ -593,8 +597,11 @@ int ctl_parse_flags(int argc, char **argv, ctl_opts *o,
                 o->endpoint = val;
             } else if (strcmp(namebuf, "h") == 0 || strcmp(namebuf, "help") == 0) {
                 /* Go flag pkg special case: -h/-help prints Usage and
-                 * exits 0 with no error line (flag.ExitOnError). */
+                 * exits 0 with no error line (flag.ExitOnError), and
+                 * stops parsing immediately (later flags ignored). */
                 o->help = 1;
+                o->args[o->nargs] = NULL;
+                return 0;
             } else {
                 snprintf(errmsg, errcap,
                          "flag provided but not defined: -%s", namebuf);
@@ -1178,6 +1185,23 @@ static int64_t resp_get_i64(const ygg_json_val *obj, const char *key,
     }
     return dflt;
 }
+static uint64_t resp_get_u64(const ygg_json_val *obj, const char *key,
+                            uint64_t dflt)
+{
+    ygg_json_val v;
+    if (obj != NULL && ygg_json_object_find(obj, key, &v)) {
+        if (v.type == YGG_JSON_NUMBER) {
+            char num[32];
+            size_t l = v.length < sizeof num - 1 ? v.length : sizeof num - 1;
+            memcpy(num, v.start, l);
+            num[l] = '\0';
+            return strtoull(num, NULL, 10);
+        }
+        if (v.type == YGG_JSON_BOOL)
+            return v.boolean ? 1 : 0;
+    }
+    return dflt;
+}
 static int resp_get_bool(const ygg_json_val *obj, const char *key, int dflt)
 {
     ygg_json_val v;
@@ -1333,8 +1357,8 @@ static void render_getself(const ygg_json_val *resp, const render_ctx *rc)
     resp_get_str(resp, "address", ipaddr, sizeof ipaddr);
     resp_get_str(resp, "subnet", subnet, sizeof subnet);
     resp_get_str(resp, "key", pub, sizeof pub);
-    snprintf(routing, sizeof routing, "%lld",
-             (long long)resp_get_i64(resp, "routing_entries", 0));
+    snprintf(routing, sizeof routing, "%llu",
+             (unsigned long long)resp_get_u64(resp, "routing_entries", 0));
     rows[0][0] = "Build name:";
     rows[0][1] = build_name;
     rows[1][0] = "Build version:";
@@ -1376,10 +1400,10 @@ static int peer_elem(const ygg_json_val *el, void *ud)
     int inbound = resp_get_bool(el, "inbound", 0);
     int64_t latency_ns = resp_get_i64(el, "latency", 0);
     double uptime_f = resp_get_double(el, "uptime", 0.0);
-    uint64_t rxb = (uint64_t)resp_get_i64(el, "bytes_recvd", 0);
-    uint64_t txb = (uint64_t)resp_get_i64(el, "bytes_sent", 0);
-    int64_t rxrate = resp_get_i64(el, "rate_recvd", 0);
-    int64_t txrate = resp_get_i64(el, "rate_sent", 0);
+    uint64_t rxb = resp_get_u64(el, "bytes_recvd", 0);
+    uint64_t txb = resp_get_u64(el, "bytes_sent", 0);
+    uint64_t rxrate = resp_get_u64(el, "rate_recvd", 0);
+    uint64_t txrate = resp_get_u64(el, "rate_sent", 0);
     int64_t lasterr_ns = resp_get_i64(el, "last_error_time", 0);
     int64_t rounded;
 
@@ -1421,10 +1445,10 @@ static int peer_elem(const ygg_json_val *el, void *ud)
         ctl_dataunit_string((uint64_t)txrate, du, sizeof du);
         snprintf(txr_s, sizeof txr_s, "%s/s", du);
     }
-    snprintf(pr_s, sizeof pr_s, "%lld",
-             (long long)resp_get_i64(el, "priority", 0));
-    snprintf(cost_s, sizeof cost_s, "%lld",
-             (long long)resp_get_i64(el, "cost", 0));
+    snprintf(pr_s, sizeof pr_s, "%llu",
+             (unsigned long long)resp_get_u64(el, "priority", 0));
+    snprintf(cost_s, sizeof cost_s, "%llu",
+             (unsigned long long)resp_get_u64(el, "cost", 0));
 
     sv_add(&a->uri, uris);
     sv_add(&a->state, state);
@@ -1506,7 +1530,7 @@ static int tree_elem(const ygg_json_val *el, void *ud)
     resp_get_str(el, "address", addr, sizeof addr);
     resp_get_str(el, "parent", parent, sizeof parent);
     snprintf(seq, sizeof seq, "%lld",
-             (long long)resp_get_i64(el, "sequence", 0));
+             (unsigned long long)resp_get_u64(el, "sequence", 0));
     sv_add(&a->key, key);
     sv_add(&a->addr, addr);
     sv_add(&a->parent, parent);
@@ -1557,7 +1581,7 @@ static int paths_elem(const ygg_json_val *el, void *ud)
     resp_get_str(el, "key", key, sizeof key);
     resp_get_str(el, "address", addr, sizeof addr);
     snprintf(seq, sizeof seq, "%lld",
-             (long long)resp_get_i64(el, "sequence", 0));
+             (unsigned long long)resp_get_u64(el, "sequence", 0));
     {
         ygg_json_val pv;
         uint64_t vals[64];
@@ -1582,6 +1606,8 @@ static int paths_elem(const ygg_json_val *el, void *ud)
                     memcpy(nb, num.start, l);
                     nb[l] = '\0';
                     vals[n++] = strtoull(nb, NULL, 10);
+                } else if (num.type == YGG_JSON_NULL) {
+                    vals[n++] = 0;
                 }
                 off += consumed;
                 while (off + 1 < pv.length &&
@@ -1646,10 +1672,10 @@ static int sessions_elem(const ygg_json_val *el, void *ud)
     ctl_duration_string(usec * 1000000000ll, uptime_s, sizeof uptime_s);
     {
         char du[64];
-        ctl_dataunit_string((uint64_t)resp_get_i64(el, "bytes_recvd", 0), du,
+        ctl_dataunit_string(resp_get_u64(el, "bytes_recvd", 0), du,
                             sizeof du);
         snprintf(rx_s, sizeof rx_s, "%s", du);
-        ctl_dataunit_string((uint64_t)resp_get_i64(el, "bytes_sent", 0), du,
+        ctl_dataunit_string(resp_get_u64(el, "bytes_sent", 0), du,
                             sizeof du);
         snprintf(tx_s, sizeof tx_s, "%s", du);
     }
@@ -1780,8 +1806,8 @@ static void render_gettun(const ygg_json_val *resp, const render_ctx *rc)
             const char *row1[2];
             const char *row2[2];
             resp_get_str(resp, "name", name, sizeof name);
-            snprintf(mtu, sizeof mtu, "%lld",
-                     (long long)resp_get_i64(resp, "mtu", 0));
+            snprintf(mtu, sizeof mtu, "%llu",
+                     (long long)resp_get_u64(resp, "mtu", 0));
             row1[0] = "Interface name:";
             row1[1] = name;
             row2[0] = "Interface MTU:";
@@ -2048,6 +2074,482 @@ static void lower_copy(const char *s, char *out, size_t cap)
     out[i] = '\0';
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Go encoding/json unmarshal type validation for admin envelopes and */
+/* typed command responses (error texts mirror the Go decoder).       */
+
+typedef enum {
+    JF_RAW,
+    JF_STRING,
+    JF_BOOL,
+    JF_UINT64,
+    JF_INT64,
+    JF_FLOAT64,
+    JF_SLICE_STRING,
+    JF_SLICE_UINT64,
+    JF_SLICE_STRUCT,
+    JF_STRUCT
+} jf_kind;
+
+typedef struct jf_schema jf_schema;
+
+typedef struct {
+    const char *name;        /* json field name */
+    jf_kind kind;
+    const char *type_name;   /* Go type name for errors */
+    const char *elem_name;   /* element Go type name (slices) */
+    const jf_schema *sub;    /* element/struct schema */
+} jf_field;
+
+struct jf_schema {
+    const jf_field *fields;
+    int nfields;
+};
+
+typedef struct {
+    const char *top_name; /* outermost struct type name ("" for envelope) */
+    char path[256];
+    char err[512];
+} jf_ctx;
+
+static const char *jf_kind_word(const ygg_json_val *v)
+{
+    switch (v->type) {
+    case YGG_JSON_OBJECT: return "object";
+    case YGG_JSON_ARRAY: return "array";
+    case YGG_JSON_STRING: return "string";
+    case YGG_JSON_NUMBER: return "number";
+    case YGG_JSON_BOOL: return "bool";
+    default: return "null";
+    }
+}
+
+static void jf_num_literal(const ygg_json_val *v, char *buf, size_t cap)
+{
+    size_t n = v->length;
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(buf, v->start, n);
+    buf[n] = '\0';
+}
+
+static int jf_field_error(jf_ctx *ctx, const char *value_desc,
+                          const char *type_name)
+{
+    snprintf(ctx->err, sizeof ctx->err,
+             "json: cannot unmarshal %s into Go struct field %s%s of type %s",
+             value_desc, ctx->top_name, ctx->path, type_name);
+    return 0;
+}
+
+static int jf_elem_error(jf_ctx *ctx, const char *value_desc,
+                         const char *type_name)
+{
+    if (ctx->path[0] == '\0')
+        snprintf(ctx->err, sizeof ctx->err,
+                 "json: cannot unmarshal %s into Go value of type %s",
+                 value_desc, type_name);
+    else
+        snprintf(ctx->err, sizeof ctx->err,
+                 "json: cannot unmarshal %s into %s%s of type %s",
+                 value_desc, ctx->top_name, ctx->path, type_name);
+    return 0;
+}
+
+/* path is the field path WITHOUT the segment being validated; field
+ * errors append nothing (path already includes the field), element
+ * errors are reported at the element's own path. */
+static int jf_validate(const ygg_json_val *v, const jf_field *f, jf_ctx *ctx,
+                       int is_field);
+
+static int jf_validate_struct(const ygg_json_val *v, const jf_schema *schema,
+                              jf_ctx *ctx)
+{
+    size_t idx;
+    for (idx = 0;; idx++) {
+        ygg_json_member m;
+        char key[128];
+        const jf_field *f = NULL;
+        int exact = 0, i;
+        size_t saved_path_len;
+        if (!ygg_json_object_member(v, idx, &m))
+            break;
+        if (!ygg_json_string_decode(&m.key, key, sizeof key))
+            continue;
+        for (i = 0; i < schema->nfields; i++)
+            if (strcmp(key, schema->fields[i].name) == 0) {
+                f = &schema->fields[i];
+                exact = 1;
+                break;
+            }
+        if (!exact)
+            for (i = 0; i < schema->nfields; i++)
+                if (strcasecmp(key, schema->fields[i].name) == 0) {
+                    f = &schema->fields[i];
+                    break;
+                }
+        if (f == NULL)
+            continue;
+        saved_path_len = strlen(ctx->path);
+        {
+            size_t pl = saved_path_len;
+            if (pl + 1 + strlen(key) < sizeof ctx->path) {
+                ctx->path[pl] = '.';
+                strcpy(ctx->path + pl + 1, key);
+            }
+        }
+        if (!jf_validate(&m.value, f, ctx, 1))
+            return 0;
+        ctx->path[saved_path_len] = '\0';
+    }
+    return 1;
+}
+
+static int jf_check_uint(const ygg_json_val *v, int is_signed)
+{
+    char lit[64];
+    const char *s;
+    unsigned long long limit =
+        is_signed ? 9223372036854775807ULL : 18446744073709551615ULL;
+    unsigned long long acc = 0;
+    jf_num_literal(v, lit, sizeof lit);
+    s = lit;
+    if (is_signed && *s == '-') {
+        /* magnitude limit for INT64_MIN */
+        limit = 9223372036854775808ULL;
+        s++;
+    }
+    if (*s == '\0')
+        return 0;
+    for (; *s != '\0'; s++) {
+        unsigned int digit;
+        if (*s < '0' || *s > '9')
+            return 0;
+        digit = (unsigned int)(*s - '0');
+        if (acc > (limit - digit) / 10ULL)
+            return 0;
+        acc = acc * 10ULL + digit;
+    }
+    return 1;
+}
+
+static int jf_validate(const ygg_json_val *v, const jf_field *f, jf_ctx *ctx,
+                       int is_field)
+{
+    char lit[80];
+    if (v->type == YGG_JSON_NULL || f->kind == JF_RAW)
+        return 1;
+    switch (f->kind) {
+    case JF_STRING:
+        if (v->type != YGG_JSON_STRING)
+            return is_field ? jf_field_error(ctx, jf_kind_word(v), f->type_name)
+                            : jf_elem_error(ctx, jf_kind_word(v), f->type_name);
+        return 1;
+    case JF_BOOL:
+        if (v->type != YGG_JSON_BOOL)
+            return is_field ? jf_field_error(ctx, jf_kind_word(v), f->type_name)
+                            : jf_elem_error(ctx, jf_kind_word(v), f->type_name);
+        return 1;
+    case JF_FLOAT64:
+        if (v->type != YGG_JSON_NUMBER)
+            return is_field ? jf_field_error(ctx, jf_kind_word(v), f->type_name)
+                            : jf_elem_error(ctx, jf_kind_word(v), f->type_name);
+        {
+            char lit2[80];
+            char *endp = NULL;
+            double dv;
+            jf_num_literal(v, lit2, sizeof lit2);
+            errno = 0;
+            dv = strtod(lit2, &endp);
+            (void)dv;
+            if (endp == lit2 || *endp != '\0' ||
+                (errno == ERANGE && (dv != 0.0 && dv == dv * 2))) {
+                char desc[96];
+                snprintf(desc, sizeof desc, "number %s", lit2);
+                return is_field ? jf_field_error(ctx, desc, f->type_name)
+                                : jf_elem_error(ctx, desc, f->type_name);
+            }
+        }
+        return 1;
+    case JF_UINT64:
+    case JF_INT64:
+        if (v->type != YGG_JSON_NUMBER)
+            return is_field ? jf_field_error(ctx, jf_kind_word(v), f->type_name)
+                            : jf_elem_error(ctx, jf_kind_word(v), f->type_name);
+        if (!jf_check_uint(v, f->kind == JF_INT64)) {
+            char desc[96];
+            jf_num_literal(v, lit, sizeof lit);
+            snprintf(desc, sizeof desc, "number %s", lit);
+            return is_field ? jf_field_error(ctx, desc, f->type_name)
+                            : jf_elem_error(ctx, desc, f->type_name);
+        }
+        return 1;
+    case JF_SLICE_STRING:
+    case JF_SLICE_UINT64:
+    case JF_SLICE_STRUCT: {
+        size_t off, index = 0;
+        jf_field elem;
+        if (v->type != YGG_JSON_ARRAY)
+            return is_field ? jf_field_error(ctx, jf_kind_word(v), f->type_name)
+                            : jf_elem_error(ctx, jf_kind_word(v), f->type_name);
+        if (v->length < 2)
+            return 1;
+        memset(&elem, 0, sizeof elem);
+        if (f->kind == JF_SLICE_STRING) {
+            elem.kind = JF_STRING;
+            elem.type_name = "string";
+        } else if (f->kind == JF_SLICE_UINT64) {
+            elem.kind = JF_UINT64;
+            elem.type_name = "uint64";
+        } else {
+            elem.kind = JF_STRUCT;
+            elem.type_name = f->elem_name;
+            elem.sub = f->sub;
+        }
+        off = 1;
+        while (off + 1 < v->length) {
+            ygg_json_val el;
+            size_t consumed = 0, saved_path_len = strlen(ctx->path);
+            char jerr[32];
+            if (!ygg_json_scan(v->start + off, v->length - off, &el,
+                               &consumed, jerr, sizeof jerr))
+                break;
+            {
+                char seg[24];
+                snprintf(seg, sizeof seg, ".%zu", index);
+                if (saved_path_len + strlen(seg) < sizeof ctx->path)
+                    strcpy(ctx->path + saved_path_len, seg);
+            }
+            if (!jf_validate(&el, &elem, ctx, 0))
+                return 0;
+            ctx->path[saved_path_len] = '\0';
+            index++;
+            off += consumed;
+            while (off + 1 < v->length &&
+                   (v->start[off] == ',' || v->start[off] == ' ' ||
+                    v->start[off] == '\t' || v->start[off] == '\n' ||
+                    v->start[off] == '\r'))
+                off++;
+        }
+        return 1;
+    }
+    case JF_STRUCT:
+        if (v->type != YGG_JSON_OBJECT)
+            return is_field ? jf_field_error(ctx, jf_kind_word(v), f->type_name)
+                            : jf_elem_error(ctx, jf_kind_word(v), f->type_name);
+        return jf_validate_struct(v, f->sub, ctx);
+    default:
+        return 1;
+    }
+}
+
+static const jf_field jf_getself_fields[] = {
+    {"build_name", JF_STRING, "string", NULL, NULL},
+    {"build_version", JF_STRING, "string", NULL, NULL},
+    {"key", JF_STRING, "string", NULL, NULL},
+    {"address", JF_STRING, "string", NULL, NULL},
+    {"routing_entries", JF_UINT64, "uint64", NULL, NULL},
+    {"subnet", JF_STRING, "string", NULL, NULL},
+};
+static const jf_field jf_listentry_fields[] = {
+    {"command", JF_STRING, "string", NULL, NULL},
+    {"description", JF_STRING, "string", NULL, NULL},
+    {"fields", JF_SLICE_STRING, "[]string", "string", NULL},
+};
+static const jf_schema jf_listentry_schema = {jf_listentry_fields, 3};
+static const jf_field jf_list_fields[] = {
+    {"list", JF_SLICE_STRUCT, "[]admin.ListEntry", "admin.ListEntry",
+     &jf_listentry_schema},
+};
+static const jf_field jf_peerentry_fields[] = {
+    {"remote", JF_STRING, "string", NULL, NULL},
+    {"up", JF_BOOL, "bool", NULL, NULL},
+    {"inbound", JF_BOOL, "bool", NULL, NULL},
+    {"address", JF_STRING, "string", NULL, NULL},
+    {"key", JF_STRING, "string", NULL, NULL},
+    {"port", JF_UINT64, "uint64", NULL, NULL},
+    {"priority", JF_UINT64, "uint64", NULL, NULL},
+    {"cost", JF_UINT64, "uint64", NULL, NULL},
+    {"bytes_recvd", JF_UINT64, "admin.DataUnit", NULL, NULL},
+    {"bytes_sent", JF_UINT64, "admin.DataUnit", NULL, NULL},
+    {"rate_recvd", JF_UINT64, "admin.DataUnit", NULL, NULL},
+    {"rate_sent", JF_UINT64, "admin.DataUnit", NULL, NULL},
+    {"uptime", JF_FLOAT64, "float64", NULL, NULL},
+    {"latency", JF_INT64, "time.Duration", NULL, NULL},
+    {"last_error_time", JF_INT64, "time.Duration", NULL, NULL},
+    {"last_error", JF_STRING, "string", NULL, NULL},
+};
+static const jf_schema jf_peerentry_schema = {jf_peerentry_fields, 16};
+static const jf_field jf_getpeers_fields[] = {
+    {"peers", JF_SLICE_STRUCT, "[]admin.PeerEntry", "admin.PeerEntry",
+     &jf_peerentry_schema},
+};
+static const jf_field jf_treeentry_fields[] = {
+    {"address", JF_STRING, "string", NULL, NULL},
+    {"key", JF_STRING, "string", NULL, NULL},
+    {"parent", JF_STRING, "string", NULL, NULL},
+    {"sequence", JF_UINT64, "uint64", NULL, NULL},
+};
+static const jf_schema jf_treeentry_schema = {jf_treeentry_fields, 4};
+static const jf_field jf_gettree_fields[] = {
+    {"tree", JF_SLICE_STRUCT, "[]admin.TreeEntry", "admin.TreeEntry",
+     &jf_treeentry_schema},
+};
+static const jf_field jf_pathentry_fields[] = {
+    {"address", JF_STRING, "string", NULL, NULL},
+    {"key", JF_STRING, "string", NULL, NULL},
+    {"path", JF_SLICE_UINT64, "[]uint64", "uint64", NULL},
+    {"sequence", JF_UINT64, "uint64", NULL, NULL},
+};
+static const jf_schema jf_pathentry_schema = {jf_pathentry_fields, 4};
+static const jf_field jf_getpaths_fields[] = {
+    {"paths", JF_SLICE_STRUCT, "[]admin.PathEntry", "admin.PathEntry",
+     &jf_pathentry_schema},
+};
+static const jf_field jf_sessionentry_fields[] = {
+    {"address", JF_STRING, "string", NULL, NULL},
+    {"key", JF_STRING, "string", NULL, NULL},
+    {"bytes_recvd", JF_UINT64, "admin.DataUnit", NULL, NULL},
+    {"bytes_sent", JF_UINT64, "admin.DataUnit", NULL, NULL},
+    {"uptime", JF_FLOAT64, "float64", NULL, NULL},
+};
+static const jf_schema jf_sessionentry_schema = {jf_sessionentry_fields, 5};
+static const jf_field jf_getsessions_fields[] = {
+    {"sessions", JF_SLICE_STRUCT, "[]admin.SessionEntry",
+     "admin.SessionEntry", &jf_sessionentry_schema},
+};
+static const jf_field jf_mcaststate_fields[] = {
+    {"name", JF_STRING, "string", NULL, NULL},
+    {"address", JF_STRING, "string", NULL, NULL},
+    {"beacon", JF_BOOL, "bool", NULL, NULL},
+    {"listen", JF_BOOL, "bool", NULL, NULL},
+    {"password", JF_BOOL, "bool", NULL, NULL},
+};
+static const jf_schema jf_mcaststate_schema = {jf_mcaststate_fields, 5};
+static const jf_field jf_getmcast_fields[] = {
+    {"multicast_interfaces", JF_SLICE_STRUCT,
+     "[]multicast.MulticastInterfaceState",
+     "multicast.MulticastInterfaceState", &jf_mcaststate_schema},
+};
+static const jf_field jf_gettun_fields[] = {
+    {"enabled", JF_BOOL, "bool", NULL, NULL},
+    {"name", JF_STRING, "string", NULL, NULL},
+    {"mtu", JF_UINT64, "uint64", NULL, NULL},
+};
+static const jf_field jf_request_fields[] = {
+    {"request", JF_STRING, "string", NULL, NULL},
+    {"arguments", JF_RAW, "json.RawMessage", NULL, NULL},
+};
+static const jf_schema jf_request_schema = {jf_request_fields, 2};
+static const jf_field jf_envelope_fields[] = {
+    {"status", JF_STRING, "string", NULL, NULL},
+    {"error", JF_STRING, "string", NULL, NULL},
+    {"request", JF_STRUCT, "admin.AdminSocketRequest", NULL,
+     &jf_request_schema},
+    {"response", JF_RAW, "json.RawMessage", NULL, NULL},
+};
+static const jf_schema jf_envelope_schema = {jf_envelope_fields, 4};
+static const jf_schema jf_getself_schema = {jf_getself_fields, 6};
+static const jf_schema jf_list_schema = {jf_list_fields, 1};
+static const jf_schema jf_getpeers_schema = {jf_getpeers_fields, 1};
+static const jf_schema jf_gettree_schema = {jf_gettree_fields, 1};
+static const jf_schema jf_getpaths_schema = {jf_getpaths_fields, 1};
+static const jf_schema jf_getsessions_schema = {jf_getsessions_fields, 1};
+static const jf_schema jf_getmcast_schema = {jf_getmcast_fields, 1};
+static const jf_schema jf_gettun_schema = {jf_gettun_fields, 3};
+
+typedef struct {
+    const char *cmd;
+    const char *top_name;
+    const char *full_type;
+    const jf_schema *schema; /* NULL = map (getnodeinfo) */
+} jf_resp_type;
+
+static const jf_resp_type jf_resp_types[] = {
+    {"list", "ListResponse", "admin.ListResponse", &jf_list_schema},
+    {"getself", "GetSelfResponse", "admin.GetSelfResponse", &jf_getself_schema},
+    {"getpeers", "GetPeersResponse", "admin.GetPeersResponse",
+     &jf_getpeers_schema},
+    {"gettree", "GetTreeResponse", "admin.GetTreeResponse", &jf_gettree_schema},
+    {"getpaths", "GetPathsResponse", "admin.GetPathsResponse",
+     &jf_getpaths_schema},
+    {"getsessions", "GetSessionsResponse", "admin.GetSessionsResponse",
+     &jf_getsessions_schema},
+    {"getnodeinfo", "GetNodeInfoResponse", "core.GetNodeInfoResponse", NULL},
+    {"getmulticastinterfaces", "GetMulticastInterfacesResponse",
+     "multicast.GetMulticastInterfacesResponse", &jf_getmcast_schema},
+    {"gettun", "GetTUNResponse", "tun.GetTUNResponse", &jf_gettun_schema},
+};
+
+/* returns 1 ok, 0 with err filled; -1 when cmd is not a typed command */
+static int ctl_validate_envelope(const ygg_json_val *env, char *err,
+                                 size_t errcap)
+{
+    jf_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.top_name = "";
+    if (!jf_validate_struct(env, &jf_envelope_schema, &ctx)) {
+        snprintf(err, errcap, "%s", ctx.err);
+        return 0;
+    }
+    return 1;
+}
+
+static int ctl_validate_response(const char *lcmd, const ygg_json_val *resp,
+                                 char *err, size_t errcap)
+{
+    const jf_resp_type *t = NULL;
+    size_t i;
+    jf_ctx ctx;
+    for (i = 0; i < sizeof jf_resp_types / sizeof jf_resp_types[0]; i++)
+        if (strcmp(lcmd, jf_resp_types[i].cmd) == 0) {
+            t = &jf_resp_types[i];
+            break;
+        }
+    if (t == NULL)
+        return -1;
+    if (resp->type == YGG_JSON_NULL)
+        return 1;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.top_name = t->top_name;
+    if (resp->type != YGG_JSON_OBJECT) {
+        snprintf(err, errcap,
+                 "json: cannot unmarshal %s into Go value of type %s",
+                 jf_kind_word(resp), t->full_type);
+        return 0;
+    }
+    if (t->schema == NULL)
+        return 1; /* map[string]json.RawMessage */
+    if (!jf_validate_struct(resp, t->schema, &ctx)) {
+        snprintf(err, errcap, "%s", ctx.err);
+        return 0;
+    }
+    return 1;
+}
+
+/* Go json field matching for the envelope: case-insensitive, last
+ * duplicate wins. */
+static int ctl_find_ci(const ygg_json_val *obj, const char *key,
+                       ygg_json_val *out)
+{
+    size_t idx;
+    int found = 0;
+    for (idx = 0;; idx++) {
+        ygg_json_member m;
+        char kbuf[128];
+        if (!ygg_json_object_member(obj, idx, &m))
+            break;
+        if (!ygg_json_string_decode(&m.key, kbuf, sizeof kbuf))
+            continue;
+        if (strcasecmp(kbuf, key) == 0) {
+            *out = m.value;
+            found = 1;
+        }
+    }
+    return found;
+}
+
 int ctl_run(int argc, char **argv, FILE *out, FILE *err)
 {
     ctl_opts o;
@@ -2184,19 +2686,33 @@ int ctl_run(int argc, char **argv, FILE *out, FILE *err)
     vresp.type = YGG_JSON_NULL;
     vresp.start = "null";
     vresp.length = 4;
-    if (env.type != YGG_JSON_OBJECT) {
+    if (env.type == YGG_JSON_NULL) {
+        /* Go: Decode(&recv) with a null value leaves recv nil; the
+         * recv.Status access panics (recovered as a Fatal error). */
         snprintf(panicmsg, sizeof panicmsg,
-                 "json: cannot unmarshal into Go value of type admin.AdminSocketResponse");
+                 "runtime error: invalid memory address or nil pointer dereference");
         goto do_panic;
     }
-    if (ygg_json_object_find(&env, "status", &vstatus) &&
+    if (env.type != YGG_JSON_OBJECT) {
+        snprintf(panicmsg, sizeof panicmsg,
+                 "json: cannot unmarshal %s into Go value of type admin.AdminSocketResponse",
+                 env.type == YGG_JSON_BOOL   ? "bool"
+                 : env.type == YGG_JSON_NUMBER ? "number"
+                 : env.type == YGG_JSON_STRING ? "string"
+                 : env.type == YGG_JSON_ARRAY  ? "array"
+                                               : "object");
+        goto do_panic;
+    }
+    if (!ctl_validate_envelope(&env, panicmsg, sizeof panicmsg))
+        goto do_panic;
+    if (ctl_find_ci(&env, "status", &vstatus) &&
         vstatus.type == YGG_JSON_STRING)
         ygg_json_string_decode(&vstatus, status, sizeof status);
-    if (ygg_json_object_find(&env, "response", &vresp))
+    if (ctl_find_ci(&env, "response", &vresp))
         vresp_present = 1;
     if (strcmp(status, "error") == 0) {
         char etext[512] = "";
-        if (ygg_json_object_find(&env, "error", &verr) &&
+        if (ctl_find_ci(&env, "error", &verr) &&
             verr.type == YGG_JSON_STRING)
             ygg_json_string_decode(&verr, etext, sizeof etext);
         if (etext[0] != '\0')
@@ -2221,6 +2737,20 @@ int ctl_run(int argc, char **argv, FILE *out, FILE *err)
     rctx.out = out;
     rctx.borders = o.borders;
     lower_copy(command, lcmd, sizeof lcmd);
+    {
+        char verr[640];
+        int vr = ctl_validate_response(lcmd, &vresp, verr, sizeof verr);
+        if (vr == 0) {
+            snprintf(panicmsg, sizeof panicmsg, "%s", verr);
+            goto do_panic;
+        }
+        if (vr > 0 && !vresp_present) {
+            /* Go: json.Unmarshal(nil RawMessage) for typed commands */
+            snprintf(panicmsg, sizeof panicmsg,
+                     "unexpected end of JSON input");
+            goto do_panic;
+        }
+    }
     if (strcmp(lcmd, "list") == 0) {
         render_list(&vresp, &rctx);
     } else if (strcmp(lcmd, "getself") == 0) {

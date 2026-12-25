@@ -21,6 +21,8 @@
 #include "ironwood/iw_session.h"
 
 #include <signal.h>
+#include <stdarg.h>
+#include <errno.h>
 #include <ctype.h>
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -91,6 +93,8 @@ typedef struct node_listener {
     ygg_unix_listener *unix_l; /* kind 2 */
     char unix_path[128];
     ygg_quic_listener *quic;   /* kind 3 */
+    char *uri;                 /* raw configured URI (owned) */
+    char link_err[160];        /* kind -2: Go link-layer rejection text */
 } node_listener;
 
 typedef enum worker_kind {
@@ -220,6 +224,9 @@ struct ygg_node {
     int tun_configured;
     int tun_local_delivery; /* 1 = TCP/UDP to own address goes to the OS */
     int tun_disabled;       /* 1 = never bring up TUN/TAP (yggstack) */
+    int tun_deferred;       /* 1 = TUN started via ygg_node_start_tun */
+    ygg_node_log_fn log_fn;
+    void *log_context;
     unsigned tun_diag_rx;
     unsigned tun_diag_inject;
     unsigned tun_diag_send;
@@ -232,6 +239,176 @@ static void set_error(ygg_node_error *error, const char *field,
         return;
     snprintf(error->field, sizeof error->field, "%s", field);
     snprintf(error->message, sizeof error->message, "%s", message);
+}
+
+/* ---- Go-flavoured startup logging helpers ---- */
+
+static void node_log(ygg_node *node, int level, int deferred,
+                     const char *fmt, ...)
+{
+    char buf[640];
+    va_list ap;
+    if (node == NULL || node->log_fn == NULL)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    node->log_fn(node->log_context, level, deferred, buf);
+}
+
+/* Go syscall errno text for the common listen() failures. */
+static void go_errno_text(int e, char *buf, size_t cap)
+{
+    const char *s = NULL;
+    switch (e) {
+    case EACCES: s = "permission denied"; break;
+    case EPERM: s = "operation not permitted"; break;
+    case EADDRINUSE: s = "address already in use"; break;
+    case EADDRNOTAVAIL: s = "cannot assign requested address"; break;
+    case EINVAL: s = "invalid argument"; break;
+    case ENOENT: s = "no such file or directory"; break;
+    case EISDIR: s = "is a directory"; break;
+    case ENOTDIR: s = "not a directory"; break;
+    case ELOOP: s = "too many levels of symbolic links"; break;
+    case ENAMETOOLONG: s = "file name too long"; break;
+    case EMFILE: s = "too many open files"; break;
+    case ENFILE: s = "too many open files in system"; break;
+    case EAFNOSUPPORT: s = "address family not supported by protocol"; break;
+    case EBADF: s = "bad file descriptor"; break;
+    default: break;
+    }
+    if (s == NULL) {
+        char tmp[128];
+        const char *e2 = strerror(e != 0 ? e : EINVAL);
+        size_t i;
+        for (i = 0; i + 1 < sizeof tmp && e2[i] != '\0'; i++)
+            tmp[i] = (char)tolower((unsigned char)e2[i]);
+        tmp[i] = '\0';
+        snprintf(buf, cap, "%s", tmp);
+        return;
+    }
+    snprintf(buf, cap, "%s", s);
+}
+
+static int capture_os_error(void)
+{
+#ifdef _WIN32
+    int wsa = WSAGetLastError();
+    switch (wsa) {
+    case WSAEACCES: return EACCES;
+    case WSAEADDRINUSE: return EADDRINUSE;
+    case WSAEADDRNOTAVAIL: return EADDRNOTAVAIL;
+    case WSAEINVAL: return EINVAL;
+    case WSAEAFNOSUPPORT: return EAFNOSUPPORT;
+    case WSAEMFILE: return EMFILE;
+#ifdef WSAENFILE
+    case WSAENFILE: return ENFILE;
+#endif
+    default: return errno;
+    }
+#else
+    return errno;
+#endif
+}
+
+/* Extract the numeric port text from a listen URI's authority. Returns
+ * 1 with text_out/value_out filled when a digit-only port is present. */
+static int listener_port_value(const char *uri, char *text_out,
+                               size_t textcap, unsigned long *value_out)
+{
+    const char *p = strstr(uri, "://");
+    const char *aend;
+    const char *colon = NULL;
+    const char *q;
+    const char *at = NULL;
+    if (p != NULL) {
+        p += 3;
+    } else {
+        p = strchr(uri, ':');
+        if (p == NULL)
+            return 0;
+        p++;
+    }
+    for (q = p; *q != '\0' && *q != '/' && *q != '?' && *q != '#'; q++)
+        if (*q == '@')
+            at = q;
+    if (at != NULL)
+        p = at + 1;
+    aend = p;
+    while (*aend != '\0' && *aend != '/' && *aend != '?' && *aend != '#')
+        aend++;
+    if (p < aend && *p == '[') {
+        const char *cb = memchr(p, ']', (size_t)(aend - p));
+        if (cb == NULL)
+            return 0;
+        if (cb + 1 < aend && cb[1] == ':')
+            colon = cb + 1;
+    } else {
+        for (q = p; q < aend; q++) {
+            if (*q == ':') {
+                colon = q;
+                break;
+            }
+        }
+    }
+    if (colon == NULL)
+        return 0;
+    {
+        size_t plen = (size_t)(aend - (colon + 1));
+        size_t i;
+        unsigned long v = 0;
+        if (plen == 0 || plen >= textcap)
+            return 0;
+        for (i = 0; i < plen; i++) {
+            if (!isdigit((unsigned char)colon[1 + i]))
+                return 0;
+            v = v * 10ul + (unsigned long)(colon[1 + i] - '0');
+            if (v > 100000000ul)
+                v = 100000000ul;
+        }
+        memcpy(text_out, colon + 1, plen);
+        text_out[plen] = '\0';
+        *value_out = v;
+        return 1;
+    }
+}
+
+/* Go net.TCPAddr/UDPAddr String() for a listener endpoint. */
+static void format_endpoint_addr(const peer_endpoint *endpoint,
+                                 int for_started, char *buf, size_t cap)
+{
+    if (endpoint->family == 6) {
+        char ip[46];
+        ygg_addr_format(endpoint->ipv6_addr, ip);
+        snprintf(buf, cap, "[%s]:%u", ip, (unsigned)endpoint->port);
+    } else if (endpoint->family == 4) {
+        snprintf(buf, cap, "%u.%u.%u.%u:%u",
+                 (unsigned)(endpoint->ipv4_host_order >> 24),
+                 (unsigned)(endpoint->ipv4_host_order >> 16) & 0xffu,
+                 (unsigned)(endpoint->ipv4_host_order >> 8) & 0xffu,
+                 (unsigned)endpoint->ipv4_host_order & 0xffu,
+                 (unsigned)endpoint->port);
+    } else if (for_started) {
+        snprintf(buf, cap, "[::]:%u", (unsigned)endpoint->port);
+    } else {
+        snprintf(buf, cap, ":%u", (unsigned)endpoint->port);
+    }
+}
+
+/* Go-config AllowedPublicKeys acceptance: encoding/hex rules (any even
+ * length, any byte count; copy truncates / zero-pads to 32 bytes, like
+ * Go's copy(pk[:], b) pattern). */
+static int decode_allowed_key(const char *hex, iw_pubkey *key)
+{
+    uint8_t buf[32];
+    size_t len = 0;
+    char err[128];
+    memset(buf, 0, sizeof buf);
+    if (!ygg_config_hex_decode_go(hex, buf, sizeof buf, &len, err,
+                                  sizeof err))
+        return 0;
+    memcpy(key->b, buf, sizeof buf);
+    return 1;
 }
 
 static int hex_nibble(char c)
@@ -1024,7 +1201,6 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
     int has_port = 0;
     uint16_t port = 0;
     uri_parse_result pr;
-    const char *scheme_error = NULL;
     char userinfo[192];
     (void)allow_zero;
 
@@ -1032,12 +1208,64 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
         return URI_ERR_LINK;
     err[0] = '\0';
     scheme_len = uri_get_scheme(text, scheme, sizeof scheme);
-    if (scheme_len == 0) {
-        snprintf(err, errcap, "missing protocol scheme");
-        return URI_ERR_PARSE;
-    }
     memset(endpoint_out, 0, sizeof *endpoint_out);
     endpoint_out->max_backoff_ms = NODE_DEFAULT_MAX_BACKOFF_MS;
+    if (scheme_len == 0) {
+        /* Go url.Parse: a leading ':' is "missing protocol scheme"; a
+         * colon in the first path segment is an error; anything else is
+         * a path-only URL whose empty scheme links.add rejects. */
+        const char *colon = strchr(text, ':');
+        const char *slash = strchr(text, '/');
+        if (text[0] == ':') {
+            snprintf(err, errcap, "missing protocol scheme");
+            return URI_ERR_PARSE;
+        }
+        if (colon != NULL && (slash == NULL || colon < slash)) {
+            snprintf(err, errcap,
+                     "first path segment in URL cannot contain colon \"%.*s\"",
+                     (int)(colon - text), text);
+            return URI_ERR_PARSE;
+        }
+        pr = uri_check_escapes(text, err, errcap);
+        if (pr != URI_OK)
+            return pr;
+        snprintf(err, errcap, "link schema unknown");
+        return URI_ERR_LINK;
+    }
+    /* Go url.Parse validates percent-escapes before links.add runs. */
+    pr = uri_check_escapes(text, err, errcap);
+    if (pr != URI_OK)
+        return pr;
+    if (ascii_strcmp_public(scheme, "tcp") != 0 &&
+        ascii_strcmp_public(scheme, "tls") != 0 &&
+        ascii_strcmp_public(scheme, "unix") != 0 &&
+        ascii_strcmp_public(scheme, "socks") != 0 &&
+        ascii_strcmp_public(scheme, "sockstls") != 0 &&
+        ascii_strcmp_public(scheme, "ws") != 0 &&
+        ascii_strcmp_public(scheme, "wss") != 0 &&
+        ascii_strcmp_public(scheme, "quic") != 0) {
+        /* Unknown scheme: url.Parse still validates the authority
+         * (invalid port / bad host character) before links.add
+         * reports "link schema unknown". */
+        const char *rest0 = text + scheme_len;
+        if (rest0[0] == '/' && rest0[1] == '/') {
+            const char *aend = rest0 + 2;
+            char scratch[320];
+            int dummy_has = 0;
+            uint16_t dummy_port = 0;
+            while (*aend != '\0' && *aend != '/' && *aend != '?' &&
+                   *aend != '#')
+                aend++;
+            pr = uri_parse_hostport(rest0 + 2,
+                                    (size_t)(aend - (rest0 + 2)), 1,
+                                    scratch, sizeof scratch, &dummy_has,
+                                    &dummy_port, err, errcap);
+            if (pr != URI_OK)
+                return pr;
+        }
+        snprintf(err, errcap, "link schema unknown");
+        return URI_ERR_LINK;
+    }
     if (ascii_strcmp_public(scheme, "tcp") == 0)
         endpoint_out->scheme = YGG_LINK_TCP;
     else if (ascii_strcmp_public(scheme, "tls") == 0)
@@ -1058,25 +1286,6 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
         snprintf(err, errcap, "link schema unknown");
         return URI_ERR_LINK;
     }
-    if (for_listen) {
-        switch (endpoint_out->scheme) {
-        case YGG_LINK_SOCKS:
-        case YGG_LINK_SOCKSTLS:
-            scheme_error = "SOCKS listener not supported";
-            break;
-        case YGG_LINK_WSS:
-            scheme_error = "WSS listener not supported, use WS listener "
-                           "behind reverse proxy instead";
-            break;
-        default:
-            break;
-        }
-        if (scheme_error != NULL) {
-            snprintf(err, errcap, "%s", scheme_error);
-            return URI_ERR_LINK;
-        }
-    }
-
     endpoint_out->use_tls = endpoint_out->scheme == YGG_LINK_TLS ||
                             endpoint_out->scheme == YGG_LINK_SOCKSTLS ||
                             endpoint_out->scheme == YGG_LINK_WSS;
@@ -1172,6 +1381,20 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
             return pr;
     }
     endpoint_out->port = port;
+    if (for_listen) {
+        /* Go core listener switch (runs after url.Parse validation). */
+        if (endpoint_out->scheme == YGG_LINK_SOCKS ||
+            endpoint_out->scheme == YGG_LINK_SOCKSTLS) {
+            snprintf(err, errcap, "link schema unknown");
+            return URI_ERR_LINK;
+        }
+        if (endpoint_out->scheme == YGG_LINK_WSS) {
+            snprintf(err, errcap,
+                     "WSS listener not supported, use WS listener "
+                     "behind reverse proxy instead");
+            return URI_ERR_LINK;
+        }
+    }
 
     switch (endpoint_out->scheme) {
     case YGG_LINK_UNIX: {
@@ -1958,7 +2181,7 @@ static int tun_wants_packet(ygg_node *node, const uint8_t *packet,
     return 1;
 }
 
-static void node_tun_start(ygg_node *node)
+static int node_tun_start(ygg_node *node, char *err, size_t errcap)
 {
     char errbuf[192];
     char ifname[128];
@@ -1967,20 +2190,27 @@ static void node_tun_start(ygg_node *node)
     int want_wintun;
     int want_tap;
     const char *backend_env;
+    char detail[192];
+    int quiet = (err != NULL);
+    detail[0] = '\0';
 
     if (node == NULL || node->config == NULL ||
-        node->config->if_name == NULL || node->config->if_name[0] == '\0')
-        return;
+        node->config->if_name == NULL)
+        return 0;
+    /* Go tun.New: an empty IfName selects the platform default too
+     * (only the node_tun_start caller-visible path changed; yggstack
+     * never reaches here because the TUN is disabled there). */
     if (node->tun_disabled)
-        return; /* yggstack parity: no TUN module is ever created */
+        return 0; /* yggstack parity: no TUN module is ever created */
     /* Go 0.5.16 parity: IfName "none"/"dummy" runs without a TUN and
      * "auto" selects the platform default ("Yggdrasil" on Windows). */
     if (ygg_wintun_normalize_ifname(node->config->if_name, ifname,
                                     sizeof ifname) <= 0) {
-        fprintf(stderr, "tun: IfName is \"%s\"; not starting TUN\n",
-                node->config->if_name);
+        if (!quiet)
+            fprintf(stderr, "tun: IfName is \"%s\"; not starting TUN\n",
+                    node->config->if_name);
         (void)fflush(stderr);
-        return;
+        return 0;
     }
     errbuf[0] = '\0';
     /* Backend selection: wintun (Windows 7+, wintun.dll) first — that is
@@ -2011,8 +2241,10 @@ static void node_tun_start(ygg_node *node)
                             sizeof errbuf) == 0) {
             use_wintun = 1;
         } else {
-            fprintf(stderr, "tun: wintun: %s\n", errbuf);
+            if (!quiet)
+                fprintf(stderr, "tun: wintun: %s\n", errbuf);
             (void)fflush(stderr);
+            snprintf(detail, sizeof detail, "%s", errbuf);
             node->tun_wintun = NULL;
             errbuf[0] = '\0';
         }
@@ -2025,12 +2257,16 @@ static void node_tun_start(ygg_node *node)
                                             tun_route_cb, tun_transmit_cb,
                                             tun_receive_cb, node);
         if (node->tun_netif == NULL) {
-            fprintf(stderr,
-                    "tun: could not create the IPv6 netif; closing wintun\n");
+            if (!quiet)
+                fprintf(stderr,
+                        "tun: could not create the IPv6 netif; closing "
+                        "wintun\n");
             (void)fflush(stderr);
+            snprintf(detail, sizeof detail,
+                     "could not create the IPv6 netif");
             ygg_wintun_close(node->tun_wintun);
             node->tun_wintun = NULL;
-            return;
+            goto tun_fail;
         }
         node->tun_configured = 1;
         node->tun_diag_rx = 0;
@@ -2038,28 +2274,43 @@ static void node_tun_start(ygg_node *node)
         node->tun_diag_send = 0;
         snprintf(node->tun_name, sizeof node->tun_name, "%s",
                  ygg_wintun_os_name(node->tun_wintun));
-        fprintf(stderr,
-                "tun: wintun interface \"%s\" up, IPv6 address configured\n",
-                node->tun_name);
+        if (!quiet)
+            fprintf(stderr,
+                    "tun: wintun interface \"%s\" up, IPv6 address "
+                    "configured\n",
+                    node->tun_name);
         (void)fflush(stderr);
-        return;
+        return 0;
     }
     if (!want_tap) {
-        fprintf(stderr, "tun: wintun backend selected but unavailable; "
-                        "continuing without a TUN interface\n");
+        if (!quiet)
+            fprintf(stderr, "tun: wintun backend selected but unavailable; "
+                            "continuing without a TUN interface\n");
         (void)fflush(stderr);
-        return;
+        if (detail[0] == '\0' && errbuf[0] != '\0')
+            snprintf(detail, sizeof detail, "%s", errbuf);
+        goto tun_fail;
     }
     /* The daemon owns the TAP-Windows adapter lifecycle (yggdrasil-go
      * 0.5.16 parity): the interface is created when the node starts and
      * removed from the system when the node stops. */
     if (ygg_tuntap_create(&node->tun, ifname, 0u, errbuf,
                           sizeof errbuf) != 0) {
-        fprintf(stderr,
-                "tun: %s; continuing without a TUN/TAP interface\n", errbuf);
+        const char *din = errbuf;
+        const char *prefix = "could not open /dev/net/tun: ";
+        if (!quiet)
+            fprintf(stderr,
+                    "tun: %s; continuing without a TUN/TAP interface\n",
+                    errbuf);
         (void)fflush(stderr);
         node->tun = NULL;
-        return;
+        /* Go water error surface: bare errno text ("permission denied"). */
+        if (strncmp(din, prefix, strlen(prefix)) == 0)
+            din += strlen(prefix);
+        snprintf(detail, sizeof detail, "%s", din);
+        if (detail[0] >= 'A' && detail[0] <= 'Z')
+            detail[0] = (char)tolower((unsigned char)detail[0]);
+        goto tun_fail;
     }
     (void)ygg_tuntap_mac(node->tun, node->tun_mac);
     node->tun_mtu = ygg_tuntap_mtu(node->tun);
@@ -2068,23 +2319,29 @@ static void node_tun_start(ygg_node *node)
                                         tun_route_cb, tun_transmit_cb,
                                         tun_receive_cb, node);
     if (node->tun_netif == NULL) {
-        fprintf(stderr, "tun: could not create the IPv6 netif; closing TAP\n");
+        if (!quiet)
+            fprintf(stderr,
+                    "tun: could not create the IPv6 netif; closing TAP\n");
         (void)fflush(stderr);
+        snprintf(detail, sizeof detail, "could not create the IPv6 netif");
         ygg_tuntap_close(node->tun);
         node->tun = NULL;
-        return;
+        goto tun_fail;
     }
     if (ygg_tuntap_configure(node->tun, node->address, node->subnet) != 0) {
-        fprintf(stderr,
-                "tun: could not configure the IPv6 address on \"%s\"; "
-                "continuing without a TUN/TAP interface\n",
-                ygg_tuntap_os_name(node->tun));
+        if (!quiet)
+            fprintf(stderr,
+                    "tun: could not configure the IPv6 address on \"%s\"; "
+                    "continuing without a TUN/TAP interface\n",
+                    ygg_tuntap_os_name(node->tun));
         (void)fflush(stderr);
+        snprintf(detail, sizeof detail,
+                 "could not configure the IPv6 address");
         ygg_netif_destroy(node->tun_netif);
         node->tun_netif = NULL;
         ygg_tuntap_close(node->tun);
         node->tun = NULL;
-        return;
+        goto tun_fail;
     }
     node->tun_configured = 1;
     /* Virtual gateway MAC: locally administered, distinct from the adapter
@@ -2100,9 +2357,17 @@ static void node_tun_start(ygg_node *node)
     node->tun_diag_send = 0;
     snprintf(node->tun_name, sizeof node->tun_name, "%s",
              ygg_tuntap_os_name(node->tun));
-    fprintf(stderr, "tun: TAP interface \"%s\" up, IPv6 address configured\n",
-            node->tun_name);
+    if (!quiet)
+        fprintf(stderr,
+                "tun: TAP interface \"%s\" up, IPv6 address configured\n",
+                node->tun_name);
     (void)fflush(stderr);
+    return 0;
+tun_fail:
+    if (err != NULL && errcap > 0)
+        snprintf(err, errcap, "failed to create TUN: %s",
+                 detail[0] != '\0' ? detail : "unknown error");
+    return -1;
 }
 
 static void node_tun_stop(ygg_node *node)
@@ -2379,8 +2644,8 @@ static int inbound_key_allowed(ygg_node *owner, const iw_pubkey *key)
         return 1;
     for (i = 0; i < owner->config->allowed_public_keys.count; i++) {
         iw_pubkey allowed;
-        if (parse_public_key(owner->config->allowed_public_keys.items[i],
-                             &allowed) &&
+        if (decode_allowed_key(owner->config->allowed_public_keys.items[i],
+                               &allowed) &&
             iw_pubkey_equal(&allowed, key))
             return 1;
     }
@@ -3165,7 +3430,8 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
     }
     for (i = 0; i < config->allowed_public_keys.count; i++) {
         iw_pubkey allowed;
-        if (!parse_public_key(config->allowed_public_keys.items[i], &allowed)) {
+        if (!decode_allowed_key(config->allowed_public_keys.items[i],
+                                &allowed)) {
             set_error(error, "AllowedPublicKeys",
                       "invalid AllowedPublicKeys entry");
             goto fail;
@@ -3201,12 +3467,20 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
     {
         size_t peer_index = 0;
         for (i = 0; i < config->peers.count; i++) {
-            if (!parse_peer_uri(config->peers.items[i], 0,
-                                &owner->peers[peer_index])) {
-                set_error(error, "Peers",
-                          "unsupported Peers entry; expected "
-                          "tcp://HOST:PORT or tls://HOST:PORT with optional "
-                          "link query options");
+            char perr[160];
+            uri_parse_result pr = parse_peer_uri_ex(
+                config->peers.items[i], 0, 0, &owner->peers[peer_index],
+                NULL, 0, perr, sizeof perr);
+            if (pr != URI_OK) {
+                if (pr == URI_ERR_PARSE) {
+                    char full[384];
+                    snprintf(full, sizeof full,
+                             "unable to parse peering URI: parse \"%s\": %s",
+                             config->peers.items[i], perr);
+                    set_error(error, "Peers", full);
+                } else {
+                    set_error(error, "Peers", perr);
+                }
                 goto fail;
             }
             peer_index++;
@@ -3216,11 +3490,21 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
             const ygg_config_string_list *list =
                 &config->interface_peers[i].peers;
             for (j = 0; j < list->count; j++) {
-                if (!parse_peer_uri(list->items[j], 0,
-                                    &owner->peers[peer_index])) {
-                    set_error(error, "InterfacePeers",
-                              "unsupported InterfacePeers entry; expected "
-                              "tcp://HOST:PORT or tls://HOST:PORT");
+                char perr[160];
+                uri_parse_result pr = parse_peer_uri_ex(
+                    list->items[j], 0, 0, &owner->peers[peer_index],
+                    NULL, 0, perr, sizeof perr);
+                if (pr != URI_OK) {
+                    if (pr == URI_ERR_PARSE) {
+                        char full[384];
+                        snprintf(full, sizeof full,
+                                 "unable to parse peering URI: parse "
+                                 "\"%s\": %s",
+                                 list->items[j], perr);
+                        set_error(error, "InterfacePeers", full);
+                    } else {
+                        set_error(error, "InterfacePeers", perr);
+                    }
                     goto fail;
                 }
                 peer_index++;
@@ -3268,30 +3552,41 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
     for (i = 0; i < owner->listener_count; i++) {
         peer_endpoint parsed;
         char lerr[160];
-        uri_parse_result lpr = parse_peer_uri_ex(config->listen.items[i], 1,
-                                                 1, &parsed, NULL, 0, lerr,
-                                                 sizeof lerr);
-        if (lpr != URI_OK) {
-            if (lpr == URI_ERR_PARSE)
-                set_error(error, "Listen",
-                          "unable to parse listen URI");
-            else
-                set_error(error, "Listen", lerr);
+        node_listener *listener = &owner->listeners[i];
+        uri_parse_result lpr;
+        listener->owner = owner;
+        listener->uri = strdup(config->listen.items[i]);
+        if (listener->uri == NULL) {
+            set_error(error, "Listen", "out of memory for listener URI");
             goto fail;
+        }
+        /* Go: bad listen URIs never fail core.New; they are logged and
+         * ignored ("Invalid listener URI ...") or fail to start at
+         * listen time ("Failed to start listener ..."). Classification
+         * happens here; the log lines are emitted by ygg_node_start. */
+        lpr = parse_peer_uri_ex(config->listen.items[i], 1, 1, &parsed,
+                                NULL, 0, lerr, sizeof lerr);
+        if (lpr == URI_ERR_PARSE) {
+            listener->kind = -1; /* invalid URI: log + ignore */
+            continue;
+        }
+        if (lpr == URI_ERR_LINK) {
+            listener->kind = -2; /* link-layer rejection text */
+            snprintf(listener->link_err, sizeof listener->link_err, "%s",
+                     lerr);
+            continue;
         }
         if (parsed.scheme == YGG_LINK_WS ||
             parsed.scheme == YGG_LINK_UNIX) {
-            owner->listeners[i].kind =
-                parsed.scheme == YGG_LINK_WS ? 1 : 2;
+            listener->kind = parsed.scheme == YGG_LINK_WS ? 1 : 2;
             if (parsed.scheme == YGG_LINK_UNIX)
-                snprintf(owner->listeners[i].unix_path,
-                         sizeof owner->listeners[i].unix_path, "%s",
+                snprintf(listener->unix_path,
+                         sizeof listener->unix_path, "%s",
                          parsed.unix_path);
         } else if (parsed.scheme == YGG_LINK_QUIC) {
-            owner->listeners[i].kind = 3;
+            listener->kind = 3;
         }
-        owner->listeners[i].owner = owner;
-        owner->listeners[i].endpoint = parsed;
+        listener->endpoint = parsed;
     }
     owner->tls_cfg = ygg_tls_config_new(
         (const iw_privkey *)config->private_key);
@@ -3425,6 +3720,66 @@ void ygg_node_set_path_notify(ygg_node *node, ygg_node_path_notify_fn fn,
     node->path_notify_context = context;
 }
 
+/* Go core listener pre-start validation: out-of-range numeric ports and
+ * unresolvable hostnames fail with "Failed to start listener ...".
+ * Returns 1 when the failure was logged (caller continues). */
+static int listener_precheck_failed(ygg_node *node, node_listener *listener,
+                                    const char *network)
+{
+    peer_endpoint *ep = &listener->endpoint;
+    char porttext[24];
+    unsigned long pval = 0;
+    if (listener_port_value(listener->uri, porttext, sizeof porttext,
+                            &pval) &&
+        pval > 65535ul) {
+        node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                 "Failed to start listener \"%s\": listen %s: address "
+                 "%s: invalid port",
+                 listener->uri, network, porttext);
+        return 1;
+    }
+    if (ep->family == 0) {
+        char hostname[256];
+        uint32_t ip4 = 0;
+        snprintf(hostname, sizeof hostname, "%s", ep->ws_host);
+        if (hostname[0] != '\0') {
+            if (hostname[0] == '[') {
+                /* bracketed literal carries no resolvable hostname */
+                char *cb = strchr(hostname, ']');
+                if (cb != NULL) {
+                    memmove(hostname, hostname + 1,
+                            (size_t)(cb - (hostname + 1)));
+                    hostname[cb - (hostname + 1)] = '\0';
+                }
+            } else {
+                char *c = strrchr(hostname, ':');
+                if (c != NULL && c[1] != '\0') {
+                    const char *q;
+                    int digits = 1;
+                    for (q = c + 1; *q != '\0'; q++)
+                        if (!isdigit((unsigned char)*q))
+                            digits = 0;
+                    if (digits)
+                        *c = '\0';
+                }
+            }
+            if (hostname[0] != '\0') {
+                if (resolve_ipv4(hostname, &ip4)) {
+                    ep->ipv4_host_order = ip4;
+                    ep->family = 4;
+                } else {
+                    node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                             "Failed to start listener \"%s\": listen %s: "
+                             "lookup %s: no such host",
+                             listener->uri, network, hostname);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
 {
     size_t i;
@@ -3434,6 +3789,18 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
     }
     for (i = 0; i < node->listener_count; i++) {
         node_listener *listener = &node->listeners[i];
+        if (listener->kind == -1) {
+            node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                     "Invalid listener URI \"%s\" specified, ignoring",
+                     listener->uri);
+            continue;
+        }
+        if (listener->kind == -2) {
+            node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                     "Failed to start listener \"%s\": %s",
+                     listener->uri, listener->link_err);
+            continue;
+        }
         if (listener->kind == 1) {
             /* ws:// listener */
             int lrc;
@@ -3442,6 +3809,8 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
             for (oi = 0; oi < listener->endpoint.ws_origin_count && oi < 4;
                  oi++)
                 origin_ptrs[oi] = listener->endpoint.ws_origins[oi];
+            if (listener_precheck_failed(node, listener, "tcp"))
+                continue;
             if (listener->endpoint.family == 6)
                 lrc = ygg_ws_listen6(listener->endpoint.ipv6_addr,
                                      listener->endpoint.scope_id,
@@ -3456,9 +3825,17 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
                                     listener->endpoint.ws_origin_count,
                                     &listener->ws);
             if (lrc != 0) {
-                set_error(error, "Listen",
-                          "could not start configured WS peer listener");
-                return YGG_NODE_ERR_RUNTIME;
+                char addrbuf[128];
+                char ebuf[128];
+                int oe = capture_os_error();
+                format_endpoint_addr(&listener->endpoint, 0, addrbuf,
+                                     sizeof addrbuf);
+                go_errno_text(oe, ebuf, sizeof ebuf);
+                node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                         "Failed to start listener \"%s\": listen tcp %s: "
+                         "bind: %s",
+                         listener->uri, addrbuf, ebuf);
+                continue;
             }
             listener->endpoint.port = ygg_ws_listener_port(listener->ws);
             if (listener->endpoint.port == 0 ||
@@ -3468,14 +3845,30 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
                           "could not start WS peer accept worker");
                 return YGG_NODE_ERR_RUNTIME;
             }
+            {
+                char addrbuf[128];
+                format_endpoint_addr(&listener->endpoint, 1, addrbuf,
+                                     sizeof addrbuf);
+                node_log(node, YGG_NODE_LOG_INFO, 1,
+                         "WS listener started on %s", addrbuf);
+            }
             continue;
         }
         if (listener->kind == 2) {
             char uerr[192];
             if (ygg_unix_listen(listener->unix_path, &listener->unix_l,
                                 uerr, sizeof uerr) != 0) {
-                set_error(error, "Listen", uerr);
-                return YGG_NODE_ERR_RUNTIME;
+                char ebuf[128];
+                int oe = capture_os_error();
+                if (oe != 0)
+                    go_errno_text(oe, ebuf, sizeof ebuf);
+                else
+                    snprintf(ebuf, sizeof ebuf, "%s", uerr);
+                node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                         "Failed to start listener \"%s\": listen unix "
+                         "%s: bind: %s",
+                         listener->uri, listener->unix_path, ebuf);
+                continue;
             }
             if (!start_worker(node, listener_worker, listener,
                               WORKER_LISTENER)) {
@@ -3483,10 +3876,14 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
                           "could not start unix peer accept worker");
                 return YGG_NODE_ERR_RUNTIME;
             }
+            node_log(node, YGG_NODE_LOG_INFO, 1,
+                     "UNIX listener started on %s", listener->unix_path);
             continue;
         }
         if (listener->kind == 3) {
             char qerr[192];
+            if (listener_precheck_failed(node, listener, "udp"))
+                continue;
             const uint8_t *addr16 = listener->endpoint.family == 6 ?
                 listener->endpoint.ipv6_addr : NULL;
             uint8_t v4mapped[16];
@@ -3505,9 +3902,25 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
                                 listener->endpoint.scope_id,
                                 listener->endpoint.port, &listener->quic,
                                 qerr, sizeof qerr) != 0) {
-                set_error(error, "Listen", qerr[0] != '\0' ? qerr :
-                          "could not start configured QUIC peer listener");
-                return YGG_NODE_ERR_RUNTIME;
+                char addrbuf[128];
+                char ebuf[192];
+                int oe = capture_os_error();
+                format_endpoint_addr(&listener->endpoint, 0, addrbuf,
+                                     sizeof addrbuf);
+                if (oe != 0) {
+                    char tbuf[128];
+                    go_errno_text(oe, tbuf, sizeof tbuf);
+                    snprintf(ebuf, sizeof ebuf, "bind: %s", tbuf);
+                } else if (qerr[0] != '\0') {
+                    snprintf(ebuf, sizeof ebuf, "%s", qerr);
+                } else {
+                    snprintf(ebuf, sizeof ebuf, "bind: unknown error");
+                }
+                node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                         "Failed to start listener \"%s\": listen udp %s: "
+                         "%s",
+                         listener->uri, addrbuf, ebuf);
+                continue;
             }
             listener->endpoint.port = ygg_quic_listener_port(listener->quic);
             if (listener->endpoint.port == 0 ||
@@ -3517,18 +3930,43 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
                           "could not start QUIC peer accept worker");
                 return YGG_NODE_ERR_RUNTIME;
             }
+            {
+                char addrbuf[128];
+                format_endpoint_addr(&listener->endpoint, 1, addrbuf,
+                                     sizeof addrbuf);
+                node_log(node, YGG_NODE_LOG_INFO, 1,
+                         "QUIC listener started on %s", addrbuf);
+            }
             continue;
         }
+        if (listener_precheck_failed(node, listener, "tcp"))
+            continue;
         if (endpoint_listen(&listener->endpoint, &listener->socket) != 0) {
-            set_error(error, "Listen",
-                      "could not start configured TCP peer listener");
-            return YGG_NODE_ERR_RUNTIME;
+            char addrbuf[128];
+            char ebuf[128];
+            int oe = capture_os_error();
+            format_endpoint_addr(&listener->endpoint, 0, addrbuf,
+                                 sizeof addrbuf);
+            go_errno_text(oe, ebuf, sizeof ebuf);
+            node_log(node, YGG_NODE_LOG_ALWAYS, 0,
+                     "Failed to start listener \"%s\": listen tcp %s: "
+                     "bind: %s",
+                     listener->uri, addrbuf, ebuf);
+            continue;
         }
         listener->endpoint.port = iw_tcp_listener_port(listener->socket);
         if (listener->endpoint.port == 0 ||
             !start_worker(node, listener_worker, listener, WORKER_LISTENER)) {
             set_error(error, "Listen", "could not start peer accept worker");
             return YGG_NODE_ERR_RUNTIME;
+        }
+        {
+            char addrbuf[128];
+            format_endpoint_addr(&listener->endpoint, 1, addrbuf,
+                                 sizeof addrbuf);
+            node_log(node, YGG_NODE_LOG_INFO, 1,
+                     "%s listener started on %s",
+                     listener->endpoint.use_tls ? "TLS" : "TCP", addrbuf);
         }
     }
     {
@@ -3549,7 +3987,8 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
     }
     /* The TUN/TAP interface is best effort: a missing TAP driver leaves the
      * node fully functional, only without an OS-level yggdrasil address. */
-    node_tun_start(node);
+    if (!node->tun_deferred)
+        (void)node_tun_start(node, NULL, 0);
     return YGG_NODE_OK;
 }
 
@@ -3571,12 +4010,8 @@ ygg_node_result ygg_node_stop(ygg_node *node)
         return YGG_NODE_ERR_ARGUMENT;
     node->stopping = 1;
     node_tun_stop(node);
-    fprintf(stderr, "stop: node listeners begin\n");
-    (void)fflush(stderr);
     wake_listeners(node);
     join_workers(node, WORKER_LISTENER);
-    fprintf(stderr, "stop: node listeners joined\n");
-    (void)fflush(stderr);
     for (i = 0; i < node->listener_count; i++) {
         if (node->listeners[i].socket != NULL) {
             iw_tcp_listener_close(node->listeners[i].socket);
@@ -3603,20 +4038,12 @@ ygg_node_result ygg_node_stop(ygg_node *node)
         (void)iw_packetconn_close(node->packetconn);
     if (node->rx_queue != NULL)
         iw_queue_close(node->rx_queue);
-    fprintf(stderr, "stop: node closes done\n");
-    (void)fflush(stderr);
     if (node->proto_thread != NULL) {
         iw_thread_join(node->proto_thread);
         node->proto_thread = NULL;
     }
-    fprintf(stderr, "stop: node proto joined\n");
-    (void)fflush(stderr);
     join_workers(node, WORKER_DIAL);
-    fprintf(stderr, "stop: node dial joined\n");
-    (void)fflush(stderr);
     join_workers(node, WORKER_PEER);
-    fprintf(stderr, "stop: node peer joined\n");
-    (void)fflush(stderr);
     if (node->sessions != NULL) {
         iw_sessionconn_free(node->sessions);
         node->sessions = NULL;
@@ -3652,6 +4079,11 @@ ygg_node_result ygg_node_stop(ygg_node *node)
     }
     free(node->nodeinfo_json);
     node->nodeinfo_json = NULL;
+    {
+        size_t li;
+        for (li = 0; li < node->listener_count; li++)
+            free(node->listeners[li].uri);
+    }
     free(node->listeners);
     node->listeners = NULL;
     free(node->peers);
@@ -3739,6 +4171,38 @@ void ygg_node_set_tun_disabled(ygg_node *node, int disabled)
 {
     if (node != NULL)
         node->tun_disabled = disabled ? 1 : 0;
+}
+
+void ygg_node_set_log_fn(ygg_node *node, ygg_node_log_fn fn, void *context)
+{
+    if (node != NULL) {
+        node->log_fn = fn;
+        node->log_context = context;
+    }
+}
+
+void ygg_node_set_tun_deferred(ygg_node *node, int deferred)
+{
+    if (node != NULL)
+        node->tun_deferred = deferred ? 1 : 0;
+}
+
+ygg_node_result ygg_node_start_tun(ygg_node *node, ygg_node_error *error)
+{
+    char buf[256];
+    if (node == NULL) {
+        set_error(error, "node", "invalid node");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    if (node->tun_configured)
+        return YGG_NODE_OK;
+    buf[0] = '\0';
+    if (node_tun_start(node, buf, sizeof buf) != 0) {
+        set_error(error, "IfName",
+                  buf[0] != '\0' ? buf : "failed to create TUN");
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    return YGG_NODE_OK;
 }
 
 void ygg_node_set_tun_local_delivery(ygg_node *node, int enabled)

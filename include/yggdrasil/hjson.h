@@ -35,7 +35,7 @@ struct ygg_hjson_value {
 typedef struct ygg_hjson_error {
     size_t line;
     size_t column;
-    char message[160];
+    char message[320];
 } ygg_hjson_error;
 
 #define YGG_HJSON_MAX_INPUT_BYTES (1024u * 1024u)
