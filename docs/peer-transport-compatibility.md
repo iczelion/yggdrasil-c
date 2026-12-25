@@ -283,3 +283,41 @@ ws2_32 `select()` only, `iw_now_ms()` (GetTickCount) timing, no
 `inet_pton`/`inet_ntop`. Verified: 37/37 loopback self-tests (Linux,
 Win64, Win32 NTDDI 0x0501) and a live query against
 stun.l.google.com.
+
+Stage 2 (landed): original KCP (`skywind3000/kcp`, MIT) vendored under
+`third_party/kcp/`; `src/ygg/udp_link.c` provides endpoints and
+per-peer sessions on the demultiplexed socket (service thread,
+10 ms tick, `ikcp_nodelay 1,10,2,1`, MTU 1200) exposed as `iw_conn`
+byte streams. Node integration: outbound `kcp://HOST:PORT` peers and
+`Listen: ["kcp://ip:port"]` listeners (kind 4); inbound links report
+`kcp://<peer>`. Verified by `tests/test_kcp_link.c`
+(`make test_ygg_kcp_link`, 16/16 Linux + Win64, including a 20%-loss
+forwarder) and live two-daemon peering on loopback.
+
+Stage 3 (landed): hole punching on the listener socket itself.
+STUN queries run over the endpoint socket integrated with the demux
+thread (`ygg_udp_stun_discover`, pending transaction id). The offer
+side registers a random 16-byte token and advertises
+`yggp1-<hex>` — a versioned binary payload (public key, token,
+STUN-reflexive external address, local candidate) with CRC-16,
+conveyed out of band. The connect side sends `PUNCH_REQ` every
+250 ms to the external (and distinct local) candidates for up to
+15 s, answers with `PUNCH_ACK`, and once either probe arrives dials
+KCP over the same socket; established punched peers get `YGP1`
+keepalive datagrams every 15 s to hold the NAT mapping. Manual
+signaling via admin commands `punchOffer {stun}` and
+`punchConnect {offer, timeout}` (the only admin-surface deviation;
+both also appear in admin `list`, and `yggdrasilctl` passes them
+through, printing the raw JSON response). The connect side pins the
+link to the offer's public key and reports it outbound as
+`punch://ip:port`; the offer side accepts it inbound through its
+`kcp://` listener. Both operations need a running `kcp://` listener.
+Auto-upgrade of an existing Yggdrasil link to a punched one is not
+implemented (optional follow-up). Verified by
+`tests/test_punch.c` (`make test_ygg_punch`, 32/32 Linux + Win64):
+offer codec, timeout behaviour, direct loopback punching, and an
+in-process NAT simulator (mapping gating, external-port rewriting,
+STUN answered on the external face, idle keepalives), plus live
+two-daemon punching through the admin socket (same-host hairpin
+absence can make the reflexive candidate unusable locally — pass
+`"stun": ""` to advertise the bound address instead).

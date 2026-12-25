@@ -43,6 +43,7 @@ endif
   YGG_QUIC_TEST := test_ygg_quic
   YGG_STUN_TEST := test_ygg_stun
   YGG_KCP_LINK_TEST := test_ygg_kcp_link
+  YGG_PUNCH_TEST := test_ygg_punch
   YGG_CTL_TEST := test_ygg_yggdrasilctl.exe
   YGG_CTL_TEST := test_ygg_yggdrasilctl.exe
   YGG_SESSION_PROBE := session_interop_probe.exe
@@ -81,6 +82,7 @@ else
   YGG_QUIC_TEST := test_ygg_quic
   YGG_STUN_TEST := test_ygg_stun
   YGG_KCP_LINK_TEST := test_ygg_kcp_link
+  YGG_PUNCH_TEST := test_ygg_punch
   YGG_SESSION_PROBE := session_interop_probe
   YGG_HOST_UDP_APP := host_udp_app
   YGG_EVENT_LOOP_TEST := test_ygg_event_loop
@@ -117,7 +119,8 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TE
               $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST) \
               $(YGG_ADMIN_TEST) $(YGG_MULTICAST_TEST) $(YGG_TLS_TEST) \
               $(YGG_PEERING_TEST) $(YGG_LINKPROTO_TEST) $(YGG_PEER_URI_TEST) \
-              $(YGG_QUIC_TEST) $(YGG_STUN_TEST) $(YGG_KCP_LINK_TEST) $(YGG_CTL_TEST)
+              $(YGG_QUIC_TEST) $(YGG_STUN_TEST) $(YGG_KCP_LINK_TEST) \
+              $(YGG_PUNCH_TEST) $(YGG_CTL_TEST)
 
 $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c src/ygg/gocli.c \
             src/ygg/json.c src/ygg/admin.c \
@@ -388,6 +391,7 @@ ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_ADMIN_TEST)
 	./$(YGG_STUN_TEST)
 	./$(YGG_KCP_LINK_TEST)
+	./$(YGG_PUNCH_TEST)
 	./$(YGG_APP) --help
 	./$(YGG_STACK_APP) --help
 
@@ -450,6 +454,15 @@ $(YGG_KCP_LINK_TEST): tests/test_kcp_link.c src/ygg/udp_link.c \
 	    src/ygg/stun_client.c third_party/kcp/ikcp.c \
 	    ironwood/libironwood.a $(LIBS)
 
+$(YGG_PUNCH_TEST): tests/test_punch.c src/ygg/udp_link.c \
+                      src/ygg/stun_client.c third_party/kcp/ikcp.c \
+                      include/yggdrasil/udp_link.h \
+                      include/yggdrasil/stun_client.h \
+                      third_party/kcp/ikcp.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_punch.c src/ygg/udp_link.c \
+	    src/ygg/stun_client.c third_party/kcp/ikcp.c \
+	    ironwood/libironwood.a $(LIBS)
+
 test: ironwood-test ygg-test
 
 ironwood-test:
@@ -476,6 +489,7 @@ clean:
       test_ygg_quic test_ygg_quic.exe \
       test_ygg_stun test_ygg_stun.exe \
       test_ygg_kcp_link test_ygg_kcp_link.exe \
+      test_ygg_punch test_ygg_punch.exe \
 	      session_interop_probe session_interop_probe.exe \
       host_udp_app host_udp_app.exe
 

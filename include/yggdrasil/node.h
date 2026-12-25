@@ -163,6 +163,24 @@ ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
 ygg_node_result ygg_node_remove_peer(ygg_node *node, const char *uri,
                                      const char *sintf, ygg_node_error *error);
 
+/* ---- udp+kcp hole punching (stage 3, C-only extension) ----
+ * Manual signaling over the first running kcp:// listener: punch_offer
+ * discovers the reflexive address via STUN on the listener socket and
+ * returns an offer string to hand to the peer out of band;
+ * punch_connect probes the offered addresses (PUNCH_REQ every 250 ms
+ * for up to timeout_ms, default 15 s), then dials KCP over the same
+ * socket and registers an outbound "punch://..." link whose peer key
+ * is pinned to the offer's public key. */
+ygg_node_result ygg_node_punch_offer(ygg_node *node,
+                                     const char *stun_hostport,
+                                     char *offer_out, size_t offer_cap,
+                                     ygg_node_error *error);
+ygg_node_result ygg_node_punch_connect(ygg_node *node, const char *offer,
+                                       uint32_t timeout_ms, char *remote_out,
+                                       size_t remote_cap, char *key_hex_out,
+                                       size_t key_cap,
+                                       ygg_node_error *error);
+
 /* Link registry snapshot for getPeers: one entry per configured/added
  * outbound link (up or down) plus live inbound connections. The conn token
  * merges with ironwood peer info (iw_debug_peer.conn). */

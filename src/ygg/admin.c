@@ -648,6 +648,96 @@ static int cmd_remove_peer(ygg_admin_server *srv, const ygg_json_val *args,
     return 0;
 }
 
+/* punchOffer / punchConnect: udp+kcp hole punching (stage 3, C-only
+ * extension; no Go counterpart — these two commands are the only
+ * admin-surface deviation). Manual signaling: punchOffer returns an
+ * offer string to convey to the peer out of band; punchConnect takes
+ * that string, probes the offered addresses from this node's kcp://
+ * listener socket (PUNCH_REQ every 250 ms, default 15 s budget) and,
+ * once the path is open, dials KCP over the same socket. */
+
+static uint32_t arg_timeout_ms(const ygg_json_val *args)
+{
+    ygg_json_val v;
+    char buf[40];
+    size_t n;
+    double sec;
+    if (args == NULL || !ygg_json_object_find(args, "timeout", &v))
+        return 15000u;
+    if (v.type == YGG_JSON_NUMBER) {
+        n = v.length < sizeof buf - 1 ? v.length : sizeof buf - 1;
+        memcpy(buf, v.start, n);
+        buf[n] = '\0';
+    } else if (v.type == YGG_JSON_STRING) {
+        if (!ygg_json_string_decode(&v, buf, sizeof buf))
+            return 15000u;
+    } else {
+        return 15000u;
+    }
+    sec = strtod(buf, NULL);
+    if (sec <= 0.0)
+        return 15000u;
+    if (sec > 120.0)
+        sec = 120.0;
+    return (uint32_t)(sec * 1000.0);
+}
+
+static int cmd_punch_offer(ygg_admin_server *srv, const ygg_json_val *args,
+                           ygg_json_writer *res, char *err, size_t errcap)
+{
+    char offer[512];
+    char stunbuf[256];
+    char hex[65];
+    char addr[46];
+    ygg_node_error nerr;
+    const iw_pubkey *self_key;
+    const char *stun_arg = arg_string(args, "stun", stunbuf, sizeof stunbuf);
+    const char *stun = stun_arg != NULL ? stunbuf : "stun.l.google.com:19302";
+
+    memset(&nerr, 0, sizeof nerr);
+    if (ygg_node_punch_offer(srv->node, stun, offer, sizeof offer,
+                             &nerr) != YGG_NODE_OK) {
+        snprintf(err, errcap, "%s", nerr.message);
+        return -1;
+    }
+    self_key = ygg_node_public_key(srv->node);
+    key_hex(self_key->b, hex);
+    addr_text(self_key->b, addr);
+    ygg_json_obj_begin(res);
+    ygg_json_kv_str(res, "offer", offer);
+    ygg_json_kv_str(res, "key", hex);
+    ygg_json_kv_str(res, "address", addr);
+    ygg_json_obj_end(res);
+    return 0;
+}
+
+static int cmd_punch_connect(ygg_admin_server *srv, const ygg_json_val *args,
+                             ygg_json_writer *res, char *err, size_t errcap)
+{
+    char offer[512];
+    char remote[256];
+    char peer_hex[80];
+    ygg_node_error nerr;
+
+    if (arg_string(args, "offer", offer, sizeof offer) == NULL ||
+        offer[0] == '\0') {
+        snprintf(err, errcap, "punchConnect: missing offer");
+        return -1;
+    }
+    memset(&nerr, 0, sizeof nerr);
+    if (ygg_node_punch_connect(srv->node, offer, arg_timeout_ms(args),
+                               remote, sizeof remote, peer_hex,
+                               sizeof peer_hex, &nerr) != YGG_NODE_OK) {
+        snprintf(err, errcap, "%s", nerr.message);
+        return -1;
+    }
+    ygg_json_obj_begin(res);
+    ygg_json_kv_str(res, "remote", remote);
+    ygg_json_kv_str(res, "key", peer_hex);
+    ygg_json_obj_end(res);
+    return 0;
+}
+
 /* getNodeInfo */
 
 static int write_nodeinfo_body(ygg_json_writer *res, const char *body,
@@ -893,6 +983,12 @@ static const admin_cmd admin_commands[] = {
     {"gettun", "Show information about the node's TUN interface", NULL,
      cmd_get_tun},
     {"list", "List available commands", NULL, cmd_list},
+    {"punchoffer",
+     "Create a udp+kcp hole-punch offer string (C extension)", "stun",
+     cmd_punch_offer},
+    {"punchconnect",
+     "Connect to a udp+kcp hole-punch offer string (C extension)",
+     "offer,timeout", cmd_punch_connect},
     {"removepeer", "Remove a peer from the peer list", "uri,interface",
      cmd_remove_peer},
 };

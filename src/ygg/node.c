@@ -4675,6 +4675,229 @@ ygg_node_result ygg_node_remove_peer(ygg_node *node, const char *uri,
     return YGG_NODE_OK;
 }
 
+/* ---- udp+kcp hole punching (stage 3, C extension) ---- */
+
+static node_listener *node_first_kcp_listener(ygg_node *node)
+{
+    size_t i;
+    for (i = 0; i < node->listener_count; i++) {
+        node_listener *listener = &node->listeners[i];
+        if (listener->kind == 4 && listener->kcp != NULL)
+            return listener;
+    }
+    return NULL;
+}
+
+ygg_node_result ygg_node_punch_offer(ygg_node *node,
+                                     const char *stun_hostport,
+                                     char *offer_out, size_t offer_cap,
+                                     ygg_node_error *error)
+{
+    node_listener *listener;
+    const iw_pubkey *key;
+    char errbuf[192];
+
+    if (node == NULL || offer_out == NULL) {
+        set_error(error, "punch", "invalid arguments");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    listener = node_first_kcp_listener(node);
+    if (listener == NULL) {
+        set_error(error, "punch",
+                  "no running kcp:// listener (configure Listen with a "
+                  "kcp:// URI first)");
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    key = ygg_node_public_key(node);
+    if (key == NULL) {
+        set_error(error, "punch", "node public key unavailable");
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    errbuf[0] = '\0';
+    if (ygg_udp_punch_make_offer(listener->kcp, key->b, stun_hostport,
+                                 offer_out, offer_cap, errbuf,
+                                 sizeof errbuf) != 0) {
+        set_error(error, "punch",
+                  errbuf[0] != '\0' ? errbuf : "punch offer failed");
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    return YGG_NODE_OK;
+}
+
+typedef struct punch_worker_context {
+    ygg_node *owner;
+    iw_conn *connection;
+    link_record *rec;
+    peer_endpoint endpoint;
+} punch_worker_context;
+
+static void *punch_worker(void *argument)
+{
+    punch_worker_context *context = (punch_worker_context *)argument;
+    ygg_node *owner = context->owner;
+    iw_conn *connection = context->connection;
+    link_record *rec = context->rec;
+    peer_endpoint endpoint = context->endpoint;
+    iw_pubkey peer_key;
+    uint8_t priority = 0;
+    int result;
+    free(context);
+    if (complete_peer_handshake(owner, connection, &endpoint, 0,
+                                &peer_key, &priority) != 1) {
+        close_connection(connection);
+        link_forget(owner, rec);
+        return NULL;
+    }
+    if (!link_try_set_up(rec, connection)) {
+        close_connection(connection);
+        link_forget(owner, rec);
+        return NULL;
+    }
+    node_peers_count_add(owner, 1);
+    result = iw_packetconn_handle_conn(owner->packetconn, &peer_key,
+                                       connection, priority);
+    node_peers_count_add(owner, -1);
+    link_set_down(rec);
+    link_forget(owner, rec);
+    if (!owner->stopping) {
+        char key_hex[65];
+        iw_addr key_address;
+        iw_pubkey_to_addr(&peer_key, &key_address);
+        iw_addr_hex(&key_address, key_hex);
+        fprintf(stderr, "punched Ironwood peer session ended key=%s (%d)\n",
+                key_hex, result);
+    }
+    return NULL;
+}
+
+ygg_node_result ygg_node_punch_connect(ygg_node *node, const char *offer,
+                                       uint32_t timeout_ms, char *remote_out,
+                                       size_t remote_cap, char *key_hex_out,
+                                       size_t key_cap,
+                                       ygg_node_error *error)
+{
+    node_listener *listener;
+    ygg_punch_offer parsed;
+    peer_endpoint endpoint;
+    punch_worker_context *context;
+    link_record *rec;
+    iw_conn *connection = NULL;
+    char errbuf[192];
+    char uri[256];
+    int is_v6 = 0;
+    uint8_t addr[16];
+    uint32_t scope = 0;
+    uint16_t port = 0;
+
+    if (node == NULL || offer == NULL) {
+        set_error(error, "punch", "invalid arguments");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    listener = node_first_kcp_listener(node);
+    if (listener == NULL) {
+        set_error(error, "punch",
+                  "no running kcp:// listener (configure Listen with a "
+                  "kcp:// URI first)");
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    if (ygg_punch_offer_decode(offer, &parsed) != 0) {
+        set_error(error, "offer", "punch: invalid offer string");
+        return YGG_NODE_ERR_ARGUMENT;
+    }
+    errbuf[0] = '\0';
+    if (ygg_udp_punch_connect(listener->kcp, offer, timeout_ms, &is_v6, addr,
+                              &scope, &port, errbuf, sizeof errbuf) != 0) {
+        set_error(error, "punch",
+                  errbuf[0] != '\0' ? errbuf : "punch failed");
+        return YGG_NODE_ERR_RUNTIME;
+    }
+
+    uri[0] = '\0';
+    if (is_v6) {
+        struct sockaddr_in6 sa;
+        char host[80];
+        char service[16];
+        memset(&sa, 0, sizeof sa);
+        sa.sin6_family = AF_INET6;
+        sa.sin6_scope_id = scope;
+        memcpy(&sa.sin6_addr, addr, 16);
+        if (getnameinfo((struct sockaddr *)&sa, (socklen_t)sizeof sa, host,
+                        (socklen_t)sizeof host, service,
+                        (socklen_t)sizeof service,
+                        NI_NUMERICHOST | NI_NUMERICSERV) == 0)
+            snprintf(uri, sizeof uri, "punch://[%s]:%u", host,
+                     (unsigned)port);
+    } else {
+        snprintf(uri, sizeof uri, "punch://%u.%u.%u.%u:%u",
+                 (unsigned)addr[0], (unsigned)addr[1], (unsigned)addr[2],
+                 (unsigned)addr[3], (unsigned)port);
+    }
+    if (remote_out != NULL && remote_cap > 0)
+        snprintf(remote_out, remote_cap, "%s", uri);
+    if (key_hex_out != NULL && key_cap > 0) {
+        iw_pubkey pk;
+        iw_addr key_address;
+        char hex[65];
+        memcpy(pk.b, parsed.pubkey, 32);
+        iw_pubkey_to_addr(&pk, &key_address);
+        iw_addr_hex(&key_address, hex);
+        snprintf(key_hex_out, key_cap, "%s", hex);
+    }
+
+    endpoint = listener->endpoint;
+    endpoint.scheme = YGG_LINK_KCP;
+    endpoint.family = is_v6 ? 6 : 4;
+    endpoint.port = port;
+    endpoint.scope_id = scope;
+    if (is_v6) {
+        memcpy(endpoint.ipv6_addr, addr, 16);
+    } else {
+        endpoint.ipv4_host_order =
+            (((uint32_t)addr[0]) << 24) | (((uint32_t)addr[1]) << 16) |
+            (((uint32_t)addr[2]) << 8) | (uint32_t)addr[3];
+    }
+    /* Pin the link to the offered public key: the ironwood handshake
+     * then proves the punched peer is the offer's owner. */
+    memcpy(endpoint.pinned_keys[0].b, parsed.pubkey, 32);
+    endpoint.pinned_key_count = 1;
+
+    errbuf[0] = '\0';
+    if (ygg_udp_dial_on_endpoint(listener->kcp, is_v6, addr, scope, port,
+                                 &connection, errbuf,
+                                 sizeof errbuf) != 0) {
+        set_error(error, "punch",
+                  errbuf[0] != '\0' ? errbuf : "punch dial failed");
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    rec = link_add(node, uri, NULL, 0, 1);
+    if (rec == NULL) {
+        close_connection(connection);
+        set_error(error, "punch", "out of memory for punch link");
+        return YGG_NODE_ERR_NOMEM;
+    }
+    rec->endpoint = endpoint;
+    rec->has_endpoint = 1;
+    context = (punch_worker_context *)calloc(1, sizeof *context);
+    if (context == NULL) {
+        link_forget(node, rec);
+        close_connection(connection);
+        set_error(error, "punch", "out of memory for punch worker");
+        return YGG_NODE_ERR_NOMEM;
+    }
+    context->owner = node;
+    context->connection = connection;
+    context->rec = rec;
+    context->endpoint = endpoint;
+    if (!start_worker(node, punch_worker, context, WORKER_PEER)) {
+        free(context);
+        link_forget(node, rec);
+        close_connection(connection);
+        set_error(error, "punch", "could not start punch worker");
+        return YGG_NODE_ERR_RUNTIME;
+    }
+    return YGG_NODE_OK;
+}
+
 void ygg_node_enum_links(ygg_node *node,
                          void (*fn)(void *ctx, const ygg_link_info *info),
                          void *ctx)
