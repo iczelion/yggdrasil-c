@@ -516,7 +516,7 @@ static DWORD wintun_cleanup_network_profiles(const char *ifname)
     memset(&best_when, 0, sizeof best_when);
 
     rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_PROFILES, 0,
-                       KEY_READ | KEY_WRITE | DELETE, &profiles);
+                       KEY_READ | KEY_WRITE | DELETE | KEY_WOW64_64KEY, &profiles);
     if (rc == ERROR_SUCCESS) {
         /* Pass 1: scan the matching profiles and pick the category to
          * restore — the exact "Yggdrasil" profile with a user-chosen
@@ -531,7 +531,7 @@ static DWORD wintun_cleanup_network_profiles(const char *ifname)
                                NULL);
             if (rc != ERROR_SUCCESS)
                 break;
-            if (RegOpenKeyExW(profiles, subname, 0, KEY_READ, &sub) !=
+            if (RegOpenKeyExW(profiles, subname, 0, KEY_READ | KEY_WOW64_64KEY, &sub) !=
                 ERROR_SUCCESS)
                 continue;
             if (wintun_reg_query_sz(sub, L"ProfileName", name, sizeof name) ==
@@ -574,7 +574,7 @@ static DWORD wintun_cleanup_network_profiles(const char *ifname)
                                    NULL, NULL);
                 if (rc != ERROR_SUCCESS)
                     break;
-                if (RegOpenKeyExW(profiles, subname, 0, KEY_READ, &sub) !=
+                if (RegOpenKeyExW(profiles, subname, 0, KEY_READ | KEY_WOW64_64KEY, &sub) !=
                     ERROR_SUCCESS)
                     continue;
                 if (wintun_reg_query_sz(sub, L"ProfileName", name,
@@ -599,7 +599,7 @@ static DWORD wintun_cleanup_network_profiles(const char *ifname)
     /* The unmanaged NLA signatures reference the deleted profiles and would
      * pile up as well; remove the ones carrying our names. */
     rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_SIGS, 0,
-                       KEY_READ | KEY_WRITE | DELETE, &sigs);
+                       KEY_READ | KEY_WRITE | DELETE | KEY_WOW64_64KEY, &sigs);
     if (rc == ERROR_SUCCESS) {
         for (;;) {
             int changed = 0;
@@ -613,7 +613,7 @@ static DWORD wintun_cleanup_network_profiles(const char *ifname)
                                    NULL);
                 if (rc != ERROR_SUCCESS)
                     break;
-                if (RegOpenKeyExW(sigs, subname, 0, KEY_READ, &sub) !=
+                if (RegOpenKeyExW(sigs, subname, 0, KEY_READ | KEY_WOW64_64KEY, &sub) !=
                     ERROR_SUCCESS)
                     continue;
                 if (wintun_reg_query_sz(sub, L"Description", desc,
@@ -644,13 +644,13 @@ static DWORD wintun_cleanup_network_profiles(const char *ifname)
      * profiles are Public defaults) and fall back to it, then to private. */
     if (saved_cat != 0) {
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_OURKEY, 0, NULL, 0,
-                            KEY_WRITE, NULL, &our, NULL) == ERROR_SUCCESS) {
+                            KEY_WRITE | KEY_WOW64_64KEY, NULL, &our, NULL) == ERROR_SUCCESS) {
             RegSetValueExW(our, L"ProfileCategory", 0, REG_DWORD,
                            (const BYTE *)&saved_cat, sizeof saved_cat);
             RegCloseKey(our);
         }
     } else if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_OURKEY, 0,
-                             KEY_READ, &our) == ERROR_SUCCESS) {
+                             KEY_READ | KEY_WOW64_64KEY, &our) == ERROR_SUCCESS) {
         DWORD v = 0;
         if (wintun_reg_query_dword(our, L"ProfileCategory", &v) == 0 && v != 0)
             saved_cat = v;
@@ -682,10 +682,14 @@ static void wintun_fixup_network_profile(const char *ifname, DWORD category)
     DWORD i;
     LONG rc;
 
-    for (attempt = 0; attempt < 8; attempt++) {
+    /* The 32-bit build (kept for Windows XP compatibility) must open the
+     * 64-bit registry view explicitly on x64 Windows — without
+     * KEY_WOW64_64KEY WOW64 would redirect it to an empty Wow6432Node copy
+     * and the real NetworkList profiles would stay invisible. */
+    for (attempt = 0; attempt < 15; attempt++) {
         Sleep(1000);
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, WINTUN_REG_PROFILES, 0,
-                          KEY_READ | KEY_WRITE, &profiles) != ERROR_SUCCESS)
+                          KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, &profiles) != ERROR_SUCCESS)
             return;
         for (i = 0;; i++) {
             wchar_t subname[192];
@@ -695,7 +699,8 @@ static void wintun_fixup_network_profile(const char *ifname, DWORD category)
                                NULL);
             if (rc != ERROR_SUCCESS)
                 break;
-            if (RegOpenKeyExW(profiles, subname, 0, KEY_READ | KEY_WRITE,
+            if (RegOpenKeyExW(profiles, subname, 0,
+                              KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
                               &sub) != ERROR_SUCCESS)
                 continue;
             if (wintun_reg_query_sz(sub, L"ProfileName", name, sizeof name) ==
