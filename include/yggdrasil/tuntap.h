@@ -14,11 +14,29 @@ typedef struct ygg_tuntap ygg_tuntap;
  * preferred_name, when non-empty, renames the OS connection (e.g. to
  * "Yggdrasil"); on rename failure the existing name is kept. mtu 0 keeps the
  * driver default. Returns 0 on success; on failure returns -1 and stores a
- * description in errbuf (may be NULL). */
+ * description in errbuf (may be NULL). The adapter device is NOT owned: it
+ * stays installed in the system after ygg_tuntap_close. */
 int ygg_tuntap_open(ygg_tuntap **out, const char *preferred_name, uint16_t mtu,
                     char *errbuf, size_t errcap);
 
-/* Disconnect the media, close the handle and free the device. */
+/* Create the TAP-Windows adapter and open it (the daemon lifecycle, matching
+ * yggdrasil-go 0.5.16 where wintun creates the adapter at startup and
+ * removes it at shutdown):
+ *  - a stale TAP-Windows adapter whose connection name is exactly
+ *    preferred_name is removed first (left over from a previous run);
+ *  - a fresh TAP-Windows adapter is created through SetupAPI (the OpenVPN
+ *    tapctl sequence) and its driver installed from the driver already on
+ *    the system; no driver files are shipped;
+ *  - the adapter is renamed to preferred_name and opened.
+ * The device is owned by this handle: ygg_tuntap_close closes it AND removes
+ * the adapter from the system again. Returns 0 on success; on failure
+ * returns -1 and stores a description in errbuf (may be NULL). */
+int ygg_tuntap_create(ygg_tuntap **out, const char *preferred_name,
+                      uint16_t mtu, char *errbuf, size_t errcap);
+
+/* Disconnect the media, close the handle and free the device. When the
+ * device was created (or adopted) by ygg_tuntap_create the TAP-Windows
+ * adapter is also removed from the system. */
 void ygg_tuntap_close(ygg_tuntap *t);
 
 /* Read one Ethernet frame: 0 = frame stored, 1 = nothing pending,

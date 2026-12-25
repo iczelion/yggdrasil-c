@@ -167,6 +167,30 @@
 - **24.12 (документация агента)**: собрана RAG-база docs/rag/ (11 файлов),
   WORKLOG.md (этот файл), AGENTS.md; синхронизированы свежие копии контрактов
   в docs/ репозитория.
+- **25.12 — служба Windows + жизненный цикл TAP (директива пользователя:
+  «аккуратно создавать TAP-интерфейс при старте и удалять при завершении»)**:
+  изучен оригинал yggdrasil-go 0.5.16 (MSI ServiceInstall/ServiceControl,
+  kardianos/minwinsvc, tun.Stop→WintunCloseAdapter — адаптер живёт только
+  пока работает процесс); эталон создания/удаления TAP — OpenVPN tapctl
+  (src/tapctl/tap.c). Реализовано: (A) `ygg_tuntap_create` — демон создаёт
+  устройство TAP-Windows при старте (SetupAPI, на XP — через явный INF-путь
+  из %windir%\INF, последовательность tapinstall), удаляет остаток прошлого
+  запуска, ждёт имя соединения; `ygg_tuntap_close` удаляет ТОЛЬКО свой
+  адаптер (DIF_REMOVE — как «Удалить» в диспетчере устройств); node.c —
+  create вместо open; (B) main.c: запуск службой SCM
+  (StartServiceCtrlDispatcherA/RegisterServiceCtrlHandlerExA,
+  Stop/Shutdown→STOP_PENDING→корректная остановка→STOPPED, паритет
+  minwinsvc), SetConsoleCtrlHandler, ключ -logto FILE|stdout; (C) Makefile
+  -lsetupapi, tools/windows/install-service.bat (зеркало ServiceInstall
+  MSI), docs/windows-service.md, обновлены rag/05,07,08 и контракт §2.9/§2.10.
+  Живые прогоны на XP (25.12): консольный цикл create→gettun true→кадры
+  IPv6→Ctrl-механика; жёсткое снятие→остаток удалён при следующем старте;
+  служба YggdrasilC: sc start→RUNNING+адаптер создан→gettun true→sc stop→
+  STOPPED→адаптер удалён из диспетчера устройств (ipconfig/реестр чисты),
+  повторный цикл — повторяемо. Грабли XP: newdev.dll без DiInstallDevice,
+  обязательный INF-путь (ошибка 87), имя соединения появляется не сразу,
+  netsh-«призрак» после удаления, опасность ctrl-событий в ssh-сессии
+  (подробно — rag/08-quirks.md). Коммиты: зеркало/XP — см. таблицу ниже.
 
 ---
 

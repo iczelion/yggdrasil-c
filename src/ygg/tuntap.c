@@ -10,6 +10,7 @@
  * pure Ethernet helpers work everywhere. */
 #include "yggdrasil/tuntap.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <setupapi.h>
+
+#ifndef INSTALLFLAG_FORCE /* newdev.h constant, not in every mingw header */
+#define INSTALLFLAG_FORCE 0x00000001
+#endif
 
 #include "yggdrasil/addr.h"
 
@@ -50,8 +56,10 @@ struct ygg_tuntap {
     CRITICAL_SECTION write_lock;
     int lock_ready;
     int closed;
+    int owned;      /* 1 = remove the adapter from the system on close */
     uint8_t mac[6];
     uint16_t mtu;
+    char guid[40];  /* NetCfgInstanceId "{...}" of the adapter */
     char os_name[128];
 };
 
@@ -61,10 +69,97 @@ static void tap_set_error(char *errbuf, size_t errcap, const char *message)
         snprintf(errbuf, errcap, "%s", message);
 }
 
+/* Find a TAP-Windows adapter instance. When want_name is non-NULL the
+ * adapter's connection name must match it exactly (case-insensitive);
+ * otherwise the first adapter found is returned. Copies the adapter's
+ * NetCfgInstanceId GUID, its connection name and (optionally) the driver
+ * ComponentId. Returns 0 on success. */
+static int tap_find_adapter_named(const char *want_name, char *guid,
+                                  size_t guidcap, char *name, size_t namecap,
+                                  char *component_out, size_t component_cap)
+{
+    HKEY klass;
+    LONG rc;
+    DWORD index;
+
+    rc = RegOpenKeyExA(HKEY_LOCAL_MACHINE, ADAPTER_CLASS_KEY, 0,
+                       KEY_READ, &klass);
+    if (rc != ERROR_SUCCESS)
+        return -1;
+    for (index = 0;; index++) {
+        char subkey[16];
+        char component[64];
+        char instance[64];
+        DWORD component_size;
+        DWORD instance_size;
+        DWORD type;
+        HKEY entry;
+        char conn_name[128];
+
+        snprintf(subkey, sizeof subkey, "%04lu", (unsigned long)index);
+        rc = RegOpenKeyExA(klass, subkey, 0, KEY_READ, &entry);
+        if (rc != ERROR_SUCCESS)
+            break; /* end of enumeration */
+        component_size = sizeof component;
+        type = 0;
+        rc = RegQueryValueExA(entry, "ComponentId", NULL, &type,
+                              (LPBYTE)component, &component_size);
+        if (rc != ERROR_SUCCESS || type != REG_SZ ||
+            _strnicmp(component, "tap", 3) != 0) {
+            RegCloseKey(entry);
+            continue;
+        }
+        instance_size = sizeof instance;
+        rc = RegQueryValueExA(entry, "NetCfgInstanceId", NULL, &type,
+                              (LPBYTE)instance, &instance_size);
+        RegCloseKey(entry);
+        if (rc != ERROR_SUCCESS || type != REG_SZ || instance[0] != '{')
+            continue;
+        snprintf(conn_name, sizeof conn_name, "%s", "TAP-Windows Adapter");
+        {
+            /* The human readable connection name lives under the network
+             * connections key for this instance. */
+            char path[256];
+            HKEY connection;
+            snprintf(path, sizeof path, "%s\\%s\\Connection", CONNECTIONS_KEY,
+                     instance);
+            if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ,
+                              &connection) == ERROR_SUCCESS) {
+                char value[128];
+                DWORD value_size = sizeof value;
+                if (RegQueryValueExA(connection, "Name", NULL, &type,
+                                     (LPBYTE)value,
+                                     &value_size) == ERROR_SUCCESS &&
+                    type == REG_SZ && value[0] != '\0')
+                    snprintf(conn_name, sizeof conn_name, "%s", value);
+                RegCloseKey(connection);
+            }
+        }
+        if (want_name != NULL && _stricmp(conn_name, want_name) != 0)
+            continue;
+        snprintf(guid, guidcap, "%s", instance);
+        snprintf(name, namecap, "%s", conn_name);
+        if (component_out != NULL && component_cap > 0)
+            snprintf(component_out, component_cap, "%s", component);
+        RegCloseKey(klass);
+        return 0;
+    }
+    RegCloseKey(klass);
+    return -1;
+}
+
 /* Find the first TAP-Windows adapter instance: copies its NetCfgInstanceId
  * GUID and its connection name. Returns 0 on success. */
 static int tap_find_adapter(char *guid, size_t guidcap, char *name,
                             size_t namecap)
+{
+    return tap_find_adapter_named(NULL, guid, guidcap, name, namecap,
+                                  NULL, 0);
+}
+
+/* Find a TAP-Windows adapter instance by its NetCfgInstanceId GUID and copy
+ * its connection name. Returns 0 on success. */
+static int tap_find_adapter_by_guid(const char *guid, char *name, size_t cap)
 {
     HKEY klass;
     LONG rc;
@@ -86,7 +181,7 @@ static int tap_find_adapter(char *guid, size_t guidcap, char *name,
         snprintf(subkey, sizeof subkey, "%04lu", (unsigned long)index);
         rc = RegOpenKeyExA(klass, subkey, 0, KEY_READ, &entry);
         if (rc != ERROR_SUCCESS)
-            break; /* end of enumeration */
+            break;
         component_size = sizeof component;
         type = 0;
         rc = RegQueryValueExA(entry, "ComponentId", NULL, &type,
@@ -100,15 +195,14 @@ static int tap_find_adapter(char *guid, size_t guidcap, char *name,
         rc = RegQueryValueExA(entry, "NetCfgInstanceId", NULL, &type,
                               (LPBYTE)instance, &instance_size);
         RegCloseKey(entry);
-        if (rc != ERROR_SUCCESS || type != REG_SZ || instance[0] != '{')
+        if (rc != ERROR_SUCCESS || type != REG_SZ ||
+            _stricmp(instance, guid) != 0)
             continue;
-        snprintf(guid, guidcap, "%s", instance);
-        snprintf(name, namecap, "%s", "TAP-Windows Adapter");
+        snprintf(name, cap, "%s", "TAP-Windows Adapter");
         {
-            /* The human readable connection name lives under the network
-             * connections key for this instance. */
             char path[256];
             HKEY connection;
+            int have_name = 0;
             snprintf(path, sizeof path, "%s\\%s\\Connection", CONNECTIONS_KEY,
                      instance);
             if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ,
@@ -118,15 +212,446 @@ static int tap_find_adapter(char *guid, size_t guidcap, char *name,
                 if (RegQueryValueExA(connection, "Name", NULL, &type,
                                      (LPBYTE)value,
                                      &value_size) == ERROR_SUCCESS &&
-                    type == REG_SZ && value[0] != '\0')
-                    snprintf(name, namecap, "%s", value);
+                    type == REG_SZ && value[0] != '\0') {
+                    snprintf(name, cap, "%s", value);
+                    have_name = 1;
+                }
                 RegCloseKey(connection);
             }
+            RegCloseKey(klass);
+            return have_name ? 0 : -1;
         }
-        RegCloseKey(klass);
-        return 0;
     }
     RegCloseKey(klass);
+    return -1;
+}
+
+/* A freshly created adapter gets its connection name (the "Local Area
+ * Connection N" text) only after the network stack has bound the driver.
+ * Wait up to attempts seconds for the name to appear. Returns 0 on
+ * success with the name copied. */
+static int tap_wait_connection_name(const char *guid, char *name, size_t cap,
+                                    int attempts)
+{
+    for (;;) {
+        if (tap_find_adapter_by_guid(guid, name, cap) == 0)
+            return 0;
+        if (--attempts <= 0)
+            return -1;
+        Sleep(1000);
+    }
+}
+
+/* ---- TAP-Windows adapter device lifecycle (SetupAPI) ----
+ * Create/remove sequences follow the OpenVPN tapctl implementation
+ * (src/tapctl/tap.c in the openvpn tree): the device node is registered
+ * with the PnP manager (DIF_REGISTERDEVICE) and the driver that is already
+ * installed on the system is attached to it (DiInstallDevice /
+ * UpdateDriverForPlugAndPlayDevices); removal is DIF_REMOVE on the exact
+ * device instance. No driver files are shipped by this project. */
+
+/* Network adapter device class {4D36E972-E325-11CE-BFC1-08002BE10318}. */
+static const GUID TAP_GUID_DEVCLASS_NET = {
+    0x4D36E972, 0xE325, 0x11CE,
+    {0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18}
+};
+
+/* Parse "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" (NetCfgInstanceId) into a
+ * GUID. Returns 0 on success. */
+static int tap_parse_guid(const char *text, GUID *out)
+{
+    unsigned long d0;
+    unsigned int d1, d2, d3[8];
+    int i;
+    if (text == NULL || out == NULL)
+        return -1;
+    if (text[0] == '{')
+        text++;
+    if (sscanf(text, "%8lx-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
+               &d0, &d1, &d2, &d3[0], &d3[1], &d3[2], &d3[3], &d3[4],
+               &d3[5], &d3[6], &d3[7]) != 11)
+        return -1;
+    out->Data1 = (unsigned long)d0;
+    out->Data2 = (unsigned short)d1;
+    out->Data3 = (unsigned short)d2;
+    for (i = 0; i < 8; i++)
+        out->Data4[i] = (unsigned char)d3[i];
+    return 0;
+}
+
+/* Read the NetCfgInstanceId of a device info element (tapctl
+ * get_net_adapter_guid, ANSI). Retries once per second up to attempts
+ * times while the registry key is still being populated. Returns 0 on
+ * success. */
+static int tap_devnode_netcfgid(HDEVINFO set, SP_DEVINFO_DATA *dev,
+                                int attempts, char *guid, size_t guidcap)
+{
+    HKEY key;
+    DWORD type;
+    DWORD size;
+    LONG rc;
+    if (attempts < 1)
+        return -1;
+    key = SetupDiOpenDevRegKey(set, dev, DICS_FLAG_GLOBAL, 0, DIREG_DRV,
+                               KEY_READ);
+    if (key == NULL || key == INVALID_HANDLE_VALUE)
+        return -1;
+    for (;;) {
+        char value[64];
+        size = sizeof value;
+        type = 0;
+        rc = RegQueryValueExA(key, "NetCfgInstanceId", NULL, &type,
+                              (LPBYTE)value, &size);
+        if (rc == ERROR_SUCCESS && type == REG_SZ && value[0] == '{') {
+            snprintf(guid, guidcap, "%s", value);
+            RegCloseKey(key);
+            return 0;
+        }
+        if (rc != ERROR_FILE_NOT_FOUND || --attempts <= 0)
+            break;
+        Sleep(1000); /* registry still being populated; tapctl parity */
+    }
+    RegCloseKey(key);
+    return -1;
+}
+
+/* Remove a device info element from the system (tapctl delete_device:
+ * DIF_REMOVE with global scope). Returns 0 on success. */
+static int tap_remove_devnode(HDEVINFO set, SP_DEVINFO_DATA *dev)
+{
+    SP_REMOVEDEVICE_PARAMS params;
+    memset(&params, 0, sizeof params);
+    params.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+    params.ClassInstallHeader.InstallFunction = DIF_REMOVE;
+    params.Scope = DI_REMOVEDEVICE_GLOBAL;
+    params.HwProfile = 0;
+    if (!SetupDiSetClassInstallParamsA(set, dev,
+                                       &params.ClassInstallHeader,
+                                       sizeof params))
+        return -1;
+    if (!SetupDiCallClassInstaller(DIF_REMOVE, set, dev))
+        return -1;
+    return 0;
+}
+
+/* Case-insensitive substring search (no shlwapi dependency). */
+static int tap_contains_nocase(const char *haystack, size_t length,
+                               const char *needle)
+{
+    size_t needle_length = strlen(needle);
+    size_t i;
+    if (needle_length == 0 || length < needle_length)
+        return 0;
+    for (i = 0; i + needle_length <= length; i++) {
+        size_t j = 0;
+        while (j < needle_length &&
+               tolower((unsigned char)haystack[i + j]) ==
+                   tolower((unsigned char)needle[j]))
+            j++;
+        if (j == needle_length)
+            return 1;
+    }
+    return 0;
+}
+
+/* Find the INF of an already installed driver in the Windows INF directory
+ * whose content mentions the given hardware ID (e.g. tap0901). Windows XP
+ * needs an explicit INF path for UpdateDriverForPlugAndPlayDevices (the
+ * classic "tapinstall install OemWin2k.inf TAP0901" sequence). Returns 0
+ * and the full path on success. */
+static int tap_find_driver_inf(const char *hwid, char *path, size_t pathcap)
+{
+    char inf_dir[MAX_PATH];
+    char pattern[MAX_PATH];
+    WIN32_FIND_DATAA find_data;
+    HANDLE find;
+    UINT length;
+
+    length = GetWindowsDirectoryA(inf_dir, sizeof inf_dir);
+    if (length == 0 || length >= sizeof inf_dir - 8)
+        return -1;
+    snprintf(pattern, sizeof pattern, "%s\\INF\\*.inf", inf_dir);
+    find = FindFirstFileA(pattern, &find_data);
+    if (find == INVALID_HANDLE_VALUE)
+        return -1;
+    do {
+        char full[MAX_PATH];
+        FILE *file;
+        char *buffer;
+        long size;
+        snprintf(full, sizeof full, "%s\\INF\\%s", inf_dir,
+                 find_data.cFileName);
+        file = fopen(full, "rb");
+        if (file == NULL)
+            continue;
+        if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 ||
+            size > 4L * 1024 * 1024 || fseek(file, 0, SEEK_SET) != 0) {
+            fclose(file);
+            continue;
+        }
+        buffer = (char *)malloc((size_t)size);
+        if (buffer == NULL) {
+            fclose(file);
+            continue;
+        }
+        if (fread(buffer, 1, (size_t)size, file) == (size_t)size &&
+            tap_contains_nocase(buffer, (size_t)size, hwid)) {
+            snprintf(path, pathcap, "%s", full);
+            free(buffer);
+            fclose(file);
+            FindClose(find);
+            return 0;
+        }
+        free(buffer);
+        fclose(file);
+    } while (FindNextFileA(find, &find_data));
+    FindClose(find);
+    return -1;
+}
+
+/* Remove half-created TAP-Windows device nodes (hardware ID tap*, no driver
+ * key) left behind by an interrupted adapter creation. Installed adapters
+ * always have a driver key and are never touched. */
+static void tap_cleanup_orphan_devnodes(void)
+{
+    HDEVINFO set;
+    DWORD index;
+    int removed = 0;
+
+    set = SetupDiGetClassDevsA(&TAP_GUID_DEVCLASS_NET, NULL, NULL, 0);
+    if (set == INVALID_HANDLE_VALUE)
+        return;
+    for (index = 0;; index++) {
+        if (removed >= 16)
+            break; /* hard bound: never spin here */
+        SP_DEVINFO_DATA dev;
+        char hwid[256];
+        DWORD type = 0;
+        DWORD size = sizeof hwid;
+        int is_tap = 0;
+        const char *p;
+        HKEY key;
+
+        memset(&dev, 0, sizeof dev);
+        dev.cbSize = sizeof dev;
+        if (!SetupDiEnumDeviceInfo(set, index, &dev))
+            break;
+        if (!SetupDiGetDeviceRegistryPropertyA(set, &dev, SPDRP_HARDWAREID,
+                                              &type, (LPBYTE)hwid,
+                                              sizeof hwid, &size) ||
+            (type != REG_SZ && type != REG_MULTI_SZ))
+            continue;
+        p = hwid;
+        while (*p != '\0') {
+            if (_strnicmp(p, "tap", 3) == 0 &&
+                (_stricmp(p, "tap0901") == 0 ||
+                 _stricmp(p, "root\\tap0901") == 0 ||
+                 _stricmp(p, "tap0801") == 0))
+                is_tap = 1;
+            p += strlen(p) + 1;
+        }
+        if (!is_tap)
+            continue;
+        key = SetupDiOpenDevRegKey(set, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DRV,
+                                   KEY_READ);
+        if (key != NULL && key != INVALID_HANDLE_VALUE) {
+            RegCloseKey(key); /* healthy installed adapter - keep */
+            continue;
+        }
+        fprintf(stderr,
+                "tun: removing orphan TAP-Windows device node left by an "
+                "earlier failed adapter creation\n");
+        (void)fflush(stderr);
+        if (tap_remove_devnode(set, &dev) == 0) {
+            removed++;
+            index = (DWORD)-1; /* restart enumeration after removal */
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+}
+
+/* Create a fresh TAP-Windows adapter device in the system and attach the
+ * already installed driver to it (tapctl tap_create_adapter). On success
+ * the adapter's NetCfgInstanceId GUID is stored in guid. On failure
+ * nothing is left installed. Returns 0 on success. */
+static int tap_create_adapter_device(char *guid, size_t guidcap,
+                                     char *errbuf, size_t errcap)
+{
+    HDEVINFO set;
+    SP_DEVINFO_DATA dev;
+    char class_name[MAX_PATH];
+    char hwid[64];
+    const char *candidates[3];
+    int candidate_count = 0;
+    int i;
+    BOOL reboot = FALSE;
+    HMODULE newdev;
+    DWORD last_error = ERROR_SUCCESS;
+    char component[64];
+
+    /* Prefer the hardware ID proven to work on this system (the existing
+     * adapter's ComponentId), then the well-known TAP-Windows IDs. */
+    hwid[0] = '\0';
+    if (tap_find_adapter_named(NULL, component, 0, NULL, 0,
+                               component, sizeof component) == 0 &&
+        component[0] != '\0') {
+        snprintf(hwid, sizeof hwid, "%s", component);
+        candidates[candidate_count++] = hwid;
+    }
+    candidates[candidate_count++] = "tap0901";
+    candidates[candidate_count++] = "root\\tap0901";
+
+    set = SetupDiCreateDeviceInfoList(&TAP_GUID_DEVCLASS_NET, NULL);
+    if (set == INVALID_HANDLE_VALUE) {
+        tap_set_error(errbuf, errcap,
+                      "SetupDiCreateDeviceInfoList failed");
+        return -1;
+    }
+    if (!SetupDiClassNameFromGuidA(&TAP_GUID_DEVCLASS_NET, class_name,
+                                   sizeof class_name, NULL)) {
+        tap_set_error(errbuf, errcap, "SetupDiClassNameFromGuid failed");
+        SetupDiDestroyDeviceInfoList(set);
+        return -1;
+    }
+    /* Register the device node, then attach the installed driver. Each
+     * hardware ID candidate is tried on a fresh device node; a node whose
+     * driver install fails is removed again (careful cleanup). */
+    for (i = 0; i < candidate_count; i++) {
+        char hwid_multi[128];
+        size_t hwid_len = strlen(candidates[i]);
+        memset(&dev, 0, sizeof dev);
+        dev.cbSize = sizeof dev;
+        if (hwid_len + 2 > sizeof hwid_multi)
+            continue;
+        memset(hwid_multi, 0, sizeof hwid_multi);
+        memcpy(hwid_multi, candidates[i], hwid_len); /* MULTI_SZ: two NULs */
+        if (!SetupDiCreateDeviceInfoA(set, class_name, &TAP_GUID_DEVCLASS_NET,
+                                      "TAP-Windows Adapter V9", NULL,
+                                      DICD_GENERATE_ID, &dev))
+            continue;
+        (void)SetupDiSetSelectedDevice(set, &dev);
+        if (!SetupDiSetDeviceRegistryPropertyA(set, &dev, SPDRP_HARDWAREID,
+                                               (const BYTE *)hwid_multi,
+                                               (DWORD)(hwid_len + 2))) {
+            last_error = GetLastError();
+            continue;
+        }
+        if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &dev)) {
+            last_error = GetLastError();
+            continue;
+        }
+        /* Driver install from the driver already present in the system.
+         * Three strategies, in order:
+         *  1. DiInstallDevice(NULL) - best driver in the store, the tapctl
+         *     sequence (Windows Vista and later);
+         *  2. UpdateDriverForPlugAndPlayDevices with the INF found in the
+         *     Windows INF directory - the classic tapinstall sequence
+         *     ("tapinstall install OemWin2k.inf TAP0901") that works on
+         *     Windows XP, where DiInstallDevice does not exist and the INF
+         *     path must be explicit;
+         *  3. UpdateDriverForPlugAndPlayDevices with a NULL path.
+         * All functions live in newdev.dll and are resolved at run time
+         * (mingw does not import them). */
+        newdev = LoadLibraryA("newdev.dll");
+        if (newdev != NULL) {
+            typedef BOOL(WINAPI * di_install_fn)(HWND, HDEVINFO,
+                                                 SP_DEVINFO_DATA *, void *,
+                                                 DWORD, BOOL *);
+            typedef BOOL(WINAPI * update_driver_fn)(HWND, const char *,
+                                                    const char *, DWORD,
+                                                    BOOL *);
+            di_install_fn install_fn = (di_install_fn)(void *)
+                GetProcAddress(newdev, "DiInstallDevice");
+            update_driver_fn update_fn = (update_driver_fn)(void *)
+                GetProcAddress(newdev, "UpdateDriverForPlugAndPlayDevicesA");
+            char inf_path[MAX_PATH];
+            last_error = ERROR_GEN_FAILURE;
+            reboot = FALSE;
+            if (install_fn != NULL &&
+                install_fn(NULL, set, &dev, NULL, 0, &reboot)) {
+                last_error = ERROR_SUCCESS; /* attached from the store */
+            } else if (update_fn != NULL &&
+                       tap_find_driver_inf(candidates[i], inf_path,
+                                           sizeof inf_path) == 0 &&
+                       (reboot = FALSE, 1) &&
+                       update_fn(NULL, candidates[i], inf_path,
+                                 INSTALLFLAG_FORCE, &reboot)) {
+                last_error = ERROR_SUCCESS; /* XP: attached from the INF */
+            } else if (update_fn != NULL &&
+                       (reboot = FALSE, 1) &&
+                       update_fn(NULL, candidates[i], NULL,
+                                 INSTALLFLAG_FORCE, &reboot)) {
+                last_error = ERROR_SUCCESS; /* default driver path */
+            } else {
+                last_error = GetLastError();
+            }
+            FreeLibrary(newdev);
+        } else {
+            last_error = GetLastError();
+        }
+        if (last_error == ERROR_SUCCESS) {
+            if (tap_devnode_netcfgid(set, &dev, 30, guid, guidcap) == 0) {
+                SetupDiDestroyDeviceInfoList(set);
+                return 0;
+            }
+            last_error = GetLastError();
+        }
+        /* careful cleanup: never leave a half-installed device node */
+        (void)tap_remove_devnode(set, &dev);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    if (errbuf != NULL && errcap > 0)
+        snprintf(errbuf, errcap,
+                 "could not create a TAP-Windows adapter (is the OpenVPN "
+                 "TAP-Windows driver installed? error %lu)",
+                 (unsigned long)last_error);
+    return -1;
+}
+
+/* Remove the TAP-Windows adapter with the given NetCfgInstanceId GUID from
+ * the system. Only the exact adapter is touched. Returns 0 on success. */
+static int tap_delete_adapter_device(const char *guid_text,
+                                     char *errbuf, size_t errcap)
+{
+    GUID target;
+    HDEVINFO set;
+    DWORD index;
+
+    if (tap_parse_guid(guid_text, &target) != 0) {
+        tap_set_error(errbuf, errcap, "bad adapter GUID");
+        return -1;
+    }
+    set = SetupDiGetClassDevsA(&TAP_GUID_DEVCLASS_NET, NULL, NULL,
+                               DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) {
+        tap_set_error(errbuf, errcap, "SetupDiGetClassDevs failed");
+        return -1;
+    }
+    for (index = 0;; index++) {
+        SP_DEVINFO_DATA dev;
+        char guid[64];
+        GUID current;
+        memset(&dev, 0, sizeof dev);
+        dev.cbSize = sizeof dev;
+        if (!SetupDiEnumDeviceInfo(set, index, &dev))
+            break;
+        if (tap_devnode_netcfgid(set, &dev, 1, guid, sizeof guid) != 0)
+            continue;
+        if (tap_parse_guid(guid, &current) != 0)
+            continue;
+        if (memcmp(&target, &current, sizeof(GUID)) != 0)
+            continue;
+        if (tap_remove_devnode(set, &dev) != 0) {
+            tap_set_error(errbuf, errcap,
+                          "could not remove the TAP-Windows adapter device");
+            SetupDiDestroyDeviceInfoList(set);
+            return -1;
+        }
+        SetupDiDestroyDeviceInfoList(set);
+        return 0;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    tap_set_error(errbuf, errcap, "TAP-Windows adapter not found");
     return -1;
 }
 
@@ -146,34 +671,18 @@ static void tap_rename_adapter(ygg_tuntap *t, const char *new_name)
         snprintf(t->os_name, sizeof t->os_name, "%s", new_name);
 }
 
-int ygg_tuntap_open(ygg_tuntap **out, const char *preferred_name, uint16_t mtu,
-                    char *errbuf, size_t errcap)
+/* Open the device handle of an already chosen adapter and configure it.
+ * On success t->handle, mac, mtu and media status are live and the
+ * connection has been renamed to preferred_name. On failure the device is
+ * closed and freed; -1 is returned with errbuf set. */
+static int tap_finish_open(ygg_tuntap *t, const char *guid,
+                           const char *preferred_name, uint16_t mtu,
+                           char *errbuf, size_t errcap)
 {
-    ygg_tuntap *t;
-    char guid[64];
     char path[128];
     ULONG status = TRUE;
     DWORD bytes = 0;
 
-    if (out == NULL) {
-        tap_set_error(errbuf, errcap, "invalid arguments");
-        return -1;
-    }
-    *out = NULL;
-    t = (ygg_tuntap *)calloc(1, sizeof *t);
-    if (t == NULL) {
-        tap_set_error(errbuf, errcap, "out of memory");
-        return -1;
-    }
-    t->handle = INVALID_HANDLE_VALUE;
-    if (tap_find_adapter(guid, sizeof guid, t->os_name,
-                         sizeof t->os_name) != 0) {
-        tap_set_error(errbuf, errcap,
-                      "no TAP-Windows adapter found (is the OpenVPN TAP "
-                      "driver installed?)");
-        free(t);
-        return -1;
-    }
     snprintf(path, sizeof path, "\\\\.\\Global\\%s.tap", guid);
     t->handle = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -219,6 +728,93 @@ int ygg_tuntap_open(ygg_tuntap **out, const char *preferred_name, uint16_t mtu,
         return -1;
     }
     tap_rename_adapter(t, preferred_name);
+    return 0;
+}
+
+int ygg_tuntap_open(ygg_tuntap **out, const char *preferred_name, uint16_t mtu,
+                    char *errbuf, size_t errcap)
+{
+    ygg_tuntap *t;
+    char guid[64];
+
+    if (out == NULL) {
+        tap_set_error(errbuf, errcap, "invalid arguments");
+        return -1;
+    }
+    *out = NULL;
+    t = (ygg_tuntap *)calloc(1, sizeof *t);
+    if (t == NULL) {
+        tap_set_error(errbuf, errcap, "out of memory");
+        return -1;
+    }
+    t->handle = INVALID_HANDLE_VALUE;
+    if (tap_find_adapter(guid, sizeof guid, t->os_name,
+                         sizeof t->os_name) != 0) {
+        tap_set_error(errbuf, errcap,
+                      "no TAP-Windows adapter found (is the OpenVPN TAP "
+                      "driver installed?)");
+        free(t);
+        return -1;
+    }
+    snprintf(t->guid, sizeof t->guid, "%s", guid);
+    if (tap_finish_open(t, guid, preferred_name, mtu, errbuf, errcap) != 0)
+        return -1;
+    *out = t;
+    return 0;
+}
+
+int ygg_tuntap_create(ygg_tuntap **out, const char *preferred_name,
+                      uint16_t mtu, char *errbuf, size_t errcap)
+{
+    ygg_tuntap *t;
+    char guid[64];
+    char name[128];
+
+    if (out == NULL || preferred_name == NULL || preferred_name[0] == '\0') {
+        tap_set_error(errbuf, errcap, "invalid arguments");
+        return -1;
+    }
+    *out = NULL;
+    /* Careful lifecycle, matching yggdrasil-go 0.5.16 (wintun creates the
+     * adapter at startup and removes it at shutdown): half-created device
+     * nodes are cleaned up, a leftover adapter with our exact name from a
+     * previous run is removed, then a fresh adapter is created and is
+     * owned by this handle. */
+    tap_cleanup_orphan_devnodes();
+    if (tap_find_adapter_named(preferred_name, guid, sizeof guid, name,
+                               sizeof name, NULL, 0) == 0) {
+        fprintf(stderr,
+                "tun: removing stale TAP-Windows adapter \"%s\" left from a "
+                "previous run\n", name);
+        (void)fflush(stderr);
+        if (tap_delete_adapter_device(guid, errbuf, errcap) != 0)
+            return -1;
+    }
+    if (tap_create_adapter_device(guid, sizeof guid, errbuf, errcap) != 0)
+        return -1;
+    /* The connection name appears a few seconds after the driver binds;
+     * renaming and address configuration need the real name. */
+    if (tap_wait_connection_name(guid, name, sizeof name, 30) != 0) {
+        snprintf(name, sizeof name, "%s", "TAP-Windows Adapter V9");
+        fprintf(stderr,
+                "tun: the new adapter has no connection name yet; trying to "
+                "use it anyway\n");
+        (void)fflush(stderr);
+    }
+    t = (ygg_tuntap *)calloc(1, sizeof *t);
+    if (t == NULL) {
+        tap_set_error(errbuf, errcap, "out of memory");
+        return -1;
+    }
+    t->handle = INVALID_HANDLE_VALUE;
+    t->owned = 1;
+    snprintf(t->guid, sizeof t->guid, "%s", guid);
+    snprintf(t->os_name, sizeof t->os_name, "%s", name);
+    fprintf(stderr, "tun: created TAP-Windows adapter \"%s\"\n",
+            preferred_name);
+    (void)fflush(stderr);
+    if (tap_finish_open(t, guid, preferred_name, mtu, errbuf, errcap) != 0)
+        return -1;
     *out = t;
     return 0;
 }
@@ -227,6 +823,9 @@ void ygg_tuntap_close(ygg_tuntap *t)
 {
     ULONG status = FALSE;
     DWORD bytes = 0;
+    int owned;
+    char guid[40];
+    char os_name[128];
     if (t == NULL)
         return;
     if (t->lock_ready)
@@ -249,7 +848,25 @@ void ygg_tuntap_close(ygg_tuntap *t)
         CloseHandle(t->read_event);
         t->read_event = NULL;
     }
+    owned = t->owned;
+    snprintf(guid, sizeof guid, "%s", t->guid);
+    snprintf(os_name, sizeof os_name, "%s", t->os_name);
     free(t);
+    /* The daemon owns the adapter it created: remove it from the system on
+     * exit (yggdrasil-go 0.5.16 parity - WintunCloseAdapter does the same
+     * for the wintun interface). */
+    if (owned && guid[0] != '\0') {
+        if (tap_delete_adapter_device(guid, NULL, 0) == 0) {
+            fprintf(stderr, "tun: removed TAP-Windows adapter \"%s\"\n",
+                    os_name);
+            (void)fflush(stderr);
+        } else {
+            fprintf(stderr,
+                    "tun: could not remove TAP-Windows adapter \"%s\"; it "
+                    "remains installed in the system\n", os_name);
+            (void)fflush(stderr);
+        }
+    }
 }
 
 int ygg_tuntap_read(ygg_tuntap *t, uint8_t *frame, size_t capacity,
@@ -426,6 +1043,12 @@ int ygg_tuntap_open(ygg_tuntap **out, const char *preferred_name, uint16_t mtu,
     if (errbuf != NULL && errcap > 0)
         snprintf(errbuf, errcap, "TAP-Windows is only available on Windows");
     return -1;
+}
+
+int ygg_tuntap_create(ygg_tuntap **out, const char *preferred_name,
+                      uint16_t mtu, char *errbuf, size_t errcap)
+{
+    return ygg_tuntap_open(out, preferred_name, mtu, errbuf, errcap);
 }
 
 void ygg_tuntap_close(ygg_tuntap *t) { (void)t; }

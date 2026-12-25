@@ -32,6 +32,13 @@
   переключатель `IfBackend: auto|wintun|tap` (C-расширение ради XP,
   input-only; вывод genconf байт-совместим с Go). Живая матрица на XP зелёная,
   test_ygg_config 73/0 (+13).
+- **Служба Windows + жизненный цикл TAP (B15)** — ВЫПОЛНЕНО 2026-12-25
+  (XP, живые прогоны зелёные): yggdrasil-c работает службой Windows
+  (StartServiceCtrlDispatcherA, Stop/Shutdown → корректная остановка, паритет
+  minwinsvc/yggdrasil-go 0.5.16), `-logto FILE|stdout`, установка службы —
+  `tools/windows/install-service.bat` (зеркало ServiceInstall MSI), TAP-адаптер
+  создаётся при старте и удаляется из диспетчера устройств при завершении
+  (паритет wintun CreateAdapter/CloseAdapter). См. docs/windows-service.md.
 
 ## Девиации [~] (осознанные, задокументированы)
 

@@ -10,7 +10,7 @@ LIBS    :=
 ifeq ($(OS),Windows_NT)
   CFLAGS  += -D_WIN32_WINNT=0x0501 -m32
   LDFLAGS += -m32
-  LIBS    += -ladvapi32 -lws2_32 -liphlpapi
+  LIBS    += -ladvapi32 -lws2_32 -liphlpapi -lsetupapi
   YGG_ADDR_TEST := test_ygg_addr.exe
   YGG_IP6_TEST  := test_ygg_ip6.exe
   YGG_ICMP6_TEST := test_ygg_icmp6.exe

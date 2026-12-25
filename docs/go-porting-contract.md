@@ -285,12 +285,35 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
   -genconf/-normaliseconf не выводится, Go игнорирует незнакомые поля).
   Приоритет выбора бэкенда: `IfBackend` > `YGG_TUN_BACKEND` (тестовый) >
   `auto` (wintun, при недоступности TAP-fallback на XP).
+- Жизненный цикл TUN как в оригинале (2026-12-25, по директиве
+  пользователя): в yggdrasil-go 0.5.16 wintun-адаптер создаётся при старте
+  (`CreateAdapter`) и УДАЛЯЕТСЯ при остановке (`CloseAdapter` в `tun.Stop`)
+  — интерфейс живёт только пока работает процесс. C-порт повторяет это
+  для TAP-Windows: при старте демон создаёт устройство TAP-Windows
+  Adapter V9 средствами SetupAPI (последовательность OpenVPN tapctl;
+  драйвер берётся уже установленный в системе, свои файлы не
+  распространяются), при завершении удаляет его (DIF_REMOVE) — как
+  «Удалить» в диспетчере устройств Windows; остаток от аварийного
+  завершения удаляется при следующем старте. См. `docs/windows-service.md`.
 
 ### 2.10. cmd/yggdrasil — CLI демона  [OK → src/main.c, src/yggstack/]
 `yggdrasil -genconf [-json] -useconffile/-c -autoconf …`. C-CLI
 (`yggdrasil-c --config FILE [-host-udp HOST:PORT] [-genconf [-json]]`,
 `yggstack-c`) повторяет словарь демона. **Админ-клиент `yggdrasilctl` —
 ОТДЕЛЬНАЯ программа и в C-порт НЕ ПЕРЕНЕСЕНА — см. §2.11.**
+- Служба Windows (2026-12-25, по директиве пользователя; yggdrasil-go
+  0.5.16: регистрация только установщиком MSI, реакция на SCM через
+  kardianos/minwinsvc). C-порт: при запуске из-под SCM демон работает
+  службой (`StartServiceCtrlDispatcherA` с пустым именем, как
+  `svc.Run("")` в оригинале): RegisterServiceCtrlHandlerExA,
+  START_PENDING→RUNNING сразу, команды Stop/Shutdown → STOP_PENDING →
+  корректная остановка узла → STOPPED (Interrogate поддерживается).
+  Консольный режим: SetConsoleCtrlHandler (Ctrl+C/Ctrl+Break/закрытие
+  окна/выход из системы) → та же корректная остановка. Ключ `-logto
+  FILE|stdout` (паритет аргументов MSI: службе некуда писать в консоль).
+  Регистрация службы — `tools/windows/install-service.bat` (зеркало
+  ServiceInstall MSI: LocalSystem, auto, own process, NetworkProvider,
+  normal). Подробно: `docs/windows-service.md`.
 
 ---
 

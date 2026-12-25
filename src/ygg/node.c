@@ -2050,8 +2050,11 @@ static void node_tun_start(ygg_node *node)
         (void)fflush(stderr);
         return;
     }
-    if (ygg_tuntap_open(&node->tun, ifname, 0u, errbuf,
-                        sizeof errbuf) != 0) {
+    /* The daemon owns the TAP-Windows adapter lifecycle (yggdrasil-go
+     * 0.5.16 parity): the interface is created when the node starts and
+     * removed from the system when the node stops. */
+    if (ygg_tuntap_create(&node->tun, ifname, 0u, errbuf,
+                          sizeof errbuf) != 0) {
         fprintf(stderr,
                 "tun: %s; continuing without a TUN/TAP interface\n", errbuf);
         (void)fflush(stderr);

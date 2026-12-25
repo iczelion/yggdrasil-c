@@ -11,6 +11,9 @@
  стенд: cnode :19500,                  служба yggstackd :9001       Go-служба Yggdrasil :9001
  yggstack :1080/:2223/:2227/:2228       freeSSHd :2288               (yggdrasil.exe 0.5.15, PID 2872)
  транспорт /tmp/yggstack/yggstack      msysgit C:\Git               Win32-OpenSSH :22
+                                       служба YggdrasilC (наш демон, install-service.bat;
+                                       конфиг C:\yggtemp\btap.conf, admin :19001;
+                                       лог %ALLUSERSPROFILE%\Yggdrasil\yggdrasil.log)
 ```
 
 ## Песочница (/home/user)
