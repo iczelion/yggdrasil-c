@@ -304,7 +304,9 @@ static void node_format_sockaddr(char *buf, size_t cap, int is_v6,
                         (socklen_t)sizeof host, NULL, 0,
                         NI_NUMERICHOST) != 0)
             snprintf(host, sizeof host, "?");
-        if (scope != 0)
+        if (scope != 0 && strchr(host, '%') == NULL)
+            /* getnameinfo may already render the zone (%4); Go prints
+             * it exactly once. */
             snprintf(buf, cap, "[%s%%%u]:%u", host, (unsigned)scope,
                      (unsigned)port);
         else
@@ -353,6 +355,39 @@ static void node_conn_name(iw_conn *conn,
                                              &port)
                    : iw_tcp_conn_peer_addr6(conn, &is_v6, addr, &scope,
                                             &port);
+    if (ok != 0) {
+        /* Fallback chain: the endpoint scheme does not always describe
+         * the wrapped connection (e.g. multicast TLS accepts). Every
+         * helper is ops-checked, so trying the others is safe. */
+        if (local)
+            ok = ygg_tls_conn_local_addr6(conn, &is_v6, addr, &scope, &port);
+        else
+            ok = ygg_tls_conn_peer_addr6(conn, &is_v6, addr, &scope, &port);
+    }
+    if (ok != 0) {
+        if (local)
+            ok = ygg_ws_conn_local_addr6(conn, &is_v6, addr, &scope, &port);
+        else
+            ok = ygg_ws_conn_peer_addr6(conn, &is_v6, addr, &scope, &port);
+    }
+    if (ok != 0) {
+        if (local)
+            ok = ygg_quic_conn_local_addr6(conn, &is_v6, addr, &scope, &port);
+        else
+            ok = ygg_quic_conn_peer_addr6(conn, &is_v6, addr, &scope, &port);
+    }
+    if (ok != 0) {
+        if (local)
+            ok = ygg_udp_conn_local_addr6(conn, &is_v6, addr, &scope, &port);
+        else
+            ok = ygg_udp_conn_peer_addr6(conn, &is_v6, addr, &scope, &port);
+    }
+    if (ok != 0) {
+        if (local)
+            ok = iw_tcp_conn_local_addr6(conn, &is_v6, addr, &scope, &port);
+        else
+            ok = iw_tcp_conn_peer_addr6(conn, &is_v6, addr, &scope, &port);
+    }
     if (ok == 0)
         node_format_sockaddr(buf, cap, is_v6, addr, scope, port);
 }
