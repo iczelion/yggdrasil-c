@@ -1,4 +1,4 @@
-/* yggdrasil-c: typed loader for yggdrasil-go 0.5.15 NodeConfig. */
+/* yggdrasil-c: typed loader for yggdrasil-go 0.5.16 NodeConfig. */
 #include "yggdrasil/config.h"
 #include "ironwood/iw_crypto.h"
 

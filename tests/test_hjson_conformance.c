@@ -7,7 +7,7 @@
  *   hjson.Unmarshal -> encoding/json Marshal (compact, sorted keys)
  * which is exactly what the Go nodes do with HJSON input.
  *
- * Coverage beyond tests/fixtures/genconf-0.5.15.hjson: comments (hash, line,
+ * Coverage beyond tests/fixtures/genconf-0.5.16.hjson: comments (hash, line,
  * block, trailing), bare strings, rootless braces, root array, root scalars,
  * multiline strings, quoted/bare keys, duplicate keys (last wins, Go map
  * semantics), numbers in every form (integers, floats, exponents, -0,

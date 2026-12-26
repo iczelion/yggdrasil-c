@@ -2,7 +2,7 @@
 
 ## Acceptance requirement
 
-The daemon uses the `NodeConfig` schema from **yggdrasil-go 0.5.15** and accepts
+The daemon uses the `NodeConfig` schema from **yggdrasil-go 0.5.16** and accepts
 JSON plus the HJSON forms produced by Yggdrasil configuration files. Keep the
 upstream field names, types, and platform defaults; do not introduce a private
 configuration schema. Unknown fields are ignored, known fields with invalid
@@ -57,7 +57,7 @@ The field is input-only. Like Go's handling of unknown fields, a Go
 yggdrasil binary ignores it, and this port never emits it from
 `-genconf`/`-normaliseconf`, so generated configuration output stays
 byte-compatible with the Go release (guarded by the fixture
-`tests/fixtures/genconf-0.5.15.hjson` and `test_ygg_config`). An invalid
+`tests/fixtures/genconf-0.5.16.hjson` and `test_ygg_config`). An invalid
 value fails the load with `IfBackend: expected "auto", "wintun" or "tap"`.
 Precedence: `IfBackend` in the config file wins over the `YGG_TUN_BACKEND`
 environment override (kept for testing), which wins over `auto`.
@@ -93,7 +93,7 @@ both are absent/empty, the default random key remains.
 
 ## Tests
 
-`tests/fixtures/genconf-0.5.15.hjson` is a representative, upstream-shaped
+`tests/fixtures/genconf-0.5.16.hjson` is a representative, upstream-shaped
 `-genconf` HJSON fixture. The Windows x86 `test_ygg_config.exe` suite exercises
 the fixture and file API, JSON input, schema fields, Windows defaults,
 unknown-field handling, wrong types, nested `NodeInfo`, and `PrivateKeyPath`
@@ -110,7 +110,7 @@ v4.7.1; expected outputs generated with `hjson.Unmarshal` followed by
 input). `tests/fixtures/hjson/` holds 21 documents plus their
 `*.expected.json` reference renderings; `tests/test_hjson_conformance.c`
 compares parse+render byte-for-byte (105 checks, all passing). Coverage
-beyond `genconf-0.5.15.hjson`: hash/line/block/trailing comments, bare
+beyond `genconf-0.5.16.hjson`: hash/line/block/trailing comments, bare
 strings, rootless braces, root arrays, root scalars (`42`, `"str"`),
 multiline strings, quoted/bare/weird keys, trailing commas, unicode escapes,
 braces inside strings.

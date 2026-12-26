@@ -159,8 +159,8 @@ def main():
         raise SystemExit("session probe not found; run `mingw32-make session-interop-probe`")
     version=subprocess.check_output([args.reference,"-version"],
                                     universal_newlines=True,stderr=subprocess.STDOUT)
-    if "0.5.15" not in version:
-        raise SystemExit("reference binary must be yggdrasil-go 0.5.15; got: "+version)
+    if "0.5.16" not in version:
+        raise SystemExit("reference binary must be yggdrasil-go 0.5.16; got: "+version)
     work=tempfile.mkdtemp(prefix="yggdrasil-c-session-interop-")
     try:
         shared="ironwood-session-interoperability"

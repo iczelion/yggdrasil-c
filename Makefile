@@ -264,7 +264,7 @@ $(YGG_HJSON_CONF_TEST): tests/test_hjson_conformance.c src/ygg/hjson.c src/ygg/j
 $(YGG_KEYSEED_TEST): tests/test_keyseed.c ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_keyseed.c ironwood/libironwood.a $(LIBS)
 
-$(YGG_CONFIG_TEST): tests/test_config.c tests/fixtures/genconf-0.5.15.hjson \
+$(YGG_CONFIG_TEST): tests/test_config.c tests/fixtures/genconf-0.5.16.hjson \
                     src/ygg/config.c src/ygg/hjson.c include/yggdrasil/config.h \
                     include/yggdrasil/hjson.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_config.c \
@@ -440,10 +440,12 @@ $(YGG_TLS_TEST): tests/test_link_tls.c src/ygg/tls13.c src/ygg/tls13_crypto.c \
 	    src/ygg/tls13_crypto.c ironwood/libironwood.a $(LIBS)
 
 $(YGG_STUN_TEST): tests/test_stun.c src/ygg/stun_client.c src/ygg/udp_link.c \
+                  third_party/kcp/ikcp.c \
                   include/yggdrasil/stun_client.h include/yggdrasil/udp_link.h \
-                  ironwood/libironwood.a
+                  third_party/kcp/ikcp.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_stun.c src/ygg/stun_client.c \
-	    src/ygg/udp_link.c ironwood/libironwood.a $(LIBS)
+	    src/ygg/udp_link.c third_party/kcp/ikcp.c \
+	    ironwood/libironwood.a $(LIBS)
 
 $(YGG_KCP_LINK_TEST): tests/test_kcp_link.c src/ygg/udp_link.c \
                       src/ygg/stun_client.c third_party/kcp/ikcp.c \

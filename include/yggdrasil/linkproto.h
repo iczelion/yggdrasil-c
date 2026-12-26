@@ -5,7 +5,7 @@
  * binding used by InterfacePeers / admin addPeer "interface" (Go
  * linkTCP.dialerFor semantics).
  *
- * Reference: yggdrasil-go v0.5.15 src/core/link_{ws,wss,socks,unix,tcp}.go.
+ * Reference: yggdrasil-go v0.5.16 src/core/link_{ws,wss,socks,unix,tcp}.go.
  * See docs/link-compatibility.md for the conformance notes. */
 #ifndef YGGDRASIL_LINKPROTO_H
 #define YGGDRASIL_LINKPROTO_H

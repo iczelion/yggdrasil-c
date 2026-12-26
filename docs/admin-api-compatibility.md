@@ -1,6 +1,6 @@
-# Admin API (AdminListen) — compatibility specification (yggdrasil-go 0.5.15)
+# Admin API (AdminListen) — compatibility specification (yggdrasil-go 0.5.16)
 
-Source of truth: yggdrasil-go v0.5.15 `src/admin/*.go`, `src/core/api.go`,
+Source of truth: yggdrasil-go v0.5.16 `src/admin/*.go`, `src/core/api.go`,
 `src/core/nodeinfo.go`, ironwood `network/debug.go` + `encrypted/debug.go`,
 captured live from `C:\Program Files\Yggdrasil\yggdrasil.exe` (probe dumps:
 `probe_admin_dump.json`, `probe_admin_dump2.json`).
@@ -77,7 +77,7 @@ Envelope rules (verified live):
   * removePeer: `peer is not configured`
   * getNodeInfo: `timed out waiting for response`
 
-## 3. Command surface (v0.5.15 `list` output)
+## 3. Command surface (v0.5.16 `list` output)
 
 | command | fields | status in yggdrasil-c |
 |---|---|---|
@@ -116,12 +116,12 @@ command name, lowercase names, exact descriptions from the table below:
 ### getSelf
 
 ```json
-{"build_name":"yggdrasil","build_version":"0.5.15","key":"<64 hex>",
+{"build_name":"yggdrasil","build_version":"0.5.16","key":"<64 hex>",
  "address":"201:…:8fe5","routing_entries":2,"subnet":"301:…::/64"}
 ```
 
 * `build_name`/`build_version`: version.BuildName/BuildVersion →
-  `"yggdrasil"` / `"0.5.15"`.
+  `"yggdrasil"` / `"0.5.16"`.
 * `key` = hex(ed25519 pubkey). `address` = yggdrasil IPv6 (RFC 5952
   lowercase-compressed), `subnet` = `301:…::/64`.
 * `routing_entries` = len(ironwood router.infos) — number of known tree

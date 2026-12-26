@@ -1,5 +1,5 @@
 /* yggdrasil-c: minimal TLS 1.3 engine (RFC 8446) for tls:// and wss://
- * peering links. Matches what yggdrasil-go 0.5.15 speaks: TLS 1.3 only,
+ * peering links. Matches what yggdrasil-go 0.5.16 speaks: TLS 1.3 only,
  * self-signed Ed25519 certificates, no chain verification (identity is
  * established by the link handshake that runs inside the tunnel).
  *

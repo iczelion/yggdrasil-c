@@ -3,7 +3,7 @@
 ## Implemented slice
 
 The runtime implements the TCP/IPv4 link setup path used by yggdrasil-go
-0.5.15:
+0.5.16:
 
 - Parses standard `tcp://HOST:PORT` peer and listener endpoints.
 - Exchanges the six-byte `meta` header and signed TLVs for protocol version
@@ -43,7 +43,7 @@ URI option is link-handshake authentication, not the encrypted session's
 ## Interoperability evidence
 
 `tests/interop_yggdrasil_go.py` starts the C node and a reference
-`yggdrasil-go` 0.5.15 node on localhost, in both outbound/inbound directions.
+`yggdrasil-go` 0.5.16 node on localhost, in both outbound/inbound directions.
 It queries the reference node's `getPeers` admin command and requires the C
 peer key to remain `up` with a nonzero Ironwood port through a 6.5-second idle
 soak. This verifies TCP link metadata authentication, connection acceptance,
@@ -51,7 +51,7 @@ and peer registration in both directions.
 
 `tests/interop_session_yggdrasil_go.py` starts a Go listener and a C session
 probe. The probe connects, completes the signed metadata handshake, configures
-the Yggdrasil Bloom transform, and sends a valid yggdrasil-go 0.5.15 NodeInfo
+the Yggdrasil Bloom transform, and sends a valid yggdrasil-go 0.5.16 NodeInfo
 request over the encrypted session. The Go config uses a private, fixed
 NodeInfo sentinel; the probe requires the exact corresponding Go-generated
 NodeInfo response from the authenticated peer. This confirms Go decrypted and
@@ -63,7 +63,7 @@ that NodeInfo protocol exchange.
 
 `tests/interop_session_udp_yggdrasil_go.py` is a focused one-hop IPv6/UDP
 Core-level round trip, using a matching non-empty `GroupPassword` and a
-test-only Go v0.5.15 responder built by the installed go-win7 SDK. C creates a
+test-only Go v0.5.16 responder built by the installed go-win7 SDK. C creates a
 74-byte checksummed IPv6/UDP packet addressed between the peers' derived
 Yggdrasil addresses and sends it inside Go Core's type-1 in-band data frame.
 Go's `Core.ReadFrom` receives the raw 74-byte IP packet and validates both
@@ -202,7 +202,7 @@ convergence, and the Windows XP service-forward were verified on 2026-12-17.
 
 ## Link schemes and peering URI contract (2026-12-23, B7 closed)
 
-`src/ygg/linkproto.c` + `src/ygg/node.c` implement the full Go 0.5.15/0.5.16
+`src/ygg/linkproto.c` + `src/ygg/node.c` implement the full Go 0.5.16/0.5.16
 peering-URI scheme set. Verified by `tests/test_linkproto.c` (38 checks,
 codec level) and `tests/test_peer_uri.c` (57 checks, live nodes + admin API,
 Go-verbatim error texts):
@@ -217,7 +217,7 @@ Implemented carriers:
   `ws://` and `unix://` report `up:true` on both sides.
 - Multicast discovery uses `tls://` for both its per-interface listener
   (TLS server per accepted connection) and the autodial URI, exactly like
-  Go 0.5.15 multicast.
+  Go 0.5.16 multicast.
 
 Go-verbatim contract points (asserted in test_peer_uri.c):
 
@@ -227,7 +227,7 @@ Go-verbatim contract points (asserted in test_peer_uri.c):
   `link schema unknown`, `priority value is invalid`,
   `invalid password supplied`, `max backoff duration invalid`,
   `pinned public key is invalid`.
-- removePeer of a non-configured URI: `peer is not configured` (Go 0.5.15
+- removePeer of a non-configured URI: `peer is not configured` (Go 0.5.16
   semantics). Duplicate addPeer is rejected; the dedupe key strips only
   the query string and keeps any fragment, exactly like Go urlForLinkInfo.
 - Listener rejections in Go's own words: `SOCKS listener not supported`

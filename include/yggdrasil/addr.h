@@ -1,4 +1,4 @@
-/* yggdrasil-c: port of yggdrasil 0.5.15 src/address — IPv6 <-> ed25519 key mapping. */
+/* yggdrasil-c: port of yggdrasil 0.5.16 src/address — IPv6 <-> ed25519 key mapping. */
 #ifndef YGGDRASIL_ADDR_H
 #define YGGDRASIL_ADDR_H
 

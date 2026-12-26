@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a one-hop IPv6/UDP round-trip through Go 0.5.15 Core.ReadFrom/WriteTo.
+"""Check a one-hop IPv6/UDP round-trip through Go 0.5.16 Core.ReadFrom/WriteTo.
 
 A test-only Go Core responder (pinned in tests/session_udp_go/go.mod) reads and
 validates one C-generated IPv6/UDP packet, then returns a checksummed UDP reply.

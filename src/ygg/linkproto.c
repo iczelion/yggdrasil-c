@@ -1,6 +1,6 @@
 /* yggdrasil-c: additional link transports (gap 5 of the Go contract).
  * See include/yggdrasil/linkproto.h for the API and docs/link-compatibility.md
- * for the conformance notes. Reference: yggdrasil-go v0.5.15.
+ * for the conformance notes. Reference: yggdrasil-go v0.5.16.
  *
  * Contents:
  *   - WebSocket (RFC 6455) client/server transport, subprotocol "ygg-ws"

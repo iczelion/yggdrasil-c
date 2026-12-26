@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Admin API (AdminListen) interoperability check against yggdrasil-go 0.5.15.
+"""Admin API (AdminListen) interoperability check against yggdrasil-go 0.5.16.
 
 Replays the live-probe command set (probe_admin_api{,2}.py) against a running
 yggdrasil-c daemon and diffs the normalized responses against the captured Go

@@ -948,7 +948,7 @@ static int parse_max_backoff(const char *text, uint32_t *milliseconds_out)
  * and quic:// (the latter accepted but not dialable — documented
  * deviation). Query options key/priority/password/maxbackoff/sni/origin
  * and the C-runtime #<hex-key> pin extension are parsed exactly like
- * yggdrasil-go 0.5.15/0.5.16 links.add; error strings match Go.
+ * yggdrasil-go 0.5.16 links.add; error strings match Go.
  *
  * URI_ERR_PARSE: err_out carries a Go net/url error text ("parse ...").
  * URI_ERR_LINK:  err_out carries a Go linkError text ("link schema unknown",
@@ -1609,7 +1609,7 @@ have_host:
     }
     }
 
-    /* --- fragment --- Go 0.5.15 ignores the fragment entirely but keeps
+    /* --- fragment --- Go 0.5.16 ignores the fragment entirely but keeps
      * it in the URI string (dedup/getPeers). A fragment of exactly 64 hex
      * chars is additionally the C-runtime #<hex-key> pin extension. --- */
     if (fragment != NULL) {
@@ -4614,7 +4614,7 @@ ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
     pr = parse_peer_uri_ex(uri, 0, 0, &parsed, stripped, sizeof stripped,
                            perr, sizeof perr);
     if (pr != URI_OK) {
-        /* Live-probed Go 0.5.15 contract:
+        /* Live-probed Go 0.5.16 contract:
          *   "unable to parse peering URI: parse \"...\": <url error>"
          *   "link schema unknown" / "pinned public key is invalid" / ... */
         if (pr == URI_ERR_PARSE) {

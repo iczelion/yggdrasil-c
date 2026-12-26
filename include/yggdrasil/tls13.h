@@ -1,5 +1,5 @@
 /* yggdrasil-c: minimal TLS 1.3 engine for the tls:// and wss:// peering
- * transports. Speaks exactly what yggdrasil-go 0.5.15 uses: TLS 1.3 only
+ * transports. Speaks exactly what yggdrasil-go 0.5.16 uses: TLS 1.3 only
  * (RFC 8446), Ed25519 self-signed certificates derived from the node key,
  * cipher suites TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256,
  * group x25519. Certificate chains are not validated (InsecureSkipVerify

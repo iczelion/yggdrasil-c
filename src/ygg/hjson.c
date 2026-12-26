@@ -1,5 +1,5 @@
 /* Self-contained HJSON reader. The grammar follows the Hjson syntax used by
- * yggdrasil-go 0.5.15: JSON, comments, bare keys/values, optional commas,
+ * yggdrasil-go 0.5.16: JSON, comments, bare keys/values, optional commas,
  * optional root braces, single/double quoted and triple-quoted strings. */
 #include "yggdrasil/hjson.h"
 

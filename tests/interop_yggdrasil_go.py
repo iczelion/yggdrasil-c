@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live TCP/Ironwood interoperability check against yggdrasil-go 0.5.15.
+"""Live TCP/Ironwood interoperability check against yggdrasil-go 0.5.16.
 
 Run after building yggdrasil-c.exe:
   python tests/interop_yggdrasil_go.py
@@ -168,7 +168,7 @@ def run_case(reference, c_node, work, c_outbound):
             raise RuntimeError(
                 "interop failed (%s)\nGo log:\n%s\nC log:\n%s\nC stderr:\n%s\nGo stderr:\n%s" %
                 (direction, go_text, c_text, c_errors, go_errors))
-        print("PASS %s: v0.5.15 admin getPeers reports key=%s up=true port=%s" %
+        print("PASS %s: v0.5.16 admin getPeers reports key=%s up=true port=%s" %
               (direction, expected_key, peer.get("port")))
     finally:
         stop_process(c_process)
@@ -192,8 +192,8 @@ def main():
         raise SystemExit("C node executable not found: " + args.c_node)
     version = subprocess.check_output([args.reference, "-version"],
                                       universal_newlines=True, stderr=subprocess.STDOUT)
-    if "0.5.15" not in version:
-        raise SystemExit("reference binary must be yggdrasil-go 0.5.15; got: " + version)
+    if "0.5.16" not in version:
+        raise SystemExit("reference binary must be yggdrasil-go 0.5.16; got: " + version)
     work = tempfile.mkdtemp(prefix="yggdrasil-c-interop-")
     try:
         run_case(args.reference, args.c_node, work, True)

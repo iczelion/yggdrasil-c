@@ -1,4 +1,4 @@
-/* Yggdrasil 0.5.15 NodeConfig schema for the C gateway. */
+/* Yggdrasil 0.5.16 NodeConfig schema for the C gateway. */
 #ifndef YGGDRASIL_CONFIG_H
 #define YGGDRASIL_CONFIG_H
 
@@ -76,7 +76,7 @@ typedef struct ygg_config_error {
 void ygg_config_init(ygg_config *config);
 void ygg_config_free(ygg_config *config);
 
-/* Defaults match yggdrasil-go 0.5.15 for Windows or generic Linux/POSIX. */
+/* Defaults match yggdrasil-go 0.5.16 for Windows or generic Linux/POSIX. */
 int ygg_config_init_defaults(ygg_config *config, ygg_config_error *error);
 
 /* HJSON/JSON NodeConfig reader. Unknown fields are ignored; known fields are

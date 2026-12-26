@@ -1,6 +1,6 @@
-/* Admin API server: yggdrasilctl 0.5.15 wire protocol.
+/* Admin API server: yggdrasilctl 0.5.16 wire protocol.
  * Normative behavior: docs/admin-api-compatibility.md (captured from
- * yggdrasil-go v0.5.15 source and live reference-daemon probes). */
+ * yggdrasil-go v0.5.16 source and live reference-daemon probes). */
 #include "yggdrasil/admin.h"
 #include "yggdrasil/json.h"
 #include "yggdrasil/addr.h"
@@ -612,7 +612,7 @@ static int cmd_get_sessions(ygg_admin_server *srv, const ygg_json_val *args,
 
 /* addPeer / removePeer */
 
-/* addPeer/removePeer error contract (live-probed yggdrasil-go 0.5.15):
+/* addPeer/removePeer error contract (live-probed yggdrasil-go 0.5.16):
  *   url.Parse failure  -> "unable to parse peering URI: parse \"
  *                         <uri>\": <net/url error>"
  *   unknown scheme     -> "link schema unknown"          (addPeer only)

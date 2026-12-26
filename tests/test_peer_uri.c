@@ -2,7 +2,7 @@
  * node-level peering harness (B7 remainder).
  *
  * Boots complete ygg_node instances in-process over loopback and checks,
- * through the public Admin API (Go 0.5.15 wire protocol), the full
+ * through the public Admin API (Go 0.5.16 wire protocol), the full
  * AddPeer/RemovePeer URI contract captured from live yggdrasil-go probes:
  *
  *  D2 — URI parsing:
@@ -14,7 +14,7 @@
  *   - link-registry dedup on the query-stripped URI (+interface);
  *   - getPeers "remote" reports the URI without its query;
  *   - removePeer: parse errors block, unknown schemes fall through to
- *     "peer is not configured" (live Go 0.5.15 semantics);
+ *     "peer is not configured" (live Go 0.5.16 semantics);
  *   - listen URIs: ws:// and unix:// listeners come up, socks:// and
  *     wss:// listeners are rejected with the Go messages.
  *
@@ -512,7 +512,7 @@ static void test_uri_remove_contract(void)
     }
     port = a.admin_port;
 
-    /* Go 0.5.15 live semantics (probe5): parse errors block, everything
+    /* Go 0.5.16 live semantics (probe5): parse errors block, everything
      * that url.Parse accepts falls through to "peer is not configured". */
     ok(removepeer_err(port, "tcp://example:1:2",
                       "unable to parse peering URI: parse \\\"tcp://example:1:2\\\": "

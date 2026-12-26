@@ -1,4 +1,4 @@
-/* Live session interop probe: C encrypted PacketConn to yggdrasil-go 0.5.15. */
+/* Live session interop probe: C encrypted PacketConn to yggdrasil-go 0.5.16. */
 #include "yggdrasil/addr.h"
 #include "yggdrasil/ip6.h"
 #include "yggdrasil/peer_handshake.h"
@@ -19,7 +19,7 @@ typedef struct probe_peer {
     int result;
 } probe_peer;
 
-/* yggdrasil-go 0.5.15's in-band session protocol packet types. */
+/* yggdrasil-go 0.5.16's in-band session protocol packet types. */
 enum {
     SESSION_PROTO_PACKET = 2u,
     PROTO_NODEINFO_REQUEST = 1u,

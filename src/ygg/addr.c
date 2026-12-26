@@ -1,4 +1,4 @@
-/* yggdrasil-c: port of yggdrasil 0.5.15 src/address (AddrForKey/SubnetForKey/GetKey). */
+/* yggdrasil-c: port of yggdrasil 0.5.16 src/address (AddrForKey/SubnetForKey/GetKey). */
 #include "yggdrasil/addr.h"
 
 #include <string.h>

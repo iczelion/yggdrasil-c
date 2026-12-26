@@ -1,4 +1,4 @@
-/* Yggdrasil 0.5.15 configuration schema and defaults tests. */
+/* Yggdrasil 0.5.16 configuration schema and defaults tests. */
 #include "yggdrasil/config.h"
 #include "ironwood/iw_crypto.h"
 
@@ -160,7 +160,7 @@ int main(void)
     }
     ygg_config_free(&config);
 
-    fixture = read_fixture("tests/fixtures/genconf-0.5.15.hjson");
+    fixture = read_fixture("tests/fixtures/genconf-0.5.16.hjson");
     CHECK(fixture != NULL, "upstream-shaped HJSON fixture found");
     if (fixture != NULL) {
         fixture_length = strlen(fixture);
@@ -193,7 +193,7 @@ int main(void)
             }
             ygg_config_free(&config);
         }
-        CHECK(ygg_config_load_file("tests/fixtures/genconf-0.5.15.hjson",
+        CHECK(ygg_config_load_file("tests/fixtures/genconf-0.5.16.hjson",
                                    &config, &error),
               "fixture also loads through file API");
         if (config.document != NULL)

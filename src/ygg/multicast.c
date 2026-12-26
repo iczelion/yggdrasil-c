@@ -1,9 +1,9 @@
 /* yggdrasil-c: multicast peer discovery over [ff02::114]:9001.
- * Port of yggdrasil-go v0.5.15 src/multicast (advertisement.go +
+ * Port of yggdrasil-go v0.5.16 src/multicast (advertisement.go +
  * multicast.go). Beacon wire format, BLAKE2b-512 keyed hash, version
  * gates, interface selection and announce pacing follow the Go source;
  * discovered peers are added with ygg_node_add_peer using the beacon
- * source address (tls:// scheme, like the Go 0.5.15 multicast; the
+ * source address (tls:// scheme, like the Go 0.5.16 multicast; the
  * per-interface listener also speaks TLS, one server handshake per
  * accepted connection). */
 #include "yggdrasil/multicast.h"

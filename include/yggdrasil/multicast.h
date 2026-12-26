@@ -1,4 +1,4 @@
-/* yggdrasil-c: multicast peer discovery (port of yggdrasil-go v0.5.15
+/* yggdrasil-c: multicast peer discovery (port of yggdrasil-go v0.5.16
  * src/multicast: advertisement.go + multicast.go). Beacons go to the
  * well-known group [ff02::114]:9001 on each configured interface; valid
  * beacons from other nodes trigger an automatic ygg_node_add_peer call. */

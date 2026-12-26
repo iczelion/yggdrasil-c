@@ -1,4 +1,4 @@
-/* Port of yggdrasil-go v0.5.15 src/core/version.go link metadata. */
+/* Port of yggdrasil-go v0.5.16 src/core/version.go link metadata. */
 #include "yggdrasil/peer_handshake.h"
 #include "yggdrasil/blake2b.h"
 #include "ironwood/iw_crypto.h"

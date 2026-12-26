@@ -1,6 +1,6 @@
 # Контракт Go-референса для портирования
 
-Референс: **yggdrasil-go v0.5.15**, **ironwood** (github.com/Arceliar/ironwood,
+Референс: **yggdrasil-go v0.5.16**, **ironwood** (github.com/Arceliar/ironwood,
 версия из go.mod yggdrasil-go: v0.0.0-20261023231900-0712eccbb962),
 **yggstack-go 1.0.7** (github.com/yggdrasil-network/yggstack).
 Документ фиксирует типы, функции, связи и поведенческие инварианты как
@@ -131,9 +131,12 @@ bitfield+маски), `blooms` — per-дерево фильтры для multic
 | И-1.3.5 | Конверсия ключей Ed25519→Curve25519 (`internal/e2c`) для NaCl box. |
 | И-1.3.6 | `Debug.GetSessions()` → `DebugSessionInfo{…}` — источник admin getsessions. |
 
-### 1.4. signed  [Ч — в yggdrasil не используется]
+### 1.4. signed  [OK → ironwood/src/iw_signed.c; в yggdrasil не используется]
 `signed.PacketConn` — подпись сообщений без шифрования (для примеров/тестов).
-Портировать опционально; интерфейс тот же.
+Портирован полностью (2026-12-26): sign = Ed25519(secret, recipient‖msg)‖msg,
+verify по (own‖msg) ключом отправителя, плохие пакеты пропускаются,
+MTU−64, NULL-адрес → IW_ERR_BAD_ADDRESS. Тест: `ironwood/tests/test_signed.c`
+(20 проверок, в `make test` ironwood).
 
 ---
 
@@ -157,7 +160,7 @@ bitfield+маски), `blooms` — per-дерево фильтры для multic
 `NodeInfo map[string]any`, `NodeInfoPrivacy bool`, `AllowedPublicKey ed25519.PublicKey`,
 `PeerFilter func(net.IP) bool`, `GroupPassword string`.
 
-### 2.2. link — транспорты пиринга  [Ч: только TCP → node.c; TLS/UNIX/SOCKS/QUIC/WS/WSS = гэп 5]
+### 2.2. link — транспорты пиринга  [OK → node.c/linkproto.c; TCP/TLS/UNIX/SOCKS/WS/WSS/QUIC/KCP; см. чек-лист п.5]
 
 | Пункт | Контракт |
 |---|---|
@@ -200,6 +203,11 @@ GroupPassword = ключ blake2b подписи → рассинхрон пар�
 Транспорт: unix/tcp сокет; запрос = JSON `{"request": NAME, "arguments": {…}}`,
 ответ = `{"status":…, "response":{…}}` (или `ErrorResponse{Error}`).
 Контракт обработчиков (регистрируются через `AddHandler`):
+динамическая регистрация в C — `ygg_admin_server_add_handler`
+(2026-12-26, B4 закрыт): имя без учёта регистра, дубликат →
+`handler already exists` (Go дословно), реестр сортируется по
+имени для `list`; встроенные хендлеры сидятся из статической
+таблицы при старте сервера.
 
 | Имя | Request | Response |
 |---|---|---|
@@ -376,7 +384,14 @@ WinXP и Win7.
 ---
 ## 3. yggstack-go — контракт
 
-### 3.1. netstack (gVisor)  [Ч — в C заменён собственным стеком]
+### 3.1. netstack (gVisor)  [OK — с C-девиацией С-1, принята]
+Девиация С-1 закрыта по поведенческому паритету (2026-12-26):
+собственный userland TCP (`tcp_stack.c`/`tcp_wire.c`) покрывает
+семантику маппингов/прокси С-2…С-5 тестами (см. чек-лист п.8) и
+живым XP-прогоном (multi-hop SOCKS5 через публичную сеть,
+2026-12-24); ICMPv6-echo из gVisor-стека портирован внутрь ноды
+(чек-лист п.7). Код gVisor не портируется — паритет не по коду,
+а по наблюдаемому сетевому поведению.
 
 - `YggdrasilNetstack{CreateYggdrasilNetstack(ygg *core.Core)}` — userspace
   TCP/IP поверх `ipv6rwc`; `DialContext/DialTCP/DialUDP/ListenTCP/ListenUDP`.
@@ -407,7 +422,8 @@ WinXP и Win7.
 1. [OK] И-1.1.* types, И-1.2.1–1.2.9 (network полностью: router,
    pathfinder, peers+monitor, blooms, queue, traffic, wire).
 2. [OK] И-1.3.* encrypted (сессии, ratchet, GroupPassword).
-3. [ ] И-1.4 signed (опционально).
+3. [OK] И-1.4 signed (опционально, в yggdrasil не используется) —
+   `iw_signed.{c,h}`, тест `test_signed` 20/0 (2026-12-26).
 
 **yggdrasil core**
 4. [OK] Я-2.1.* API Core, Я-2.3 handshake (123 Б), Я-2.4 proto/nodeinfo,

@@ -1,5 +1,5 @@
 /* Admin API tests: JSON utilities (Go-compatible), admin server battery
- * against a live node (yggdrasilctl 0.5.15 shapes), and a two-node NodeInfo
+ * against a live node (yggdrasilctl 0.5.16 shapes), and a two-node NodeInfo
  * round trip over the encrypted session protocol. */
 #include "yggdrasil/admin.h"
 #include "yggdrasil/json.h"
@@ -355,7 +355,7 @@ static void test_admin_battery(void)
            resp_has(resp, "\"command\": \"gettun\"") &&
            resp_has(resp, "\"command\": \"list\"") &&
            resp_has(resp, "\"command\": \"removepeer\""),
-       "list covers the yggdrasilctl 0.5.15 surface");
+       "list covers the yggdrasilctl 0.5.16 surface");
     ok(resp_has(resp, "\"description\": \"Show details about this node\"") &&
            resp_has(resp, "\"fields\": [\n          \"sort\"\n        ]"),
        "list descriptions and fields match Go");
