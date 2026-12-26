@@ -12,3 +12,13 @@
 *~
 __pycache__/
 *.py[cod]
+# agent-session build output (regenerable)
+/dist/
+/build/
+/test_*
+/ironwood/test_*
+/yggdrasil-c
+/yggdrasilctl-c
+/yggstack-c
+*.msi
+/probe_admin_work/
