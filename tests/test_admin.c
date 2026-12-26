@@ -651,6 +651,135 @@ static void test_admin_battery(void)
     node_bundle_down(&a);
 }
 
+/* ---- B4: dynamic handler registration (Go admin.AddHandler) ---- */
+
+struct echo_ctx {
+    int calls;
+};
+
+static int echo_handler(void *context, ygg_admin_server *srv,
+                        const ygg_json_val *args, ygg_json_writer *res,
+                        char *err, size_t errcap)
+{
+    struct echo_ctx *e = (struct echo_ctx *)context;
+    ygg_json_val v;
+    (void)srv;
+    (void)err;
+    (void)errcap;
+    e->calls++;
+    ygg_json_obj_begin(res);
+    if (args != NULL && ygg_json_object_find(args, "value", &v)) {
+        ygg_json_key(res, "value");
+        ygg_json_echo(res, &v);
+    }
+    ygg_json_key(res, "calls");
+    ygg_json_int(res, e->calls);
+    ygg_json_obj_end(res);
+    return 0;
+}
+
+static int err_handler(void *context, ygg_admin_server *srv,
+                       const ygg_json_val *args, ygg_json_writer *res,
+                       char *err, size_t errcap)
+{
+    (void)context;
+    (void)srv;
+    (void)args;
+    (void)res;
+    if (err != NULL && errcap > 0)
+        snprintf(err, errcap, "boom");
+    return -1;
+}
+
+static void test_dynamic_handlers(void)
+{
+    struct node_bundle a;
+    struct echo_ctx ectx;
+    char err[128];
+    char *resp;
+    char status[32];
+    size_t rlen;
+    memset(&ectx, 0, sizeof ectx);
+
+    ok(node_bundle_up(&a, "admin-dyn-node", 0, "[]", "null"),
+       "dyn node up with admin");
+
+    ok(ygg_admin_server_add_handler(a.admin, "echoTest",
+                                    "Echo test handler", "value",
+                                    echo_handler, &ectx,
+                                    err, sizeof err) == 0,
+       "add_handler custom ok");
+    err[0] = '\0';
+    ok(ygg_admin_server_add_handler(a.admin, "ECHOTEST", "dup", NULL,
+                                    echo_handler, &ectx,
+                                    err, sizeof err) == -1 &&
+           strcmp(err, "handler already exists") == 0,
+       "add_handler duplicate (case-insensitive) rejected Go-verbatim");
+    err[0] = '\0';
+    ok(ygg_admin_server_add_handler(a.admin, "getSelf", "dup", NULL,
+                                    echo_handler, &ectx,
+                                    err, sizeof err) == -1 &&
+           strcmp(err, "handler already exists") == 0,
+       "add_handler duplicate builtin rejected");
+    ok(ygg_admin_server_add_handler(a.admin, "badfn", "x", NULL,
+                                    NULL, NULL, err, sizeof err) == -2,
+       "add_handler NULL fn rejected");
+    ok(ygg_admin_server_add_handler(a.admin, NULL, "x", NULL,
+                                    echo_handler, &ectx,
+                                    err, sizeof err) == -2,
+       "add_handler NULL name rejected");
+    ok(ygg_admin_server_add_handler(a.admin, "echoerr", "Error handler",
+                                    NULL, err_handler, NULL,
+                                    err, sizeof err) == 0,
+       "add_handler error handler ok");
+
+    resp = admin_query(a.admin_port,
+                       "{\"request\":\"echoTest\",\"arguments\":{\"value\":7}}\n",
+                       &rlen);
+    ok(resp != NULL && resp_status(resp, status, sizeof status) &&
+           strcmp(status, "success") == 0 &&
+           resp_has(resp, "\"value\": 7") && resp_has(resp, "\"calls\": 1"),
+       "dynamic handler dispatch + ctx");
+    free(resp);
+
+    resp = admin_query(a.admin_port,
+                       "{\"request\":\"ECHOTEST\",\"arguments\":{}}\n",
+                       &rlen);
+    ok(resp != NULL && resp_has(resp, "\"calls\": 2"),
+       "dynamic handler case-insensitive dispatch");
+    free(resp);
+
+    resp = admin_query(a.admin_port,
+                       "{\"request\":\"echoerr\",\"arguments\":{}}\n",
+                       &rlen);
+    ok(resp != NULL && resp_has(resp, "\"error\": \"boom\""),
+       "dynamic handler error envelope");
+    free(resp);
+
+    /* list: custom entries present, sorted by command (Go parity) */
+    resp = admin_query(a.admin_port,
+                       "{\"request\":\"list\",\"arguments\":{}}\n", &rlen);
+    {
+        const char *p_echo = resp != NULL ?
+            strstr(resp, "\"command\": \"echotest\"") : NULL;
+        const char *p_err = resp != NULL ?
+            strstr(resp, "\"command\": \"echoerr\"") : NULL;
+        const char *p_prev = resp != NULL ?
+            strstr(resp, "\"command\": \"debug_remotegettree\"") : NULL;
+        const char *p_next = resp != NULL ?
+            strstr(resp, "\"command\": \"getmulticastinterfaces\"") : NULL;
+        ok(p_echo != NULL && p_err != NULL && p_prev != NULL &&
+               p_next != NULL && p_prev < p_err && p_err < p_echo &&
+               p_echo < p_next &&
+               resp_has(resp, "\"description\": \"Echo test handler\"") &&
+               resp_has(resp, "\"value\""),
+           "list shows dynamic handlers sorted");
+    }
+    free(resp);
+
+    node_bundle_down(&a);
+}
+
 int main(void)
 {
     iw_tcp_init();
@@ -659,6 +788,7 @@ int main(void)
     test_json_dom();
     test_json_echo();
     test_admin_battery();
+    test_dynamic_handlers();
     printf("test_admin: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

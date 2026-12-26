@@ -41,6 +41,7 @@
 #define ADMIN_NODEINFO_TIMEOUT_MS 6000u
 
 typedef struct admin_conn admin_conn;
+typedef struct admin_cmd admin_cmd;
 
 struct ygg_admin_server {
     ygg_node *node;
@@ -53,6 +54,13 @@ struct ygg_admin_server {
     volatile int stopping;
     iw_mutex *lock;
     admin_conn *conns;
+    /* Dynamic handler registry (B4): sorted by lowercase name,
+     * seeded with the builtins at start, extended at runtime via
+     * ygg_admin_server_add_handler (Go admin.AddHandler parity). */
+    admin_cmd *handlers;
+    size_t handler_count;
+    size_t handler_cap;
+    iw_mutex *handlers_lock; /* guards handlers[] */
 };
 
 struct admin_conn {
@@ -267,13 +275,16 @@ static void entry_collect(void *ctx, const ygg_link_info *info)
 
 /* ---- commands ---- */
 
-typedef struct admin_cmd {
-    const char *name;
-    const char *description;
-    const char *fields; /* comma-separated, NULL = none */
+struct admin_cmd {
+    char *name;             /* lowercase registry key */
+    char *description;
+    char *fields;           /* comma-separated, NULL = none */
     int (*fn)(ygg_admin_server *srv, const ygg_json_val *args,
               ygg_json_writer *res, char *err, size_t errcap);
-} admin_cmd;
+    ygg_admin_handler_fn custom_fn; /* dynamic handlers (fn == NULL) */
+    void *custom_ctx;
+    int owned; /* free the three strings on server teardown */
+};
 
 static const char *arg_string(const ygg_json_val *args, const char *name,
                               char *out, size_t cap)
@@ -961,54 +972,67 @@ static int cmd_get_multicast(ygg_admin_server *srv, const ygg_json_val *args,
 static int cmd_list(ygg_admin_server *srv, const ygg_json_val *args,
                     ygg_json_writer *res, char *err, size_t errcap);
 
-static const admin_cmd admin_commands[] = {
-    {"addpeer", "Add a peer to the peer list", "uri,interface", cmd_add_peer},
+/* Builtin handlers, seeded into every server's registry at start
+ * (Go: admin.New + SetupAdminHandlers + core.SetAdmin). Sorted by
+ * name, like Go's list output. */
+static const admin_cmd admin_builtins[] = {
+    {"addpeer", "Add a peer to the peer list", "uri,interface", cmd_add_peer, NULL, NULL, 0},
     {"debug_remotegetpeers", "Debug use only", "key",
-     cmd_debug_remote_getpeers},
+     cmd_debug_remote_getpeers, NULL, NULL, 0},
     {"debug_remotegetself", "Debug use only", "key",
-     cmd_debug_remote_getself},
+     cmd_debug_remote_getself, NULL, NULL, 0},
     {"debug_remotegettree", "Debug use only", "key",
-     cmd_debug_remote_gettree},
+     cmd_debug_remote_gettree, NULL, NULL, 0},
     {"getmulticastinterfaces",
-     "Show which interfaces multicast is enabled on", NULL, cmd_get_multicast},
+     "Show which interfaces multicast is enabled on", NULL, cmd_get_multicast, NULL, NULL, 0},
     {"getnodeinfo", "Request nodeinfo from a remote node by its public key",
-     "key", cmd_get_nodeinfo},
+     "key", cmd_get_nodeinfo, NULL, NULL, 0},
     {"getpaths", "Show established paths through this node", NULL,
-     cmd_get_paths},
-    {"getpeers", "Show directly connected peers", "sort", cmd_get_peers},
-    {"getself", "Show details about this node", NULL, cmd_get_self},
+     cmd_get_paths, NULL, NULL, 0},
+    {"getpeers", "Show directly connected peers", "sort", cmd_get_peers, NULL, NULL, 0},
+    {"getself", "Show details about this node", NULL, cmd_get_self, NULL, NULL, 0},
     {"getsessions", "Show established traffic sessions with remote nodes",
-     NULL, cmd_get_sessions},
-    {"gettree", "Show known Tree entries", NULL, cmd_get_tree},
+     NULL, cmd_get_sessions, NULL, NULL, 0},
+    {"gettree", "Show known Tree entries", NULL, cmd_get_tree, NULL, NULL, 0},
     {"gettun", "Show information about the node's TUN interface", NULL,
-     cmd_get_tun},
-    {"list", "List available commands", NULL, cmd_list},
+     cmd_get_tun, NULL, NULL, 0},
+    {"list", "List available commands", NULL, cmd_list, NULL, NULL, 0},
     {"punchoffer",
      "Create a udp+kcp hole-punch offer string (C extension)", "stun",
-     cmd_punch_offer},
+     cmd_punch_offer, NULL, NULL, 0},
     {"punchconnect",
      "Connect to a udp+kcp hole-punch offer string (C extension)",
-     "offer,timeout", cmd_punch_connect},
+     "offer,timeout", cmd_punch_connect, NULL, NULL, 0},
     {"removepeer", "Remove a peer from the peer list", "uri,interface",
-     cmd_remove_peer},
+     cmd_remove_peer, NULL, NULL, 0},
 };
 
-#define ADMIN_COMMAND_COUNT \
-    (sizeof admin_commands / sizeof admin_commands[0])
+#define ADMIN_BUILTIN_COUNT \
+    (sizeof admin_builtins / sizeof admin_builtins[0])
 
 static int cmd_list(ygg_admin_server *srv, const ygg_json_val *args,
                     ygg_json_writer *res, char *err, size_t errcap)
 {
-    size_t i;
-    (void)srv;
+    admin_cmd *snap = NULL;
+    size_t i, count = 0;
     (void)args;
     (void)err;
     (void)errcap;
+    /* Snapshot under the registry lock (Go: sorted map walk). On
+     * allocation failure the list degrades to empty. */
+    iw_mutex_lock(srv->handlers_lock);
+    count = srv->handler_count;
+    if (count > 0) {
+        snap = (admin_cmd *)malloc(count * sizeof *snap);
+        if (snap != NULL)
+            memcpy(snap, srv->handlers, count * sizeof *snap);
+    }
+    iw_mutex_unlock(srv->handlers_lock);
     ygg_json_obj_begin(res);
     ygg_json_key(res, "list");
     ygg_json_arr_begin(res);
-    for (i = 0; i < ADMIN_COMMAND_COUNT; i++) {
-        const admin_cmd *c = &admin_commands[i];
+    for (i = 0; snap != NULL && i < count; i++) {
+        const admin_cmd *c = &snap[i];
         ygg_json_obj_begin(res);
         ygg_json_kv_str(res, "command", c->name);
         ygg_json_kv_str(res, "description", c->description);
@@ -1028,6 +1052,7 @@ static int cmd_list(ygg_admin_server *srv, const ygg_json_val *args,
         }
         ygg_json_obj_end(res);
     }
+    free(snap);
     ygg_json_arr_end(res);
     ygg_json_obj_end(res);
     return 0;
@@ -1035,20 +1060,32 @@ static int cmd_list(ygg_admin_server *srv, const ygg_json_val *args,
 
 /* ---- envelope ---- */
 
-static const admin_cmd *find_command(const char *name)
+/* Case-insensitive registry lookup (Go: handlers[strings.ToLower]).
+ * Copies the entry out under the lock; the caller dispatches
+ * without holding it. Entries are immutable once inserted and are
+ * freed only at server stop (after all workers joined). */
+static int find_command(ygg_admin_server *srv, const char *name,
+                        admin_cmd *out)
 {
     size_t i;
     char lower[64];
     size_t n = strlen(name);
+    int found = 0;
     if (n >= sizeof lower)
-        return NULL;
+        return 0;
     for (i = 0; i < n; i++)
         lower[i] = (char)tolower((unsigned char)name[i]);
     lower[n] = '\0';
-    for (i = 0; i < ADMIN_COMMAND_COUNT; i++)
-        if (strcmp(admin_commands[i].name, lower) == 0)
-            return &admin_commands[i];
-    return NULL;
+    iw_mutex_lock(srv->handlers_lock);
+    for (i = 0; i < srv->handler_count; i++) {
+        if (strcmp(srv->handlers[i].name, lower) == 0) {
+            *out = srv->handlers[i];
+            found = 1;
+            break;
+        }
+    }
+    iw_mutex_unlock(srv->handlers_lock);
+    return found;
 }
 
 static void write_envelope(ygg_json_writer *w, const char *status,
@@ -1100,7 +1137,7 @@ static void handle_one_request(ygg_admin_server *srv, const char *text,
     ygg_json_val args_val;
     ygg_json_val args_handler;
     int keepalive = 0;
-    const admin_cmd *cmd;
+    admin_cmd cmd;
     char cmd_err[256];
     ygg_json_writer result;
     int rc;
@@ -1154,8 +1191,7 @@ static void handle_one_request(ygg_admin_server *srv, const char *text,
                        &args_val, keepalive, NULL);
         return;
     }
-    cmd = find_command(name);
-    if (cmd == NULL) {
+    if (!find_command(srv, name, &cmd)) {
         char msg[256], lower[64];
         size_t i, n = strlen(name);
         for (i = 0; i < n && i < sizeof lower - 1; i++)
@@ -1179,7 +1215,11 @@ static void handle_one_request(ygg_admin_server *srv, const char *text,
     }
     ygg_json_writer_init(&result, 1);
     cmd_err[0] = '\0';
-    rc = cmd->fn(srv, &args_handler, &result, cmd_err, sizeof cmd_err);
+    if (cmd.custom_fn != NULL)
+        rc = cmd.custom_fn(cmd.custom_ctx, srv, &args_handler, &result,
+                           cmd_err, sizeof cmd_err);
+    else
+        rc = cmd.fn(srv, &args_handler, &result, cmd_err, sizeof cmd_err);
     if (rc == 0 && !result.err) {
         ygg_json_val result_val;
         size_t used = 0;
@@ -1739,6 +1779,137 @@ static int admin_unix_prepare(const char *path, char *errbuf, size_t errcap)
 }
 #endif
 
+/* ---- dynamic handler registry (B4) ---- */
+
+static char *admin_xstrdup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *copy = (char *)malloc(n);
+    if (copy != NULL)
+        memcpy(copy, s, n);
+    return copy;
+}
+
+static int registry_seed_builtins(ygg_admin_server *srv)
+{
+    srv->handlers = (admin_cmd *)malloc(ADMIN_BUILTIN_COUNT *
+                                        sizeof *srv->handlers);
+    if (srv->handlers == NULL)
+        return -1;
+    memcpy(srv->handlers, admin_builtins,
+           ADMIN_BUILTIN_COUNT * sizeof *srv->handlers);
+    srv->handler_count = ADMIN_BUILTIN_COUNT;
+    srv->handler_cap = ADMIN_BUILTIN_COUNT;
+    return 0;
+}
+
+/* Free registry storage; safe on a partially initialized server. */
+static void registry_release(ygg_admin_server *srv)
+{
+    size_t i;
+    if (srv == NULL)
+        return;
+    for (i = 0; i < srv->handler_count; i++) {
+        if (srv->handlers[i].owned) {
+            free(srv->handlers[i].name);
+            free(srv->handlers[i].description);
+            free(srv->handlers[i].fields);
+        }
+    }
+    free(srv->handlers);
+    srv->handlers = NULL;
+    srv->handler_count = 0;
+    srv->handler_cap = 0;
+    if (srv->handlers_lock != NULL) {
+        iw_mutex_destroy(srv->handlers_lock);
+        srv->handlers_lock = NULL;
+    }
+}
+
+/* Go admin.AddHandler: keyed by lowercase name; a duplicate is an
+ * error ("handler already exists"). The entry is inserted keeping
+ * the registry sorted by name so `list` matches Go's sorted output.
+ * (ASCII lowercasing, like find_command; Go folds Unicode, which
+ * cannot occur in the handler names used in practice.) */
+int ygg_admin_server_add_handler(ygg_admin_server *srv, const char *name,
+                                 const char *description,
+                                 const char *fields_csv,
+                                 ygg_admin_handler_fn fn, void *context,
+                                 char *err, size_t errcap)
+{
+    char lower[64];
+    char *name_copy, *desc_copy, *fields_copy = NULL;
+    size_t i, n, pos;
+    if (err != NULL && errcap > 0)
+        err[0] = '\0';
+    if (srv == NULL || srv->handlers_lock == NULL || name == NULL ||
+        name[0] == '\0' || fn == NULL) {
+        if (err != NULL)
+            snprintf(err, errcap, "invalid handler registration");
+        return -2;
+    }
+    n = strlen(name);
+    if (n >= sizeof lower) {
+        if (err != NULL)
+            snprintf(err, errcap, "invalid handler registration");
+        return -2;
+    }
+    for (i = 0; i < n; i++)
+        lower[i] = (char)tolower((unsigned char)name[i]);
+    lower[n] = '\0';
+    iw_mutex_lock(srv->handlers_lock);
+    pos = 0;
+    while (pos < srv->handler_count &&
+           strcmp(srv->handlers[pos].name, lower) < 0)
+        pos++;
+    if (pos < srv->handler_count &&
+        strcmp(srv->handlers[pos].name, lower) == 0) {
+        iw_mutex_unlock(srv->handlers_lock);
+        if (err != NULL)
+            snprintf(err, errcap, "handler already exists"); /* Go verbatim */
+        return -1;
+    }
+    if (srv->handler_count == srv->handler_cap) {
+        size_t ncap = srv->handler_cap != 0 ? srv->handler_cap * 2 : 16;
+        admin_cmd *grown =
+            (admin_cmd *)realloc(srv->handlers, ncap * sizeof *grown);
+        if (grown == NULL) {
+            iw_mutex_unlock(srv->handlers_lock);
+            if (err != NULL)
+                snprintf(err, errcap, "invalid handler registration");
+            return -2;
+        }
+        srv->handlers = grown;
+        srv->handler_cap = ncap;
+    }
+    name_copy = admin_xstrdup(lower);
+    desc_copy = admin_xstrdup(description != NULL ? description : "");
+    if (fields_csv != NULL)
+        fields_copy = admin_xstrdup(fields_csv);
+    if (name_copy == NULL || desc_copy == NULL ||
+        (fields_csv != NULL && fields_copy == NULL)) {
+        free(name_copy);
+        free(desc_copy);
+        free(fields_copy);
+        iw_mutex_unlock(srv->handlers_lock);
+        if (err != NULL)
+            snprintf(err, errcap, "invalid handler registration");
+        return -2;
+    }
+    memmove(&srv->handlers[pos + 1], &srv->handlers[pos],
+            (srv->handler_count - pos) * sizeof *srv->handlers);
+    srv->handlers[pos].name = name_copy;
+    srv->handlers[pos].description = desc_copy;
+    srv->handlers[pos].fields = fields_copy;
+    srv->handlers[pos].fn = NULL;
+    srv->handlers[pos].custom_fn = fn;
+    srv->handlers[pos].custom_ctx = context;
+    srv->handlers[pos].owned = 1;
+    srv->handler_count++;
+    iw_mutex_unlock(srv->handlers_lock);
+    return 0;
+}
+
 int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
                               ygg_admin_server **server_out,
                               char *errbuf, size_t errcap, int *kind_out,
@@ -1778,6 +1949,13 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
     srv->unix_fd = -1;
     srv->lock = iw_mutex_create();
     if (srv->lock == NULL) {
+        registry_release(srv); free(srv);
+        return -1;
+    }
+    srv->handlers_lock = iw_mutex_create();
+    if (srv->handlers_lock == NULL || registry_seed_builtins(srv) != 0) {
+        registry_release(srv);
+        iw_mutex_destroy(srv->lock);
         free(srv);
         return -1;
     }
@@ -1874,7 +2052,7 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
                      "Admin socket failed to listen: unix sockets are not "
                      "supported on this platform");
         iw_mutex_destroy(srv->lock);
-        free(srv);
+        registry_release(srv); free(srv);
         return -1;
 #else
         {
@@ -1886,7 +2064,7 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
                 if (errbuf != NULL)
                     snprintf(errbuf, errcap, "%s", prep_err);
                 iw_mutex_destroy(srv->lock);
-                free(srv);
+                registry_release(srv); free(srv);
                 return -1;
             }
             fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1902,7 +2080,7 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
                 if (fd >= 0)
                     close(fd);
                 iw_mutex_destroy(srv->lock);
-                free(srv);
+                registry_release(srv); free(srv);
                 return -1;
             }
             memset(&saddr, 0, sizeof saddr);
@@ -1920,7 +2098,7 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
                              path, ebuf);
                 close(fd);
                 iw_mutex_destroy(srv->lock);
-                free(srv);
+                registry_release(srv); free(srv);
                 return -1;
             }
             srv->unix_fd = fd;
@@ -1938,7 +2116,7 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
                     close(srv->unix_fd);
                     unlink(srv->unix_path);
                     iw_mutex_destroy(srv->lock);
-                    free(srv);
+                    registry_release(srv); free(srv);
                     return -1;
                 }
                 *server_out = srv;
@@ -1962,7 +2140,7 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
             if (srv->tcp != NULL)
                 iw_tcp_listener_close(srv->tcp);
             iw_mutex_destroy(srv->lock);
-            free(srv);
+            registry_release(srv); free(srv);
             return -1;
         }
         if (kind_out != NULL)
@@ -1982,7 +2160,7 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
         }
 #endif
         iw_mutex_destroy(srv->lock);
-        free(srv);
+        registry_release(srv); free(srv);
         if (errbuf != NULL)
             snprintf(errbuf, errcap,
                      "Admin socket failed to listen: could not start accept "
@@ -2088,6 +2266,7 @@ void ygg_admin_server_stop(ygg_admin_server *srv)
             iw_sleep_ms(10);
         }
     }
+    registry_release(srv);
     iw_mutex_destroy(srv->lock);
     free(srv);
 }
