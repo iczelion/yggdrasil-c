@@ -1025,6 +1025,20 @@ static int storage_to_addr16(const struct sockaddr_storage *ss, int *is_v6,
     return -1;
 }
 
+int ygg_udp_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                             uint32_t *scope_id, uint16_t *port)
+{
+    udp_session *s;
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    if (c == NULL || c->ops != &udp_conn_ops)
+        return -1;
+    s = (udp_session *)c->impl;
+    if (ep_bound_addr(s->ep, &ss, &slen) != 0)
+        return -1;
+    return storage_to_addr16(&ss, is_v6, addr16, scope_id, port);
+}
+
 static int addr16_to_storage(int family, int is_v6,
                              const uint8_t addr16[16], uint32_t scope_id,
                              uint16_t port, struct sockaddr_storage *out,

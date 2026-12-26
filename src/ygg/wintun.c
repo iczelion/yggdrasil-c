@@ -286,25 +286,15 @@ static struct {
     PFN_SetIpInterfaceEntry SetIpInterfaceEntry;
 } g_wintun;
 
-/* Wintun diagnostics on stderr, mirroring the node's tun: log lines. */
+/* Wintun diagnostics are dropped: yggdrasil-go does not surface the
+ * driver logger either, and the daemon log carries only yggdrasil's
+ * own messages. */
 static VOID CALLBACK wintun_log(WINTUN_LOGGER_LEVEL level, DWORD64 timestamp,
                                 LPCWSTR message)
 {
-    char text[256];
-    int written;
+    (void)level;
     (void)timestamp;
-    if (message == NULL)
-        return;
-    written = WideCharToMultiByte(CP_ACP, 0, message, -1, text,
-                                  (int)sizeof text - 1, NULL, NULL);
-    if (written <= 0)
-        return;
-    text[sizeof text - 1] = '\0';
-    fprintf(stderr, "wintun: %s%s\n",
-            level == WINTUN_LOG_ERR ? "error: " :
-            level == WINTUN_LOG_WARN ? "warning: " : "",
-            text);
-    (void)fflush(stderr);
+    (void)message;
 }
 
 static void wintun_probe(void)
@@ -678,13 +668,7 @@ static DWORD wintun_cleanup_network_profiles(const char *ifname)
         saved_cat = 1; /* private, as configured on this machine */
 
     if (removed_profiles != 0 || removed_sigs != 0) {
-        fprintf(stderr,
-                "wintun: network profile cleanup for \"%s\": removed %lu "
-                "stale profile(s) and %lu signature(s)\n",
-                ifname, (unsigned long)removed_profiles,
-                (unsigned long)removed_sigs);
-        (void)fflush(stderr);
-    }
+            }
     return saved_cat;
 }
 
@@ -729,12 +713,7 @@ static void wintun_fixup_network_profile(const char *ifname, DWORD category)
                                (const BYTE *)&cat, sizeof cat);
                 RegCloseKey(sub);
                 RegCloseKey(profiles);
-                fprintf(stderr,
-                        "wintun: network profile \"%s\" category set to "
-                        "%s\n",
-                        ifname, category == 1 ? "private" : "public");
-                (void)fflush(stderr);
-                return;
+                                return;
             }
             RegCloseKey(sub);
             sub = NULL;
@@ -742,12 +721,7 @@ static void wintun_fixup_network_profile(const char *ifname, DWORD category)
         RegCloseKey(profiles);
         profiles = NULL;
     }
-    fprintf(stderr,
-            "wintun: network profile \"%s\" not created yet, it will be fixed "
-            "on the next start\n",
-            ifname);
-    (void)fflush(stderr);
-}
+    }
 
 /* Assign address/prefix (Go: setupAddress) and the interface MTU (Go:
  * setupMTU) through the NetIO API. Returns 0 when the address is in place. */
@@ -812,11 +786,7 @@ static int wintun_configure(ygg_wintun *t, const uint8_t address[16],
         status = g_wintun.SetIpInterfaceEntry(&iface);
         if (status != NO_ERROR && errbuf != NULL && errcap > 0) {
             /* Non-fatal: the adapter still passes packets. */
-            fprintf(stderr, "wintun: could not set interface MTU %lu "
-                            "(error %lu), continuing\n",
-                    (unsigned long)mtu, (unsigned long)status);
-            (void)fflush(stderr);
-        }
+                    }
     }
     return 0;
 }
@@ -993,8 +963,7 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
         CloseHandle(proc);
     if (!wintun_find_adapter_instance(wide_name, instance,
                                      sizeof instance / sizeof instance[0])) {
-        fprintf(stderr, "wintun: pin: adapter instance not found\n");
-        return 0;
+                return 0;
     }
 #ifdef _WIN64
     {
@@ -1003,11 +972,7 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
         SP_DEVINFO_DATA data;
         int ok = 0;
         if (devinfo == INVALID_HANDLE_VALUE) {
-            fprintf(stderr,
-                    "wintun: pin: SetupDiCreateDeviceInfoListExW failed "
-                    "(error %lu)\n",
-                    (unsigned long)GetLastError());
-            return 0;
+                        return 0;
         }
         memset(&data, 0, sizeof data);
         data.cbSize = sizeof data;
@@ -1019,18 +984,11 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
                                       (const BYTE *)&pin, sizeof pin, 0)) {
             ok = 1;
         } else {
-            fprintf(stderr,
-                    "wintun: pin: SetupDiSetDevicePropertyW failed "
-                    "(error %lu)\n",
-                    (unsigned long)GetLastError());
-        }
+                    }
         SetupDiDestroyDeviceInfoList(devinfo);
         if (!ok)
             return 0;
-        fprintf(stderr,
-                "wintun: adapter pinned for persistent reuse (owner pid %lu)\n",
-                (unsigned long)pin.pid);
-        return 1;
+                return 1;
     }
 #else
     if (GetModuleFileNameA(NULL, exedir, MAX_PATH) == 0)
@@ -1055,9 +1013,7 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
     spawned = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL,
                              NULL, &si, &pi) != FALSE;
     if (!spawned) {
-        fprintf(stderr, "wintun: pin: cannot spawn helper %s (error %lu)\n",
-                helper, (unsigned long)GetLastError());
-        return 0;
+                return 0;
     }
     WaitForSingleObject(pi.hProcess, 10000);
     CloseHandle(pi.hThread);
@@ -1071,14 +1027,9 @@ static int wintun_pin_adapter(const wchar_t *wide_name)
         DeleteFileA(result);
     }
     if (strcmp(buf, "OK") == 0) {
-        fprintf(stderr,
-                "wintun: adapter pinned for persistent reuse (owner pid %lu)\n",
-                (unsigned long)pin.pid);
-        return 1;
+                return 1;
     }
-    fprintf(stderr, "wintun: pin helper failed: %s\n",
-            buf[0] != '\0' ? buf : "(no result, helper missing?)");
-    return 0;
+        return 0;
 #endif
 }
 
@@ -1136,17 +1087,12 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
         t->adapter = g_wintun.OpenAdapter(wide_name);
         if (t->adapter != NULL) {
             t->created = 0;
-            fprintf(stderr,
-                    "wintun: reusing persistent adapter \"%s\"\n", ifname);
-        }
+                    }
     }
 
     driver_version = g_wintun.GetRunningDriverVersion();
     if (driver_version != 0)
-        fprintf(stderr, "wintun: driver version %lu.%lu\n",
-                (unsigned long)(driver_version >> 16),
-                (unsigned long)(driver_version & 0xffffu));
-
+        
     if (t->adapter == NULL) {
         /* NLA profile hygiene: drop the numbered "Yggdrasil N" profiles left by
          * previous runs BEFORE the adapter is created, so NLA names the fresh
@@ -1180,9 +1126,7 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     if (t->session == NULL && t->persist && !t->created) {
         /* The reused adapter vanished under us (its orphan cleanup won the
          * race against the pin): fall back to a fresh adapter. */
-        fprintf(stderr,
-                "wintun: persistent adapter unavailable, creating a fresh one\n");
-        fresh_profile = 1;
+                fresh_profile = 1;
         profile_category = wintun_cleanup_network_profiles(ifname);
         g_wintun.CloseAdapter(t->adapter);
         t->adapter = g_wintun.CreateAdapter(wide_name, wide_type, &guid);
@@ -1244,10 +1188,7 @@ void ygg_wintun_close(ygg_wintun *t)
              * calling WintunCloseAdapter, which would remove the device
              * and strand its NLA profile. The OS reclaims the handle at
              * process exit; the device stays for the next start. */
-            fprintf(stderr,
-                    "wintun: leaving adapter \"%s\" in place for reuse\n",
-                    t->os_name);
-        } else {
+                    } else {
             g_wintun.CloseAdapter(t->adapter); /* removes it when created */
         }
     }

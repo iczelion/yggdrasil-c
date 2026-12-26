@@ -7,6 +7,7 @@
  * per-interface listener also speaks TLS, one server handshake per
  * accepted connection). */
 #include "yggdrasil/multicast.h"
+#include "yggdrasil/node.h"
 #include "yggdrasil/blake2b.h"
 #include "yggdrasil/tls13.h"
 #include "ironwood/iw_conn.h"
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -624,7 +626,6 @@ static void mc_ensure_listener(ygg_multicast *m, mc_iface_state *state)
         return;
     if (iw_tcp_listen6(state->link_local, state->ifindex, state->config_port,
                        &state->listener) != 0) {
-        fprintf(stderr, "multicast: no TCP listener on %s\n", state->name);
         return;
     }
     state->listener_port = iw_tcp_listener_port(state->listener);
@@ -647,8 +648,12 @@ static void mc_rescan(ygg_multicast *m)
     ygg_multicast_rule *rules = NULL;
     {
         int eret = mc_enum_ifaces(probes, MC_MAX_IFACES, &probe_count);
-        if (eret != 0)
+        if (eret != 0) {
+            /* Go _getAllowedInterfaces: Debugf on enumeration failure. */
+            ygg_node_logf(m->node, YGG_NODE_LOG_DEBUG,
+                          "Failed to get interfaces: %s", strerror(errno));
             return;
+        }
     }
     /* View of the config rules for ygg_multicast_select_rule(). */
     if (m->config_count > 0) {
@@ -853,8 +858,9 @@ static void mc_handle_beacon(ygg_multicast *m, const uint8_t *data,
             /* already configured and kicked: Go logs this at debug level
              * only, so stay silent here. */
         } else if (ar != YGG_NODE_OK) {
-            fprintf(stderr, "multicast: add peer %s: %s\n", uri,
-                    error.message);
+            /* Go multicast: Debugln("Call from multicast failed:", err). */
+            ygg_node_logf(m->node, YGG_NODE_LOG_DEBUG,
+                          "Call from multicast failed: %s", error.message);
         }
     }
     iw_mutex_unlock(m->lock);

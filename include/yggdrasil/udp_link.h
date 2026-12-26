@@ -99,6 +99,8 @@ int ygg_udp_dial6(const uint8_t addr16[16], uint32_t scope_id,
  * *is_v6 == 0, v6 network bytes with *is_v6 == 1. 0 ok, -1 error. */
 int ygg_udp_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
                             uint32_t *scope_id, uint16_t *port);
+int ygg_udp_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                             uint32_t *scope_id, uint16_t *port);
 
 /* ---- stage 3: STUN discovery + UDP hole punching ---- */
 

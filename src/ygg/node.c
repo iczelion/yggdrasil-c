@@ -155,6 +155,10 @@ typedef struct link_record {
     int up;
     char last_error[192];
     uint64_t last_error_ms;
+    /* Go handler log identity (Connected/Disconnected lines). */
+    char peer_addr[48];    /* peer IPv6 address text (AddrForKey) */
+    char remote_name[96];  /* conn.RemoteAddr() */
+    char local_name[96];   /* conn.LocalAddr() */
 } link_record;
 
 typedef struct ni_waiter {
@@ -230,9 +234,6 @@ struct ygg_node {
     int tun_deferred;       /* 1 = TUN started via ygg_node_start_tun */
     ygg_node_log_fn log_fn;
     void *log_context;
-    unsigned tun_diag_rx;
-    unsigned tun_diag_inject;
-    unsigned tun_diag_send;
 };
 
 static void set_error(ygg_node_error *error, const char *field,
@@ -257,6 +258,176 @@ static void node_log(ygg_node *node, int level, int deferred,
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     node->log_fn(node->log_context, level, deferred, buf);
+}
+
+/* Go ironwood types.Error names (stringer output). */
+static const char *node_iw_error_name(int err)
+{
+    switch (err) {
+    case IW_ERR_UNDEFINED: return "ErrUndefined";
+    case IW_ERR_ENCODE: return "ErrEncode";
+    case IW_ERR_DECODE: return "ErrDecode";
+    case IW_ERR_CLOSED: return "ErrClosed";
+    case IW_ERR_TIMEOUT: return "ErrTimeout";
+    case IW_ERR_BAD_MESSAGE: return "ErrBadMessage";
+    case IW_ERR_EMPTY_MESSAGE: return "ErrEmptyMessage";
+    case IW_ERR_OVERSIZED_MESSAGE: return "ErrOversizedMessage";
+    case IW_ERR_UNRECOGNIZED_MESSAGE: return "ErrUnrecognizedMessage";
+    case IW_ERR_PEER_NOT_FOUND: return "ErrPeerNotFound";
+    case IW_ERR_BAD_ADDRESS: return "ErrBadAddress";
+    case IW_ERR_BAD_KEY: return "ErrBadKey";
+    default: return "ErrUndefined";
+    }
+}
+
+static void link_format_hostport(const peer_endpoint *endpoint, char *out,
+                                 size_t cap);
+
+/* Go netip.AddrPort.String() for a numeric address. */
+static void node_format_sockaddr(char *buf, size_t cap, int is_v6,
+                                 const uint8_t addr[16], uint32_t scope,
+                                 uint16_t port)
+{
+    if (!is_v6) {
+        snprintf(buf, cap, "%u.%u.%u.%u:%u", addr[0], addr[1], addr[2],
+                 addr[3], (unsigned)port);
+        return;
+    }
+    {
+        struct sockaddr_in6 sa;
+        char host[80];
+        memset(&sa, 0, sizeof sa);
+        sa.sin6_family = AF_INET6;
+        sa.sin6_scope_id = scope;
+        memcpy(&sa.sin6_addr, addr, 16);
+        if (getnameinfo((struct sockaddr *)&sa, (socklen_t)sizeof sa, host,
+                        (socklen_t)sizeof host, NULL, 0,
+                        NI_NUMERICHOST) != 0)
+            snprintf(host, sizeof host, "?");
+        if (scope != 0)
+            snprintf(buf, cap, "[%s%%%u]:%u", host, (unsigned)scope,
+                     (unsigned)port);
+        else
+            snprintf(buf, cap, "[%s]:%u", host, (unsigned)port);
+    }
+}
+
+/* Go conn.RemoteAddr()/LocalAddr() string ("" when unavailable). */
+static void node_conn_name(iw_conn *conn,
+                           const peer_endpoint *endpoint, int local,
+                           char *buf, size_t cap)
+{
+    int is_v6 = 0;
+    uint8_t addr[16];
+    uint32_t scope = 0;
+    uint16_t port = 0;
+    int ok = -1;
+    if (buf == NULL || cap == 0)
+        return;
+    buf[0] = '\0';
+    if (conn == NULL || endpoint == NULL)
+        return;
+    if (endpoint->scheme == YGG_LINK_WS ||
+        endpoint->scheme == YGG_LINK_WSS)
+        ok = local ? ygg_ws_conn_local_addr6(conn, &is_v6, addr, &scope, &port)
+                   : ygg_ws_conn_peer_addr6(conn, &is_v6, addr, &scope, &port);
+    else if (endpoint->scheme == YGG_LINK_QUIC)
+        ok = local ? ygg_quic_conn_local_addr6(conn, &is_v6, addr, &scope,
+                                               &port)
+                   : ygg_quic_conn_peer_addr6(conn, &is_v6, addr, &scope,
+                                              &port);
+    else if (endpoint->scheme == YGG_LINK_KCP)
+        ok = local ? ygg_udp_conn_local_addr6(conn, &is_v6, addr, &scope,
+                                              &port)
+                   : ygg_udp_conn_peer_addr6(conn, &is_v6, addr, &scope,
+                                             &port);
+    else if (endpoint->scheme == YGG_LINK_TLS || endpoint->use_tls)
+        ok = local ? ygg_tls_conn_local_addr6(conn, &is_v6, addr, &scope,
+                                              &port)
+                   : ygg_tls_conn_peer_addr6(conn, &is_v6, addr, &scope,
+                                             &port);
+    else if (endpoint->scheme == YGG_LINK_UNIX)
+        snprintf(buf, cap, "unix");
+    else
+        ok = local ? iw_tcp_conn_local_addr6(conn, &is_v6, addr, &scope,
+                                             &port)
+                   : iw_tcp_conn_peer_addr6(conn, &is_v6, addr, &scope,
+                                            &port);
+    if (ok == 0)
+        node_format_sockaddr(buf, cap, is_v6, addr, scope, port);
+}
+
+/* Fill the Go handler log identity (peer address, remote, local). */
+static void node_fill_link_names(link_record *rec, iw_conn *conn,
+                                 const peer_endpoint *endpoint,
+                                 const iw_pubkey *peer_key)
+{
+    uint8_t addr16[16];
+    struct sockaddr_in6 sa;
+    char host[80];
+    if (rec == NULL)
+        return;
+    if (peer_key != NULL) {
+        ygg_addr_for_key(peer_key->b, addr16);
+        memset(&sa, 0, sizeof sa);
+        sa.sin6_family = AF_INET6;
+        memcpy(&sa.sin6_addr, addr16, 16);
+        if (getnameinfo((struct sockaddr *)&sa, (socklen_t)sizeof sa, host,
+                        (socklen_t)sizeof host, NULL, 0,
+                        NI_NUMERICHOST) == 0)
+            snprintf(rec->peer_addr, sizeof rec->peer_addr, "%s", host);
+        else
+            snprintf(rec->peer_addr, sizeof rec->peer_addr, "unknown");
+    }
+    node_conn_name(conn, endpoint, 0, rec->remote_name,
+                   sizeof rec->remote_name);
+    node_conn_name(conn, endpoint, 1, rec->local_name,
+                   sizeof rec->local_name);
+    if (rec->remote_name[0] == '\0' && !rec->inbound && endpoint != NULL)
+        link_format_hostport(endpoint, rec->remote_name,
+                             sizeof rec->remote_name);
+}
+
+/* Go link handler "Connected ..." Info line. */
+static void node_log_connected(link_record *rec)
+{
+    if (rec == NULL)
+        return;
+    node_log(rec->owner, YGG_NODE_LOG_INFO, 0,
+             "Connected %s: %s@%s, source %s",
+             rec->inbound ? "inbound" : "outbound", rec->peer_addr,
+             rec->remote_name, rec->local_name);
+}
+
+/* Go handler exit "Disconnected ..." Info line; the error suffix is
+ * present except for clean EOF/ErrClosed endings. */
+static void node_log_disconnected(link_record *rec, int session_result)
+{
+    const char *dir;
+    if (rec == NULL)
+        return;
+    dir = rec->inbound ? "inbound" : "outbound";
+    if (session_result == 0 || session_result == IW_ERR_CLOSED)
+        node_log(rec->owner, YGG_NODE_LOG_INFO, 0,
+                 "Disconnected %s: %s@%s, source %s", dir, rec->peer_addr,
+                 rec->remote_name, rec->local_name);
+    else
+        node_log(rec->owner, YGG_NODE_LOG_INFO, 0,
+                 "Disconnected %s: %s@%s, source %s; error: %s", dir,
+                 rec->peer_addr, rec->remote_name, rec->local_name,
+                 node_iw_error_name(session_result));
+}
+
+void ygg_node_logf(ygg_node *node, int level, const char *fmt, ...)
+{
+    char buf[640];
+    va_list ap;
+    if (node == NULL || fmt == NULL)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    node_log(node, level, 0, "%s", buf);
 }
 
 /* Go syscall errno text for the common listen() failures. */
@@ -1794,6 +1965,7 @@ static void link_set_up(link_record *rec, iw_conn *connection)
     rec->last_error[0] = '\0';
     rec->last_error_ms = 0;
     iw_mutex_unlock(rec->owner->links_lock);
+    node_log_connected(rec);
 }
 
 static void link_set_down(link_record *rec)
@@ -1820,6 +1992,8 @@ static int link_try_set_up(link_record *rec, iw_conn *connection)
         rec->last_error_ms = 0;
     }
     iw_mutex_unlock(rec->owner->links_lock);
+    if (ok)
+        node_log_connected(rec);
     return ok;
 }
 
@@ -2172,13 +2346,6 @@ static int tun_receive_cb(void *context, const ygg_ip6_view *packet,
                       packet->hop_limit, packet->payload,
                       packet->payload_length) != YGG_IP6_OK)
         return -1;
-    if (node->tun_diag_inject < 16u) {
-        node->tun_diag_inject++;
-        fprintf(stderr, "tun: inject IPv6 len=%u nh=%u dst0=%02x%02x\n",
-                (unsigned)rebuilt_length, (unsigned)packet->next_header,
-                packet->destination[0], packet->destination[1]);
-        (void)fflush(stderr);
-    }
     if (node->tun_wintun != NULL) {
         /* wintun carries raw layer-3 packets: no Ethernet framing and no
          * MAC addresses involved (Go yggdrasil / WireGuard parity). */
@@ -2229,6 +2396,27 @@ static int tun_wants_packet(ygg_node *node, const uint8_t *packet,
     return 1;
 }
 
+/* Go tun._start: warn when the platform clamps the configured MTU. */
+static void node_tun_mtu_warn(ygg_node *node)
+{
+#if defined(__FreeBSD__)
+    const uint64_t maximum_mtu = 32767u;
+#elif defined(__OpenBSD__)
+    const uint64_t maximum_mtu = 16384u;
+#else
+    const uint64_t maximum_mtu = 65535u;
+#endif
+    if (node->tun_mtu == 0 ||
+        (uint64_t)node->tun_mtu == node->config->if_mtu)
+        return;
+    node_log(node, YGG_NODE_LOG_WARN, 0,
+             "Warning: Interface MTU %llu automatically adjusted to %llu "
+             "(supported range is 1280-%llu)",
+             (unsigned long long)node->config->if_mtu,
+             (unsigned long long)node->tun_mtu,
+             (unsigned long long)maximum_mtu);
+}
+
 static int node_tun_start(ygg_node *node, char *err, size_t errcap)
 {
     char errbuf[192];
@@ -2239,7 +2427,6 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
     int want_tap;
     const char *backend_env;
     char detail[192];
-    int quiet = (err != NULL);
     detail[0] = '\0';
 
     if (node == NULL || node->config == NULL ||
@@ -2254,10 +2441,9 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
      * "auto" selects the platform default ("Yggdrasil" on Windows). */
     if (ygg_wintun_normalize_ifname(node->config->if_name, ifname,
                                     sizeof ifname) <= 0) {
-        if (!quiet)
-            fprintf(stderr, "tun: IfName is \"%s\"; not starting TUN\n",
-                    node->config->if_name);
-        (void)fflush(stderr);
+        /* Go tun._start: Debugln when IfName is none/dummy. */
+        node_log(node, YGG_NODE_LOG_DEBUG, 0,
+                 "Not starting TUN as ifname is none or dummy");
         return 0;
     }
     errbuf[0] = '\0';
@@ -2289,9 +2475,6 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
                             sizeof errbuf) == 0) {
             use_wintun = 1;
         } else {
-            if (!quiet)
-                fprintf(stderr, "tun: wintun: %s\n", errbuf);
-            (void)fflush(stderr);
             snprintf(detail, sizeof detail, "%s", errbuf);
             node->tun_wintun = NULL;
             errbuf[0] = '\0';
@@ -2305,11 +2488,6 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
                                             tun_route_cb, tun_transmit_cb,
                                             tun_receive_cb, node);
         if (node->tun_netif == NULL) {
-            if (!quiet)
-                fprintf(stderr,
-                        "tun: could not create the IPv6 netif; closing "
-                        "wintun\n");
-            (void)fflush(stderr);
             snprintf(detail, sizeof detail,
                      "could not create the IPv6 netif");
             ygg_wintun_close(node->tun_wintun);
@@ -2317,24 +2495,12 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
             goto tun_fail;
         }
         node->tun_configured = 1;
-        node->tun_diag_rx = 0;
-        node->tun_diag_inject = 0;
-        node->tun_diag_send = 0;
         snprintf(node->tun_name, sizeof node->tun_name, "%s",
                  ygg_wintun_os_name(node->tun_wintun));
-        if (!quiet)
-            fprintf(stderr,
-                    "tun: wintun interface \"%s\" up, IPv6 address "
-                    "configured\n",
-                    node->tun_name);
-        (void)fflush(stderr);
+        node_tun_mtu_warn(node);
         return 0;
     }
     if (!want_tap) {
-        if (!quiet)
-            fprintf(stderr, "tun: wintun backend selected but unavailable; "
-                            "continuing without a TUN interface\n");
-        (void)fflush(stderr);
         if (detail[0] == '\0' && errbuf[0] != '\0')
             snprintf(detail, sizeof detail, "%s", errbuf);
         goto tun_fail;
@@ -2346,11 +2512,6 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
                           sizeof errbuf) != 0) {
         const char *din = errbuf;
         const char *prefix = "could not open /dev/net/tun: ";
-        if (!quiet)
-            fprintf(stderr,
-                    "tun: %s; continuing without a TUN/TAP interface\n",
-                    errbuf);
-        (void)fflush(stderr);
         node->tun = NULL;
         /* Go water error surface: bare errno text ("permission denied"). */
         if (strncmp(din, prefix, strlen(prefix)) == 0)
@@ -2367,22 +2528,12 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
                                         tun_route_cb, tun_transmit_cb,
                                         tun_receive_cb, node);
     if (node->tun_netif == NULL) {
-        if (!quiet)
-            fprintf(stderr,
-                    "tun: could not create the IPv6 netif; closing TAP\n");
-        (void)fflush(stderr);
         snprintf(detail, sizeof detail, "could not create the IPv6 netif");
         ygg_tuntap_close(node->tun);
         node->tun = NULL;
         goto tun_fail;
     }
     if (ygg_tuntap_configure(node->tun, node->address, node->subnet) != 0) {
-        if (!quiet)
-            fprintf(stderr,
-                    "tun: could not configure the IPv6 address on \"%s\"; "
-                    "continuing without a TUN/TAP interface\n",
-                    ygg_tuntap_os_name(node->tun));
-        (void)fflush(stderr);
         snprintf(detail, sizeof detail,
                  "could not configure the IPv6 address");
         ygg_netif_destroy(node->tun_netif);
@@ -2400,16 +2551,9 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
     node->tun_peer_mac[3] = 0x00u;
     node->tun_peer_mac[4] = 0x00u;
     node->tun_peer_mac[5] = 0x01u;
-    node->tun_diag_rx = 0;
-    node->tun_diag_inject = 0;
-    node->tun_diag_send = 0;
     snprintf(node->tun_name, sizeof node->tun_name, "%s",
              ygg_tuntap_os_name(node->tun));
-    if (!quiet)
-        fprintf(stderr,
-                "tun: TAP interface \"%s\" up, IPv6 address configured\n",
-                node->tun_name);
-    (void)fflush(stderr);
+    node_tun_mtu_warn(node);
     return 0;
 tun_fail:
     if (err != NULL && errcap > 0)
@@ -2470,13 +2614,7 @@ static void *proto_pump_worker(void *argument)
                 if (tun_wants_packet(node, ipv6, ipv6_length)) {
                     ygg_netif_result tun_result = ygg_netif_input(
                         node->tun_netif, from.b, ipv6, ipv6_length);
-                    if (tun_result != YGG_NETIF_OK &&
-                        node->tun_diag_inject < 32u) {
-                        node->tun_diag_inject++;
-                        fprintf(stderr, "tun: netif_input rejected (%d)\n",
-                                (int)tun_result);
-                        (void)fflush(stderr);
-                    }
+                    (void)tun_result;
                     continue;
                 }
             }
@@ -2741,32 +2879,38 @@ static int complete_peer_handshake(ygg_node *owner, iw_conn *connection,
                                 endpoint->pinned_keys,
                                 endpoint->pinned_key_count, &remote);
     if (result != YGG_PEER_HANDSHAKE_OK) {
-        fprintf(stderr, "%s TCP peer handshake failed: %s\n",
-                inbound ? "inbound" : "outbound",
-                ygg_peer_handshake_strerror(result));
+        char hostport[80];
+        link_format_hostport(endpoint, hostport, sizeof hostport);
+        node_log(owner, YGG_NODE_LOG_DEBUG, 0, "Link %s error: %s",
+                 hostport, ygg_peer_handshake_strerror(result));
         return 0;
     }
     local_key = iw_packetconn_local_addr(owner->packetconn);
     if (iw_pubkey_equal(local_key, &remote.public_key)) {
-        fprintf(stderr, "peer handshake rejected: node connected to itself\n");
+        /* Go: ErrLinkToSelf is special-cased (no Debug) on outbound
+         * dials; inbound it surfaces as a handler Link error. */
+        if (inbound) {
+            char hostport[80];
+            link_format_hostport(endpoint, hostport, sizeof hostport);
+            node_log(owner, YGG_NODE_LOG_DEBUG, 0, "Link %s error: %s",
+                     hostport, "node cannot connect to self");
+        }
         return 2; /* 0.5.16: distinct code for ErrLinkToSelf */
     }
     if (inbound && !inbound_key_allowed(owner, &remote.public_key)) {
+        char hostport[80];
         iw_pubkey_to_addr(&remote.public_key, &key_address);
         iw_addr_hex(&key_address, key_hex);
-        fprintf(stderr, "inbound peer %s is not in AllowedPublicKeys\n",
-                key_hex);
+        link_format_hostport(endpoint, hostport, sizeof hostport);
+        node_log(owner, YGG_NODE_LOG_DEBUG, 0,
+                 "Link %s error: node public key \"%s\" is not in "
+                 "AllowedPublicKeys",
+                 hostport, key_hex);
         return 0;
     }
     *peer_key_out = remote.public_key;
     *priority_out = remote.priority > endpoint->priority ?
                     remote.priority : endpoint->priority;
-    iw_pubkey_to_addr(&remote.public_key, &key_address);
-    iw_addr_hex(&key_address, key_hex);
-    fprintf(stdout, "Yggdrasil TCP peer %s key=%s priority=%u\n",
-            inbound ? "inbound" : "outbound", key_hex,
-            (unsigned)*priority_out);
-    (void)fflush(stdout);
     return 1;
 }
 
@@ -2779,8 +2923,6 @@ static void *peer_worker(void *argument)
     peer_endpoint endpoint = context->endpoint;
     iw_pubkey peer_key;
     uint8_t priority = 0;
-    char key_hex[65];
-    iw_addr key_address;
     int result;
     link_record *rec;
     free(context);
@@ -2789,8 +2931,6 @@ static void *peer_worker(void *argument)
         close_connection(connection);
         return NULL;
     }
-    iw_pubkey_to_addr(&peer_key, &key_address);
-    iw_addr_hex(&key_address, key_hex);
     /* Register the accepted link (uri = <scheme>://<remote-addr>, like Go). */
     {
         char uri[256];
@@ -2868,26 +3008,30 @@ static void *peer_worker(void *argument)
             }
             iw_mutex_unlock(owner->links_lock);
             if (duplicate) {
-                fprintf(stderr,
-                        "inbound peer %s: duplicate connection dropped\n",
-                        key_hex);
                 close_connection(connection);
                 return NULL;
             }
         }
         rec = link_add(owner, uri, NULL, 1, 0);
-        if (rec != NULL)
+        if (rec != NULL) {
+            node_fill_link_names(rec, connection, &endpoint, &peer_key);
             link_set_up(rec, connection);
+        }
     }
     node_peers_count_add(owner, 1);
     result = iw_packetconn_handle_conn(owner->packetconn, &peer_key,
                                        connection, priority);
     node_peers_count_add(owner, -1);
-    if (rec != NULL)
+    if (rec != NULL) {
+        char hostport[80];
+        node_log_disconnected(rec, result);
+        if (result != 0 && result != IW_ERR_CLOSED) {
+            link_format_hostport(&endpoint, hostport, sizeof hostport);
+            node_log(owner, YGG_NODE_LOG_DEBUG, 0, "Link %s error: %s",
+                     hostport, node_iw_error_name(result));
+        }
         link_forget(owner, rec);
-    if (!owner->stopping)
-        fprintf(stderr, "inbound Ironwood peer session ended key=%s (%d)\n",
-                key_hex, result);
+    }
     return NULL;
 }
 
@@ -3314,8 +3458,8 @@ static void *dial_record_worker(void *argument)
                 snprintf(message, sizeof message, "%s",
                          dial_error[0] != '\0' ? dial_error : "connect failed");
                 link_set_error(rec, message);
-                fprintf(stderr, "peer %s connect failed: %s\n",
-                        rec->uri, message);
+                node_log(owner, YGG_NODE_LOG_DEBUG, 0, "Link %s error: %s",
+                         hostport, message);
             }
         }
         if (connection == NULL) {
@@ -3344,6 +3488,7 @@ static void *dial_record_worker(void *argument)
         } else {
             /* 0.5.16 (cdc123b): don't register a connection whose record
              * was removed while the dial was in flight. */
+            node_fill_link_names(rec, connection, &endpoint, &peer_key);
             if (!link_try_set_up(rec, connection)) {
                 close_connection(connection);
                 break; /* record removed: this worker must exit */
@@ -3354,18 +3499,13 @@ static void *dial_record_worker(void *argument)
                                                        priority);
             node_peers_count_add(owner, -1);
             link_set_down(rec);
+            node_log_disconnected(rec, session_result);
+            if (session_result != 0 && session_result != IW_ERR_CLOSED)
+                node_log(owner, YGG_NODE_LOG_DEBUG, 0, "Link %s error: %s",
+                         hostport, node_iw_error_name(session_result));
             if (owner->stopping ||
                 iw_packetconn_is_closed(owner->packetconn))
                 break;
-            {
-                char key_hex[65];
-                iw_addr key_address;
-                iw_pubkey_to_addr(&peer_key, &key_address);
-                iw_addr_hex(&key_address, key_hex);
-                fprintf(stderr,
-                        "outbound Ironwood peer session ended key=%s (%d)\n",
-                        key_hex, session_result);
-            }
             backoff_ms = 2000u;
         }
         if (self_connect) {
@@ -3430,10 +3570,8 @@ static void *listener_worker(void *argument)
             close_connection(connection);
             break;
         }
-        if (!start_peer_connection(owner, connection, &listener->endpoint)) {
-            /* The connection is consumed (closed) by start_peer_connection. */
-            fprintf(stderr, "could not start inbound peer worker\n");
-        }
+        /* start_peer_connection consumes the connection either way. */
+        (void)start_peer_connection(owner, connection, &listener->endpoint);
     }
     return NULL;
 }
@@ -4410,25 +4548,12 @@ int ygg_node_tun_pump(ygg_node *node)
                                 &frame_length) != 0)
                 break;
             handled++;
-            if (node->tun_diag_rx < 32u) {
-                node->tun_diag_rx++;
-                fprintf(stderr, "tun: rx packet len=%u\n",
-                        (unsigned)frame_length);
-                (void)fflush(stderr);
-            }
             packet = frame;
             packet_length = frame_length;
         } else {
             if (ygg_tuntap_read(node->tun, frame, sizeof frame, &frame_length) != 0)
                 break;
             handled++;
-            if (node->tun_diag_rx < 32u) {
-                node->tun_diag_rx++;
-                fprintf(stderr, "tun: rx frame len=%u ethertype=%04x\n",
-                        (unsigned)frame_length,
-                        (unsigned)(((unsigned)frame[12] << 8) | frame[13]));
-                (void)fflush(stderr);
-            }
             if (ygg_tuntap_unwrap_ethernet(frame, frame_length, &ethertype,
                                            &offset) != 0 ||
                 ethertype != 0x86DDu)
@@ -4462,11 +4587,6 @@ int ygg_node_tun_pump(ygg_node *node)
                                              &na_frame_length) == 0)
                     (void)ygg_tuntap_write(node->tun, na_frame,
                                            na_frame_length);
-                if (node->tun_diag_rx < 64u) {
-                    node->tun_diag_rx++;
-                    fprintf(stderr, "tun: NS answered with NA\n");
-                    (void)fflush(stderr);
-                }
                 continue;
             }
             /* Any other ICMPv6 from the OS (echo replies, echo requests,
@@ -4480,23 +4600,10 @@ int ygg_node_tun_pump(ygg_node *node)
             (!ygg_addr_is_valid(view.destination) &&
              !tun_address_in_subnet(view.destination, node->subnet)))
             continue;
-        if (node->tun_diag_send < 32u) {
-            node->tun_diag_send++;
-            fprintf(stderr, "tun: os->overlay IPv6 len=%u dst0=%02x%02x\n",
-                    (unsigned)packet_length, packet[24], packet[25]);
-            (void)fflush(stderr);
-        }
         if (ygg_addr_equal(view.source, node->address)) {
             ygg_netif_result send_result =
                 ygg_netif_send(node->tun_netif, packet, packet_length);
-            if (send_result != YGG_NETIF_OK &&
-                send_result != YGG_NETIF_QUEUED &&
-                node->tun_diag_send < 64u) {
-                node->tun_diag_send++;
-                fprintf(stderr, "tun: netif_send rejected (%d)\n",
-                        (int)send_result);
-                (void)fflush(stderr);
-            }
+            (void)send_result;
         } else if (tun_address_in_subnet(view.source, node->subnet)) {
             uint8_t peer_key[32];
             int route_result = ygg_node_route(node, view.destination, peer_key);
@@ -4790,6 +4897,7 @@ static void *punch_worker(void *argument)
         link_forget(owner, rec);
         return NULL;
     }
+    node_fill_link_names(rec, connection, &endpoint, &peer_key);
     if (!link_try_set_up(rec, connection)) {
         close_connection(connection);
         link_forget(owner, rec);
@@ -4800,15 +4908,8 @@ static void *punch_worker(void *argument)
                                        connection, priority);
     node_peers_count_add(owner, -1);
     link_set_down(rec);
+    node_log_disconnected(rec, result);
     link_forget(owner, rec);
-    if (!owner->stopping) {
-        char key_hex[65];
-        iw_addr key_address;
-        iw_pubkey_to_addr(&peer_key, &key_address);
-        iw_addr_hex(&key_address, key_hex);
-        fprintf(stderr, "punched Ironwood peer session ended key=%s (%d)\n",
-                key_hex, result);
-    }
     return NULL;
 }
 

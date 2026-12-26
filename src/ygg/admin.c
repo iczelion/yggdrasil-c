@@ -2179,11 +2179,8 @@ int ygg_admin_server_start(ygg_node *node, const char *admin_listen,
                                        sizeof errbuf, NULL, NULL, 0);
     if (rc == 0)
         return 0;
-    if (rc == 2) {
-        fprintf(stderr, "%s\n", errbuf);
+    if (rc == 2)
         return 0;
-    }
-    fprintf(stderr, "%s\n", errbuf);
     return -1;
 }
 

@@ -1759,6 +1759,30 @@ iw_conn *ygg_tls_io(ygg_tls *t)
     return &t->conn;
 }
 
+int ygg_tls_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                            uint32_t *scope_id, uint16_t *port)
+{
+    ygg_tls *t;
+    if (c == NULL || c->impl == NULL || c->ops != &tls_ops)
+        return -1;
+    t = (ygg_tls *)c->impl;
+    if (t->raw == NULL)
+        return -1;
+    return iw_tcp_conn_peer_addr6(t->raw, is_v6, addr16, scope_id, port);
+}
+
+int ygg_tls_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                             uint32_t *scope_id, uint16_t *port)
+{
+    ygg_tls *t;
+    if (c == NULL || c->impl == NULL || c->ops != &tls_ops)
+        return -1;
+    t = (ygg_tls *)c->impl;
+    if (t->raw == NULL)
+        return -1;
+    return iw_tcp_conn_local_addr6(t->raw, is_v6, addr16, scope_id, port);
+}
+
 void ygg_tls_destroy(ygg_tls *t)
 {
     if (t != NULL)

@@ -51,6 +51,9 @@ int iw_tcp_connect6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
  * 0 ok, -1 error. */
 int iw_tcp_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
                            uint32_t *scope_id, uint16_t *port);
+/* Local address of a TCP conn of either family (Go conn.LocalAddr()). */
+int iw_tcp_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                            uint32_t *scope_id, uint16_t *port);
 
 /* Wrap an existing stream socket fd/SOCKET (e.g. a pre-connected socket
  * or a unix-socket accept). 0 ok. */

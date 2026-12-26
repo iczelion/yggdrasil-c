@@ -459,11 +459,7 @@ static void tap_cleanup_orphan_devnodes(void)
             RegCloseKey(key); /* healthy installed adapter - keep */
             continue;
         }
-        fprintf(stderr,
-                "tun: removing orphan TAP-Windows device node left by an "
-                "earlier failed adapter creation\n");
-        (void)fflush(stderr);
-        if (tap_remove_devnode(set, &dev) == 0) {
+                if (tap_remove_devnode(set, &dev) == 0) {
             removed++;
             index = (DWORD)-1; /* restart enumeration after removal */
         }
@@ -799,11 +795,7 @@ int ygg_tuntap_create(ygg_tuntap **out, const char *preferred_name,
     tap_cleanup_orphan_devnodes();
     if (tap_find_adapter_named(preferred_name, guid, sizeof guid, name,
                                sizeof name, NULL, 0) == 0) {
-        fprintf(stderr,
-                "tun: removing stale TAP-Windows adapter \"%s\" left from a "
-                "previous run\n", name);
-        (void)fflush(stderr);
-        if (tap_delete_adapter_device(guid, errbuf, errcap) != 0)
+                if (tap_delete_adapter_device(guid, errbuf, errcap) != 0)
             return -1;
     }
     if (tap_create_adapter_device(guid, sizeof guid, errbuf, errcap) != 0)
@@ -812,11 +804,7 @@ int ygg_tuntap_create(ygg_tuntap **out, const char *preferred_name,
      * renaming and address configuration need the real name. */
     if (tap_wait_connection_name(guid, name, sizeof name, 30) != 0) {
         snprintf(name, sizeof name, "%s", "TAP-Windows Adapter V9");
-        fprintf(stderr,
-                "tun: the new adapter has no connection name yet; trying to "
-                "use it anyway\n");
-        (void)fflush(stderr);
-    }
+            }
     t = (ygg_tuntap *)calloc(1, sizeof *t);
     if (t == NULL) {
         tap_set_error(errbuf, errcap, "out of memory");
@@ -826,10 +814,7 @@ int ygg_tuntap_create(ygg_tuntap **out, const char *preferred_name,
     t->owned = 1;
     snprintf(t->guid, sizeof t->guid, "%s", guid);
     snprintf(t->os_name, sizeof t->os_name, "%s", name);
-    fprintf(stderr, "tun: created TAP-Windows adapter \"%s\"\n",
-            preferred_name);
-    (void)fflush(stderr);
-    if (tap_finish_open(t, guid, preferred_name, mtu, errbuf, errcap) != 0)
+        if (tap_finish_open(t, guid, preferred_name, mtu, errbuf, errcap) != 0)
         return -1;
     *out = t;
     return 0;
@@ -873,15 +858,8 @@ void ygg_tuntap_close(ygg_tuntap *t)
      * for the wintun interface). */
     if (owned && guid[0] != '\0') {
         if (tap_delete_adapter_device(guid, NULL, 0) == 0) {
-            fprintf(stderr, "tun: removed TAP-Windows adapter \"%s\"\n",
-                    os_name);
-            (void)fflush(stderr);
-        } else {
-            fprintf(stderr,
-                    "tun: could not remove TAP-Windows adapter \"%s\"; it "
-                    "remains installed in the system\n", os_name);
-            (void)fflush(stderr);
-        }
+                    } else {
+                    }
     }
 }
 

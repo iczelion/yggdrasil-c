@@ -32,6 +32,8 @@ int ygg_ws_client(iw_conn *raw, const char *host_header,
  * inbound peer URIs can be built like Go's ws://HOST:PORT. 0 ok. */
 int ygg_ws_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
                            uint32_t *scope_id, uint16_t *port);
+int ygg_ws_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                            uint32_t *scope_id, uint16_t *port);
 
 typedef struct ygg_ws_listener ygg_ws_listener;
 

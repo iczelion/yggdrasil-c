@@ -44,6 +44,11 @@ int ygg_tls_start(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
 
 /* The iw_conn view of the established TLS session (borrowed pointer). */
 iw_conn *ygg_tls_io(ygg_tls *t);
+/* Remote/local address of a TLS conn (delegates to the raw stream). */
+int ygg_tls_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                            uint32_t *scope_id, uint16_t *port);
+int ygg_tls_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                             uint32_t *scope_id, uint16_t *port);
 
 /* Post-handshake key rotation: send KeyUpdate(update_requested) and
  * switch our write keys (RFC 8446 §4.6.3). 0 ok, -1 error. */

@@ -58,15 +58,10 @@ static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type);
 static void log_path_notify(void *context, const uint8_t key[32],
                             int newly_added)
 {
-    uint8_t address[16];
-    char address_text[46];
     (void)context;
+    (void)key;
+    (void)newly_added;
     ygg_hostudp_path_notify(g_hostudp);
-    if (!newly_added)
-        return;
-    ygg_addr_for_key(key, address);
-    ygg_addr_format(address, address_text);
-    fprintf(stderr, "PathNotify learned IPv6 route %s\n", address_text);
 }
 
 static void request_stop(int signal_number)
@@ -564,8 +559,10 @@ static int run_node(ygg_config *config)
                                       sizeof herr))
             panic_at(herr, 225, 0x2707);
     }
-    /* core.New logs the build identity at info level. */
-    ygg_logger_infof(&g_logger, "Build name: %s", DAEMON_BUILD_NAME);
+    /* core.New logs the build identity at info level (Go logs each
+     * field only when it is not "unknown"). */
+    if (strcmp(DAEMON_BUILD_NAME, "unknown") != 0)
+        ygg_logger_infof(&g_logger, "Build name: %s", DAEMON_BUILD_NAME);
     if (strcmp(DAEMON_BUILD_VERSION, "unknown") != 0)
         ygg_logger_infof(&g_logger, "Build version: %s",
                          DAEMON_BUILD_VERSION);
@@ -634,9 +631,6 @@ static int run_node(ygg_config *config)
             ygg_logger_errorf(&g_logger, "%s", msg);
             goto cleanup;
         }
-        fprintf(stdout, "Host UDP endpoint: %s:%u (one raw IPv6 packet per "
-                        "datagram; empty datagram attaches the host app)\n",
-                g_hostudp_host, (unsigned int)ygg_hostudp_port(g_hostudp));
     }
     /* Multicast: regexp.MustCompile per interface (panic :259), then
      * multicast.New (panic :268). */

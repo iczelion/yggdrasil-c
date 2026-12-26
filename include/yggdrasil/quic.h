@@ -91,6 +91,8 @@ void ygg_quic_listener_close(ygg_quic_listener *l);
  * inbound "quic://HOST:PORT" peer URI. */
 int ygg_quic_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
                              uint32_t *scope_id, uint16_t *port);
+int ygg_quic_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                              uint32_t *scope_id, uint16_t *port);
 
 /* ---- test hooks (RFC vector unit tests) ---- */
 

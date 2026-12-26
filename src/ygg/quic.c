@@ -3572,6 +3572,27 @@ int ygg_quic_conn_peer_addr6(iw_conn *ic, int *is_v6, uint8_t addr16[16],
     return 0;
 }
 
+int ygg_quic_conn_local_addr6(iw_conn *ic, int *is_v6, uint8_t addr16[16],
+                              uint32_t *scope_id, uint16_t *port)
+{
+    quic_stream_conn *sc;
+    ygg_quic_conn *c;
+    struct sockaddr_storage ss;
+    socklen_t slen = (socklen_t)sizeof ss;
+    if (ic == NULL || ic->ops != &quic_stream_ops)
+        return -1;
+    sc = (quic_stream_conn *)ic->impl;
+    c = sc->qc;
+    quic_mutex_lock(&c->lock);
+    if (getsockname(c->sock, (struct sockaddr *)&ss, &slen) != 0) {
+        quic_mutex_unlock(&c->lock);
+        return -1;
+    }
+    quic_mutex_unlock(&c->lock);
+    quic_peer_from_sockaddr(&ss, is_v6, addr16, scope_id, port);
+    return 0;
+}
+
 /* ---- test hooks ---- */
 
 void ygg_quic_test_initial_secrets(const uint8_t *dcid, size_t dcid_len,

@@ -703,6 +703,18 @@ int ygg_ws_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
     return iw_tcp_conn_peer_addr6(ws->raw, is_v6, addr16, scope_id, port);
 }
 
+int ygg_ws_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
+                            uint32_t *scope_id, uint16_t *port)
+{
+    ws_conn *ws;
+    if (c == NULL || c->ops != &ws_ops)
+        return -1;
+    ws = (ws_conn *)c->impl;
+    if (ws == NULL || ws->raw == NULL)
+        return -1;
+    return iw_tcp_conn_local_addr6(ws->raw, is_v6, addr16, scope_id, port);
+}
+
 /* ======================================================================
  * WebSocket listener: HTTP server side (Go linkWS.listen)
  * ====================================================================== */

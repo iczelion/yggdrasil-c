@@ -112,6 +112,9 @@ enum {
 typedef void (*ygg_node_log_fn)(void *context, int level, int deferred,
                                 const char *message);
 void ygg_node_set_log_fn(ygg_node *node, ygg_node_log_fn fn, void *context);
+/* Formatted log line through the node log callback (Go logger parity for
+ * satellite modules such as multicast). */
+void ygg_node_logf(ygg_node *node, int level, const char *fmt, ...);
 /* Defer the TUN start out of ygg_node_start (daemon main starts it at
  * the Go-equivalent point via ygg_node_start_tun and treats failure as
  * fatal, like tun.New in yggdrasil-go's main). */
