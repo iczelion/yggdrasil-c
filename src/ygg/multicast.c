@@ -546,7 +546,7 @@ static void mc_hex_encode(const uint8_t *in, size_t length, char *out)
 }
 
 static void mc_format_addr6(const uint8_t addr[16], uint32_t scope,
-                            char *out, size_t cap)
+                            char *out, size_t cap, int uri_escape)
 {
     /* Numeric formatting by hand: XP getnameinfo chokes on scoped
      * link-local addresses and the old drop path was silent. */
@@ -557,8 +557,14 @@ static void mc_format_addr6(const uint8_t addr[16], uint32_t scope,
         unsigned int g = ((unsigned int)addr[2 * i] << 8) | addr[2 * i + 1];
         n += (size_t)snprintf(host + n, sizeof host - n, i ? ":%x" : "%x", g);
     }
-    if (scope != 0 && n + 12 < sizeof host)
-        (void)snprintf(host + n, sizeof host - n, "%%%u", (unsigned int)scope);
+    if (scope != 0 && n + 16 < sizeof host)
+        /* In a URI the zone separator must be percent-encoded (%25),
+         * exactly as Go's url.URL.String() emits it ("[fe80::1%25eth0]:9");
+         * a bare %4 is an invalid URL escape and Go-to-C peers reject
+         * it. Human-readable addresses keep the bare %zone. */
+        (void)snprintf(host + n, sizeof host - n,
+                       uri_escape ? "%%25%u" : "%%%u",
+                       (unsigned int)scope);
     (void)snprintf(out, cap, "[%s]", host);
 }
 
@@ -820,7 +826,7 @@ static void mc_handle_beacon(ygg_multicast *m, const uint8_t *data,
         iw_mutex_unlock(m->lock);
         return;
     }
-    mc_format_addr6(src_addr, src_scope, addr_text, sizeof addr_text);
+    mc_format_addr6(src_addr, src_scope, addr_text, sizeof addr_text, 1);
     mc_hex_encode(beacon.public_key, 32, key_hex);
     /* address_text is "[host%zone]:port"; rebuild with the beacon port */
     {
@@ -1029,7 +1035,7 @@ size_t ygg_multicast_snapshot(ygg_multicast *m, ygg_multicast_ifstate *out,
         if (state->listener != NULL) {
             char text[80];
             mc_format_addr6(state->link_local, state->ifindex, text,
-                            sizeof text);
+                            sizeof text, 0);
             /* replace the formatting port with the bound listener port */
             {
                 char host_part[80];

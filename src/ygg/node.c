@@ -816,6 +816,22 @@ static int parse_host_port(const char *text, int allow_zero,
             return 0;
         memcpy(numeric, text + 1, host_length);
         numeric[host_length] = '\0';
+        {
+            /* Go peer URIs carry the zone separator percent-encoded
+             * (%25zone); fold it back to a bare % so the zone scan
+             * below (and resolve_scope) sees the real zone. */
+            char *src = numeric, *dst = numeric;
+            while (*src != '\0') {
+                if (src[0] == '%' && src[1] == '2' && src[2] == '5') {
+                    *dst++ = '%';
+                    src += 3;
+                } else {
+                    *dst++ = *src++;
+                }
+            }
+            *dst = '\0';
+            host_length = strlen(numeric);
+        }
         endpoint_out->scope_id = 0;
         for (zone_at = 0; zone_at < host_length; zone_at++) {
             if (numeric[zone_at] == '%') {
@@ -1118,14 +1134,39 @@ static uri_parse_result uri_check_escapes(const char *text, char *err,
                                           size_t errcap)
 {
     const char *p;
+    int in_brackets = 0;
     for (p = text; *p != '\0'; p++) {
         if ((unsigned char)*p < 0x20 || (unsigned char)*p == 0x7F) {
             snprintf(err, errcap,
                      "net/url: invalid control character in URL");
             return URI_ERR_PARSE;
         }
+        if (*p == '[')
+            in_brackets = 1;
+        else if (*p == ']')
+            in_brackets = 0;
         if (*p == '%') {
             if (!(uri_is_hex_digit(p[1]) && uri_is_hex_digit(p[2]))) {
+                if (in_brackets) {
+                    /* Bare %zone inside a bracketed host (pre-fix
+                     * multicast URIs, non-Go stacks): accept
+                     * "%<zone>]" as a literal zone separator. */
+                    const char *z = p + 1;
+                    const char *q = z;
+                    while (*q != '\0' && *q != ']') {
+                        unsigned char c = (unsigned char)*q;
+                        if (!((c >= '0' && c <= '9') ||
+                              (c >= 'A' && c <= 'Z') ||
+                              (c >= 'a' && c <= 'z') ||
+                              c == '_' || c == '.' || c == '-'))
+                            break;
+                        q++;
+                    }
+                    if (q > z && *q == ']') {
+                        p = q - 1;
+                        continue;
+                    }
+                }
                 char esc[4];
                 esc[0] = '%';
                 esc[1] = p[1] != '\0' ? p[1] : '\0';
@@ -1391,7 +1432,8 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
         /* Go core listener switch (runs after url.Parse validation). */
         if (endpoint_out->scheme == YGG_LINK_SOCKS ||
             endpoint_out->scheme == YGG_LINK_SOCKSTLS) {
-            snprintf(err, errcap, "link schema unknown");
+            /* Go link_socks.go listen path, verbatim. */
+            snprintf(err, errcap, "SOCKS listener not supported");
             return URI_ERR_LINK;
         }
         if (endpoint_out->scheme == YGG_LINK_WSS) {

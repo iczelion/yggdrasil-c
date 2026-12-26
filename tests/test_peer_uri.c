@@ -328,6 +328,14 @@ static void test_uri_error_contract(void)
     ok(addpeer_err(port, "tcp://%zz:1",
                    "invalid URL escape \\\"%zz\\\""),
        "bad escape: Go verbatim error");
+    /* Scoped IPv6 zones in peer URIs: Go multicast emits the zone
+     * percent-encoded ("[fe80::1%251]:9", url.URL escaping of the
+     * JoinHostPort host); bare "%1" is what pre-fix C multicast
+     * emitted. Both forms must parse and resolve the scope. */
+    ok(addpeer_ok(port, "tls://[fe80::1%251]:1"),
+       "percent-encoded zone accepted (Go multicast form)");
+    ok(addpeer_ok(port, "tls://[fe80::1%1]:1"),
+       "bare %zone accepted (legacy multicast form)");
     ok(addpeer_err(port, "tcp://a b:1",
                    "invalid character \\\" \\\" in host name"),
        "bad host character: Go verbatim error");
@@ -595,21 +603,90 @@ static int node_up_expect_success(const char *seed_text, const char *listen_json
     return 1;
 }
 
+/* Go 0.5.16 core.Init logs listener failures and continues
+ * ("Failed to start listener %q: %s"): node start must SUCCEED,
+ * with the Go-verbatim rejection text in the startup log sink. */
+struct log_capture {
+    char buf[8192];
+    size_t len;
+};
+
+static void log_capture_fn(void *context, int level, int deferred,
+                           const char *message)
+{
+    struct log_capture *cap = (struct log_capture *)context;
+    size_t n;
+    (void)level;
+    (void)deferred;
+    if (message == NULL)
+        return;
+    n = strlen(message);
+    if (cap->len + n + 1 < sizeof cap->buf) {
+        memcpy(cap->buf + cap->len, message, n);
+        cap->len += n;
+        cap->buf[cap->len++] = '\n';
+        cap->buf[cap->len] = '\0';
+    }
+}
+
+static int node_up_expect_log_error(const char *seed_text,
+                                    const char *listen_json,
+                                    const char *want_error)
+{
+    struct node_bundle b;
+    struct log_capture cap;
+    char text[4096];
+    ygg_node_error nerr;
+    int got;
+    memset(&b, 0, sizeof b);
+    memset(&cap, 0, sizeof cap);
+    if (!make_config(seed_text, listen_json, "[]", text, sizeof text))
+        return 0;
+    ygg_config_init(&b.config);
+    {
+        ygg_config_error cerr;
+        if (!ygg_config_parse_text(text, strlen(text), &b.config, &cerr)) {
+            fprintf(stderr, "config parse failed: %s\n", cerr.message);
+            ygg_config_free(&b.config);
+            return 0;
+        }
+    }
+    if (ygg_node_create(&b.config, &b.node, &nerr) != YGG_NODE_OK) {
+        fprintf(stderr, "node create failed: %s\n", nerr.message);
+        ygg_config_free(&b.config);
+        return 0;
+    }
+    ygg_node_set_log_fn(b.node, log_capture_fn, &cap);
+    if (ygg_node_start(b.node, &nerr) != YGG_NODE_OK) {
+        fprintf(stderr, "node start failed: %s\n", nerr.message);
+        ygg_node_destroy(b.node);
+        ygg_config_free(&b.config);
+        return 0;
+    }
+    got = strstr(cap.buf, want_error) != NULL;
+    if (!got)
+        fprintf(stderr, "captured log lacks \"%s\":\n%s\n", want_error, cap.buf);
+    ygg_node_destroy(b.node);
+    ygg_config_free(&b.config);
+    return got;
+}
+
 static void test_listen_uri_contract(void)
 {
-    /* Go listener rejection messages (links.add listen path) */
-    ok(node_up_expect_error("listen-socks", "[\"socks://127.0.0.1:0\"]",
-                            "SOCKS listener not supported"),
+    /* Go listener rejection messages (links.add listen path), logged
+     * by core.Init which then continues starting the node. */
+    ok(node_up_expect_log_error("listen-socks", "[\"socks://127.0.0.1:0\"]",
+                                "SOCKS listener not supported"),
        "socks:// listen rejected with Go message");
-    ok(node_up_expect_error("listen-sockstls", "[\"sockstls://127.0.0.1:0\"]",
-                            "SOCKS listener not supported"),
+    ok(node_up_expect_log_error("listen-sockstls", "[\"sockstls://127.0.0.1:0\"]",
+                                "SOCKS listener not supported"),
        "sockstls:// listen rejected with Go message");
-    ok(node_up_expect_error("listen-wss", "[\"wss://127.0.0.1:0\"]",
-                            "WSS listener not supported, use WS listener "
-                            "behind reverse proxy instead"),
+    ok(node_up_expect_log_error("listen-wss", "[\"wss://127.0.0.1:0\"]",
+                                "WSS listener not supported, use WS listener "
+                                "behind reverse proxy instead"),
        "wss:// listen rejected with Go message");
-    ok(node_up_expect_error("listen-badscheme", "[\"bogus://127.0.0.1:0\"]",
-                            "link schema unknown"),
+    ok(node_up_expect_log_error("listen-badscheme", "[\"bogus://127.0.0.1:0\"]",
+                                "link schema unknown"),
        "unknown listen scheme rejected");
     /* quic:// listen: accepted (0.5.16 parity, link_quic.go) */
     ok(node_up_expect_success("listen-quic", "[\"quic://127.0.0.1:0\"]"),
