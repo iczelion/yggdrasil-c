@@ -685,11 +685,26 @@ static int tap_finish_open(ygg_tuntap *t, const char *guid,
     DWORD bytes = 0;
 
     snprintf(path, sizeof path, "\\\\.\\Global\\%s.tap", guid);
-    t->handle = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                            OPEN_EXISTING,
-                            FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED,
-                            NULL);
+    /* A freshly created/bound device is not openable immediately:
+     * PnP starts the driver asynchronously and the
+     * \\.\Global\<guid>.tap interface appears only when the
+     * driver is ready (on XP the first open reliably loses this
+     * race). Retry for up to ~60s. */
+    {
+        int attempt;
+        t->handle = INVALID_HANDLE_VALUE;
+        for (attempt = 0; attempt < 60; attempt++) {
+            t->handle = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_SYSTEM |
+                                        FILE_FLAG_OVERLAPPED,
+                                    NULL);
+            if (t->handle != INVALID_HANDLE_VALUE)
+                break;
+            Sleep(1000);
+        }
+    }
     if (t->handle == INVALID_HANDLE_VALUE) {
         tap_set_error(errbuf, errcap,
                       "could not open the TAP device (adapter busy?)");

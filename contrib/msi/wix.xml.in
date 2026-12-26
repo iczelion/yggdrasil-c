@@ -1,0 +1,226 @@
+<?xml version="1.0" encoding="windows-1252"?>
+<!--
+  yggdrasil-c MSI package definition (template; @TOKENS@ are substituted
+  by contrib/msi/build-msi.sh).
+
+  Analogous to yggdrasil-go's contrib/msi/build-msi.sh (WiX/MSI,
+  service "Yggdrasil", config generated on first install), with one
+  structural difference: a single package design covers Windows XP
+  through Windows 11 by conditioning the TUN driver components on
+  VersionNT:
+    * VersionNT>=601 (Windows 7+): side-by-side wintun.dll; the
+      daemon installs the wintun driver itself from the DLL.
+    * VersionNT<=600 (Windows XP/Vista): TAP-Windows v9 driver
+      files plus tapdrv.exe; a deferred SYSTEM custom action stages
+      the driver package and creates the device before the service
+      starts. The daemon's TAP adapter lifecycle (tuntap.c) then
+      owns the adapter, exactly as on a manually provisioned XP.
+  InstallerVersion is 300 (not upstream's 500) so the package also
+  installs with the Windows Installer 3.1 shipped by Windows XP SP2+.
+  Built per architecture (x86 / amd64) from this one template.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Name="Yggdrasil C"
+    Id="*"
+    UpgradeCode="@UPGRADECODE@"
+    Language="1033"
+    Codepage="1252"
+    Version="@VERSION@"
+    Manufacturer="yggdrasil-c">
+
+    <Package
+      Id="*"
+      Keywords="Installer"
+      Description="Yggdrasil C Network Installer"
+      Comments="Yggdrasil C standalone router for Windows (C port of yggdrasil-go 0.5.16)."
+      Manufacturer="yggdrasil-c"
+      InstallerVersion="300"
+      InstallScope="perMachine"
+      Languages="1033"
+      Compressed="yes"
+      SummaryCodepage="1252" />
+
+    <MajorUpgrade
+      AllowDowngrades="yes" />
+
+    <Media
+      Id="1"
+      Cabinet="Media.cab"
+      EmbedCab="yes"
+      CompressionLevel="high" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="@INSTFOLDER@" Name="PFiles">
+        <Directory Id="YggdrasilInstallFolder" Name="Yggdrasil">
+
+          <Component Id="MainExecutable" Guid="e57551fe-372b-47ff-9c02-e4e0e2b46afa">
+            <File
+              Id="YggdrasilDaemon"
+              Name="yggdrasil-c.exe"
+              DiskId="1"
+              Source="payload/yggdrasil-c.exe"
+              KeyPath="yes" />
+
+            <ServiceInstall
+              Id="ServiceInstaller"
+              Account="LocalSystem"
+              Description="Yggdrasil Network router process"
+              DisplayName="Yggdrasil Service"
+              ErrorControl="normal"
+              LoadOrderGroup="NetworkProvider"
+              Name="Yggdrasil"
+              Start="auto"
+              Type="ownProcess"
+              Arguments='-useconffile "%ALLUSERSPROFILE%\Yggdrasil\yggdrasil.conf" -logto "%ALLUSERSPROFILE%\Yggdrasil\yggdrasil.log"'
+              Vital="yes" />
+
+            <ServiceControl
+              Id="ServiceControl"
+              Name="Yggdrasil"
+              Start="install"
+              Stop="both"
+              Remove="uninstall" />
+          </Component>
+
+          <Component Id="CtrlExecutable" Guid="a3b6b475-f8cd-4676-a729-8df43aebed0f">
+            <File
+              Id="Yggdrasilctl"
+              Name="yggdrasilctl-c.exe"
+              DiskId="1"
+              Source="payload/yggdrasilctl-c.exe"
+              KeyPath="yes"/>
+          </Component>
+
+          <!-- Windows 7 and newer: wintun.dll side-by-side; the
+               daemon installs the wintun driver from it at runtime. -->
+          <Component Id="WintunDll" Guid="207547d1-5333-489a-b2af-b87506cf2a0b">
+            <Condition>VersionNT&gt;=601</Condition>
+            <File
+              Id="WintunDllFile"
+              Name="wintun.dll"
+              DiskId="1"
+              Source="payload/wintun.dll" />
+          </Component>
+
+          <!-- Windows XP/Vista: TAP-Windows v9 driver package plus
+               the tapdrv.exe staging helper (see InstallTapDriver). -->
+          <Component Id="TapDriver" Guid="c7fed727-be8a-4c09-8311-744dd0e180ce">
+            <Condition>VersionNT&lt;=600</Condition>
+            <File
+              Id="TapInf"
+              Name="OemWin2k.inf"
+              DiskId="1"
+              Source="payload/OemWin2k.inf" />
+            <File
+              Id="TapSys"
+              Name="tap0901.sys"
+              DiskId="1"
+              Source="payload/tap0901.sys" />
+            <File
+              Id="TapCat"
+              Name="tap0901.cat"
+              DiskId="1"
+              Source="payload/tap0901.cat" />
+            <File
+              Id="TapDrvHelper"
+              Name="tapdrv.exe"
+              DiskId="1"
+              Source="payload/tapdrv.exe"
+              KeyPath="yes"/>
+          </Component>
+
+          <Component Id="ConfigScript" Guid="9e351416-4287-4275-b14c-744cc8bd2f67">
+            <File
+              Id="Configbat"
+              Name="updateconfig.bat"
+              DiskId="1"
+              Source="payload/updateconfig.bat"
+              KeyPath="yes"/>
+          </Component>
+
+          <Component Id="LicenseFiles" Guid="7835b2b7-0b2d-4f4e-9cc4-45c6192a43fb">
+            <File
+              Id="WintunLicense"
+              Name="WINTUN-LICENSE.txt"
+              DiskId="1"
+              Source="payload/WINTUN-LICENSE.txt" />
+            <File
+              Id="TapLicense"
+              Name="TAP-WINDOWS-LICENSE.txt"
+              DiskId="1"
+              Source="payload/TAP-WINDOWS-LICENSE.txt" />
+          </Component>
+
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="YggdrasilFeature" Title="Yggdrasil C" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="CtrlExecutable" />
+      <ComponentRef Id="WintunDll" />
+      <ComponentRef Id="TapDriver" />
+      <ComponentRef Id="ConfigScript" />
+      <ComponentRef Id="LicenseFiles" />
+    </Feature>
+
+    <!-- First install only: generate the config if there is none
+         (upstream behaviour; on upgrades the existing config, and
+         with it the node identity, is preserved). -->
+    <CustomAction
+      Id="GenerateConfig"
+      Directory="YggdrasilInstallFolder"
+      ExeCommand="cmd.exe /c updateconfig.bat"
+      Execute="deferred"
+      Return="check"
+      Impersonate="yes" />
+
+    <!-- XP/Vista only: stage the TAP-Windows driver package into
+         the driver store and create the device, as SYSTEM, after
+         the files are on disk and before the service starts.
+         The cmd.exe wrapper is load-bearing: a bare tapdrv.exe
+         ExeCommand is not found by CreateProcess (the CA working
+         directory is not part of the exe search path), which
+         surfaces as Error 1721. cmd.exe itself is found in
+         System32 and locates the helper in the working directory,
+         exactly like the GenerateConfig action above. -->
+    <CustomAction
+      Id="InstallTapDriver"
+      Directory="YggdrasilInstallFolder"
+      ExeCommand="cmd.exe /c tapdrv.exe install OemWin2k.inf"
+      Execute="deferred"
+      Return="check"
+      Impersonate="no" />
+
+    <!-- Uninstall (XP/Vista only): remove the TAP device nodes the
+         daemon would otherwise clean up itself; best-effort. The
+         staged driver package stays in the INF directory. -->
+    <CustomAction
+      Id="RemoveTapDriver"
+      Directory="YggdrasilInstallFolder"
+      ExeCommand="cmd.exe /c tapdrv.exe remove"
+      Execute="deferred"
+      Return="ignore"
+      Impersonate="no" />
+
+    <InstallExecuteSequence>
+      <Custom
+        Action="InstallTapDriver"
+        After="InstallFiles">
+          VersionNT&lt;=600 AND NOT REMOVE
+      </Custom>
+      <Custom
+        Action="GenerateConfig"
+        Before="StartServices">
+          NOT Installed AND NOT REMOVE
+      </Custom>
+      <Custom
+        Action="RemoveTapDriver"
+        Before="RemoveFiles">
+          REMOVE
+      </Custom>
+    </InstallExecuteSequence>
+
+  </Product>
+</Wix>

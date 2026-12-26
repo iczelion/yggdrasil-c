@@ -410,6 +410,13 @@ void ygg_logger_open(ygg_logger *lg, const char *logto, const char *ident)
         if (f != NULL) {
             lg->out = f;
             lg->owned = f;
+            /* Subsystem messages written straight to stderr (tun:,
+             * multicast:, ...) would vanish under a Windows service,
+             * which has no console. Mirror stderr into the same log
+             * file (both streams are append-mode); in Go these go
+             * through the logger to the -logto destination. */
+            if (freopen(logto, "a", stderr) != NULL)
+                setvbuf(stderr, NULL, _IONBF, 0);
             return;
         }
     }
