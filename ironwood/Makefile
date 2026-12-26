@@ -49,12 +49,13 @@ OBJS = \
 	src/iw_conn.o \
 	src/iw_peers.o \
 	src/iw_packetconn.o \
+	src/iw_signed.o \
 	src/iw_session.o \
 	$(RANDOM_SRC:.c=.o) \
 	$(OS_SRC:.c=.o) \
 	$(SOCKET_SRC:.c=.o)
 
-all: libironwood.a test_iw test_plat test_wire test_net test_router test_core test_pmon
+all: libironwood.a test_iw test_plat test_wire test_net test_router test_core test_pmon test_signed
 
 libironwood.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
@@ -80,7 +81,10 @@ test_core: tests/test_core.c libironwood.a
 test_pmon: tests/test_peer_monitor.c libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_peer_monitor.c libironwood.a $(LIBS)
 
-test: test_iw test_plat test_wire test_net test_router test_core test_pmon
+test_signed: tests/test_signed.c libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_signed.c libironwood.a $(LIBS)
+
+test: test_iw test_plat test_wire test_net test_router test_core test_pmon test_signed
 	./test_iw
 	./test_plat
 	./test_wire
@@ -88,6 +92,7 @@ test: test_iw test_plat test_wire test_net test_router test_core test_pmon
 	./test_router
 	./test_core
 	./test_pmon
+	./test_signed
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -99,6 +104,7 @@ $(OBJS): include/ironwood/iw_types.h include/ironwood/iw_wire.h \
          include/ironwood/iw_pq.h include/ironwood/iw_core.h \
          include/ironwood/iw_router.h include/ironwood/iw_conn.h \
          include/ironwood/iw_peers.h include/ironwood/iw_packetconn.h \
+         include/ironwood/iw_signed.h \
          include/ironwood/iw_session.h
 
 clean:
@@ -106,6 +112,6 @@ clean:
 	      test_iw test_iw.exe test_plat test_plat.exe \
 	      test_wire test_wire.exe test_net test_net.exe \
 	      test_router test_router.exe test_core test_core.exe \
-      test_pmon test_pmon.exe
+      test_pmon test_pmon.exe test_signed test_signed.exe
 
 .PHONY: all test clean
