@@ -288,11 +288,21 @@ static void test_midstream_freeze_drop(void)
     CHECK(iw_packetconn_write_to(pcA, (const uint8_t *)"x", 1,
                                  iw_packetconn_local_addr(pcB)) >= 0);
 
+    /* Receiver unaffected WITHIN the response window: B arms its
+     * own deadline when it acks "x" (~now + peer_timeout), A arms
+     * its deadline sending "x" (~now + peer_timeout) — the two
+     * expiries are a processing-latency apart, so asserting pcB==1
+     * after first observing A's drop races (B may legitimately
+     * expire in the same instant; Go has the same race). Mid-window
+     * is deterministic. */
+    iw_sleep_ms(300); /* < peer_timeout (600 ms): neither may drop yet */
+    CHECK(peer_count(pcB) == 1); /* B never noticed (unidirectional loss) */
+    CHECK(peer_count(pcA) == 1); /* A still inside its window too */
+
     for (i = 0; i < 30 && peer_count(pcA) > 0; i++)
         iw_sleep_ms(100);
     a_dropped = (peer_count(pcA) == 0);
     CHECK(a_dropped); /* A's response deadline expired */
-    CHECK(peer_count(pcB) == 1); /* B never noticed (unidirectional loss) */
 
     iw_packetconn_close(pcA);
     iw_packetconn_close(pcB);
