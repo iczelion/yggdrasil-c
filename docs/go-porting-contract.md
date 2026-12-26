@@ -267,7 +267,7 @@ u16 major | u16 minor | pubkey[32] | u16 port | u16 hashLen | hash[]
 `_announce()` — рассылка; `listen()` — приём; `AnnounceNow()`;
 `_getAllowedInterfaces` — фильтр по Regex; `SetupAdminHandlers` (getMulticastInterfaces).
 
-### 2.9. tun  [Ч: host-UDP endpoint = замена; настоящий TUN — будущее]
+### 2.9. tun  [OK → host-UDP endpoint + платформенные бэкенды (wintun/TAP); см. тело раздела и чек-лист п.7]
 
 - `ReadWriteCloser` interface (контракт потребителя):
   `io.ReadWriteCloser + Address() address.Address + Subnet() address.Subnet
