@@ -707,6 +707,40 @@ static int wait_remote_up(unsigned port, const char *remote, unsigned timeout_ms
     return 0;
 }
 
+/* Listener-side getPeers check: Go reports inbound links with the
+ * PEER's source address as remote ("scheme://" + conn.RemoteAddr(),
+ * ephemeral port included), so the listener's bound port never
+ * appears there. Match by scheme+host prefix instead, polling. */
+static int getpeers_has_remote_prefix_up(unsigned port, const char *prefix)
+{
+    char *resp = admin_query(port,
+                             "{\"request\":\"getPeers\",\"arguments\":{}}\n");
+    char want[320];
+    const char *at;
+    int found = 0;
+    snprintf(want, sizeof want, "\"remote\": \"%s", prefix);
+    if (resp != NULL && (at = strstr(resp, want)) != NULL) {
+        const char *up = strstr(at, "\"up\": true");
+        const char *next = strstr(at + 8, "\"remote\":");
+        found = up != NULL && (next == NULL || up < next);
+    }
+    free(resp);
+    return found;
+}
+
+static int wait_remote_prefix_up(unsigned port, const char *prefix,
+                                 unsigned timeout_ms)
+{
+    unsigned waited = 0;
+    while (waited <= timeout_ms) {
+        if (getpeers_has_remote_prefix_up(port, prefix))
+            return 1;
+        iw_sleep_ms(100);
+        waited += 100;
+    }
+    return 0;
+}
+
 static void test_ws_loopback(void)
 {
     struct node_bundle a, b;
@@ -735,15 +769,10 @@ static void test_ws_loopback(void)
     snprintf(remote, sizeof remote, "ws://127.0.0.1:%u", ws_port);
     ok(wait_remote_up(b.admin_port, remote, 6000),
        "ws:// loopback: dialer getPeers shows ws link up");
-    /* listener sees the inbound ws link */
-    {
-        char *resp = admin_query(a.admin_port,
-                                 "{\"request\":\"getPeers\",\"arguments\":{}}\n");
-        int seen = resp != NULL && strstr(resp, "\"remote\": \"ws://") != NULL &&
-                   strstr(resp, "\"up\": true") != NULL;
-        free(resp);
-        ok(seen, "ws:// loopback: listener getPeers shows inbound ws link");
-    }
+    /* listener sees the inbound ws link (poll: the listener-side
+     * peer registration can lag the dialer's up-transition) */
+    ok(wait_remote_prefix_up(a.admin_port, "ws://127.0.0.1:", 6000),
+       "ws:// loopback: listener getPeers shows inbound ws link");
     node_bundle_down(&b);
     node_bundle_down(&a);
 }
@@ -776,14 +805,8 @@ static void test_quic_loopback(void)
     snprintf(remote, sizeof remote, "quic://127.0.0.1:%u", quic_port);
     ok(wait_remote_up(b.admin_port, remote, 8000),
        "quic:// loopback: dialer getPeers shows quic link up");
-    {
-        char *resp = admin_query(a.admin_port,
-                                 "{\"request\":\"getPeers\",\"arguments\":{}}\n");
-        int seen = resp != NULL && strstr(resp, "\"remote\": \"quic://") != NULL &&
-                   strstr(resp, "\"up\": true") != NULL;
-        free(resp);
-        ok(seen, "quic:// loopback: listener getPeers shows inbound quic link");
-    }
+    ok(wait_remote_prefix_up(a.admin_port, "quic://127.0.0.1:", 8000),
+       "quic:// loopback: listener getPeers shows inbound quic link");
     node_bundle_down(&b);
     node_bundle_down(&a);
 }
@@ -794,7 +817,12 @@ static void test_unix_loopback(void)
     struct node_bundle a, b;
     char listen_json[256];
     char peers_json[256];
-    const char *sock = "/tmp/ygg_uri_test.sock";
+    char sockbuf[64];
+    /* per-process socket path: parallel test_peer_uri runs
+     * must not unlink/bind each other's listener */
+    snprintf(sockbuf, sizeof sockbuf, "/tmp/ygg_uri_test_%ld.sock",
+             (long)getpid());
+    const char *sock = sockbuf;
     unlink(sock);
     snprintf(listen_json, sizeof listen_json, "[\"unix://%s\"]", sock);
     if (!node_bundle_up(&a, "unix-loop-a", listen_json, "[]")) {
