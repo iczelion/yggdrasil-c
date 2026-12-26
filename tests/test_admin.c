@@ -323,14 +323,20 @@ static void node_bundle_down(struct node_bundle *b)
 static void test_admin_battery(void)
 {
     struct node_bundle a, b;
+    unsigned a_port = 0;
+    char peers_json[64];
     char *resp;
     char status[32], field[256];
     size_t rlen;
 
-    ok(node_bundle_up(&a, "admin-test-node-a", 19411, "[]",
+    ok(node_bundle_up(&a, "admin-test-node-a", 0, "[]",
                       "{\"name\":\"alpha\",\"num\":42,"
                       "\"nested\":{\"x\":1},\"s\":\"h\\u00e9llo\"}"),
        "node A up with admin");
+    /* Ephemeral listen ports (0): fixed ports collide when two
+     * test_admin processes run concurrently (SO_REUSEADDR steals
+     * the listener on POSIX). Wire B to A's bound port instead. */
+    a_port = ygg_node_listener_port(a.node, 0);
 
     /* list: exact command set + descriptions */
     resp = admin_query(a.admin_port,
@@ -580,8 +586,8 @@ static void test_admin_battery(void)
     }
 
     /* ---- two-node NodeInfo round trip ---- */
-    ok(node_bundle_up(&b, "admin-test-node-b", 19412,
-                      "[\"tcp://127.0.0.1:19411\"]",
+    snprintf(peers_json, sizeof peers_json, "[\"tcp://127.0.0.1:%u\"]", a_port);
+    ok(node_bundle_up(&b, "admin-test-node-b", 0, peers_json,
                       "{\"name\":\"beta\",\"flag\":true,\"num\":42}"),
        "node B up peered to A");
     {
