@@ -1,0 +1,116 @@
+# yggdrasil-c packaging (manual): rebuild everything via the
+# reusable CI workflow, add a source tarball, and publish a GitHub
+# Release with all artifacts (Windows MSI x86/x64, static musl
+# tarballs for Linux/OpenWRT, glibc Linux, macOS, FreeBSD/OpenBSD)
+# plus a SHA256SUMS file. Modeled on yggdrasil-go's pkg.yml.
+name: Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, e.g. 0.5.17 (leading v optional). Empty = use the git tag this workflow was dispatched from."
+        type: string
+        required: false
+        default: ""
+      draft:
+        description: "Create the GitHub Release as a draft"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build all artifacts
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ inputs.version }}
+
+  source:
+    name: source tarball
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine and stamp version
+        shell: bash
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME}"; fi
+          V="${V#v}"
+          if [ -n "$V" ]; then
+            sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          else
+            V=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
+          fi
+          echo "ver=$V" >> "$GITHUB_ENV"
+          echo "Version: $V"
+
+      # Archive the staged (possibly version-stamped) tree rather
+      # than HEAD, so the tarball's embedded version matches the
+      # release binaries.
+      - name: Create source tarball
+        shell: bash
+        run: |
+          git add src/main.c
+          TREE=$(git write-tree)
+          git archive --prefix="yggdrasil-c-${VER}/" "$TREE" | gzip -9 > "yggdrasil-c-${VER}-source.tar.gz"
+          ls -la yggdrasil-c-${VER}-source.tar.gz
+
+      - name: Upload source tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: yggdrasil-c-*-source.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: create GitHub Release
+    needs: [build, source]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_DRAFT: ${{ inputs.draft }}
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect release assets and checksums
+        shell: bash
+        run: |
+          V="${INPUT_VERSION}"
+          if [ -z "$V" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME}"; fi
+          V="${V#v}"
+          if [ -z "$V" ]; then
+            echo "::error::no release version: set the 'version' input or dispatch from a v* tag"
+            exit 1
+          fi
+          echo "ver=$V" >> "$GITHUB_ENV"
+          mkdir -p release-assets
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.msi' \) -exec cp -v {} release-assets/ \;
+          cd release-assets
+          sha256sum * > SHA256SUMS
+          ls -la
+
+      - name: Create or update the GitHub Release
+        shell: bash
+        run: |
+          TAG="v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; uploading assets with --clobber"
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" \
+              --draft="${INPUT_DRAFT}" \
+              --title "yggdrasil-c ${VER}" \
+              --generate-notes \
+              release-assets/*
+          fi

@@ -1,0 +1,411 @@
+# yggdrasil-c CI: build + test matrix across the supported range,
+# from Windows XP (32-bit, legacy msvcrt) to OpenWRT (static musl).
+# Modeled on yggdrasil-go's .github/workflows/ci.yml, adapted for a
+# C codebase with its own toolchain constraints:
+#   * Windows builds use WINLIBS MinGW-w64 GCC with the legacy MSVCRT
+#     runtime (pinned, sha256-verified) so the x86 binaries import
+#     only msvcrt.dll and run on Windows XP; MSYS2/zig defaults link
+#     the UCRT (api-ms-win-crt-*) and cannot run on XP.
+#   * Linux/OpenWRT cross builds use zig cc (musl) plus Bootlin
+#     toolchains for mips/mipsel, which zig does not provide as musl.
+#   * macOS TUN backend is currently a stub (src/ygg/tuntap.c), so
+#     the macOS job is compile-only.
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: "Version to stamp into DAEMON_BUILD_VERSION (without leading v). Empty keeps src/main.c (or the git tag name)."
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+
+jobs:
+  test-linux:
+    name: test-linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp build version (release builds only)
+        if: ${{ inputs.version != '' || github.ref_type == 'tag' }}
+        shell: bash
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
+          V="${V#v}"
+          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          echo "stamped DAEMON_BUILD_VERSION=$V"
+
+      - name: Determine build version
+        shell: bash
+        run: |
+          VER=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
+          echo "ver=$VER" >> "$GITHUB_ENV"
+          echo "Version: $VER"
+
+      # The Makefile needs -std=c23; Ubuntu 24.04's default GCC 13
+      # rejects it, gcc-14 accepts it.
+      - name: Install GCC 14
+        run: sudo apt-get update && sudo apt-get install -y gcc-14
+
+      - name: Build and test
+        run: |
+          make CC=gcc-14 test
+          make CC=gcc-14 all
+
+      - name: Upload glibc binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-glibc
+          path: |
+            yggdrasil-c
+            yggdrasilctl-c
+            yggstack-c
+            LICENSE
+          if-no-files-found: error
+
+  build-musl:
+    name: build-${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64-musl
+            zig_target: x86_64-linux-musl
+            bootlin: ""
+            bootlin_dir: ""
+            bootlin_sha: ""
+            cc: ""
+          - name: linux-aarch64-musl
+            zig_target: aarch64-linux-musl
+            bootlin: ""
+            bootlin_dir: ""
+            bootlin_sha: ""
+            cc: ""
+          - name: linux-armhf-musl
+            zig_target: arm-linux-musleabihf
+            bootlin: ""
+            bootlin_dir: ""
+            bootlin_sha: ""
+            cc: ""
+          - name: linux-i386-musl
+            zig_target: x86-linux-musl
+            bootlin: ""
+            bootlin_dir: ""
+            bootlin_sha: ""
+            cc: ""
+          - name: linux-riscv64-musl
+            zig_target: riscv64-linux-musl
+            bootlin: ""
+            bootlin_dir: ""
+            bootlin_sha: ""
+            cc: ""
+          - name: linux-ppc64le-musl
+            zig_target: powerpc64le-linux-musl
+            bootlin: ""
+            bootlin_dir: ""
+            bootlin_sha: ""
+            cc: ""
+          # zig provides no musl libc for MIPS; use Bootlin toolchains.
+          - name: linux-mipsel-musl
+            zig_target: ""
+            bootlin: "mips32el--musl--stable-2026.08-1.tar.xz"
+            bootlin_dir: "mips32el"
+            bootlin_sha: "e8517d51ba86699d5efaac62fc50fd9267dbdbc8b2cd3eb5b658db3582286778"
+            cc: "mipsel-buildroot-linux-musl-gcc"
+          - name: linux-mips-musl
+            zig_target: ""
+            bootlin: "mips32--musl--stable-2026.08-1.tar.xz"
+            bootlin_dir: "mips32"
+            bootlin_sha: "0190387211125195f71b8397d02ccaaa15c6eb4ecbb94533d8a904065c0cc410"
+            cc: "mips-buildroot-linux-musl-gcc"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp build version (release builds only)
+        if: ${{ inputs.version != '' || github.ref_type == 'tag' }}
+        shell: bash
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
+          V="${V#v}"
+          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          echo "stamped DAEMON_BUILD_VERSION=$V"
+
+      - name: Determine build version
+        shell: bash
+        run: |
+          VER=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
+          echo "ver=$VER" >> "$GITHUB_ENV"
+          echo "Version: $VER"
+
+      - name: Cache zig
+        if: ${{ matrix.zig_target != '' }}
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/zig
+          key: zig-${{ env.ZIG_VERSION }}
+
+      - name: Download zig
+        if: ${{ matrix.zig_target != '' && steps.zig-cache.outputs.cache-hit != 'true' }}
+        run: |
+          mkdir -p ~/zig
+          curl -sSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xf /tmp/zig.tar.xz -C ~/zig --strip-components=1
+
+      - name: Download Bootlin toolchain
+        if: ${{ matrix.bootlin != '' }}
+        run: |
+          mkdir -p ~/bootlin
+          curl -sSL -o ~/bootlin/tc.tar.xz "https://toolchains.bootlin.com/downloads/releases/toolchains/${{ matrix.bootlin_dir }}/tarballs/${{ matrix.bootlin }}"
+          echo "${{ matrix.bootlin_sha }}  $HOME/bootlin/tc.tar.xz" | sha256sum -c -
+          tar -xf ~/bootlin/tc.tar.xz -C ~/bootlin
+
+      # Static musl binaries: run on any Linux and on OpenWRT.
+      # `make release` produces dist/yggdrasil-c + dist/yggstack-c
+      # (stripped); the ctl binary is built afterwards with the same
+      # toolchain/static flags and also linked static (dev ironwood
+      # is restored by the release target, so a plain build works).
+      - name: Build (static musl, ${{ matrix.name }})
+        run: |
+          if [ -n "${{ matrix.zig_target }}" ]; then
+            ZIG=$HOME/zig/zig
+            make release CC="$ZIG cc -target ${{ matrix.zig_target }}" AR="$ZIG ar" RANLIB="$ZIG ranlib" LDFLAGS="-static -Wl,--gc-sections -s"
+            make CC="$ZIG cc -target ${{ matrix.zig_target }}" LDFLAGS="-static -Wl,--gc-sections -s" yggdrasilctl-c
+          else
+            D=$(basename "${{ matrix.bootlin }}" .tar.xz)
+            TC=$HOME/bootlin/$D/bin
+            P="${{ matrix.cc }}"
+            P="${P%-gcc}"
+            make release CC="$TC/${{ matrix.cc }}" AR="$TC/$P-ar" RANLIB="$TC/$P-ranlib" LDFLAGS="-static -Wl,--gc-sections -s"
+            make CC="$TC/${{ matrix.cc }}" LDFLAGS="-static -Wl,--gc-sections -s" yggdrasilctl-c
+          fi
+          file dist/yggdrasil-c yggdrasilctl-c
+
+      - name: Package tarball
+        run: |
+          mkdir -p pkg
+          cp dist/yggdrasil-c dist/yggstack-c yggdrasilctl-c pkg/
+          cp LICENSE pkg/
+          tar -czf "yggdrasil-c-${VER}-${{ matrix.name }}.tar.gz" -C pkg .
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: yggdrasil-c-*-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: build-windows-${{ matrix.arch }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # WinLibs MinGW-w64 GCC builds linked against the legacy
+          # MSVCRT (not UCRT): the x86 binaries import only
+          # msvcrt.dll and run on Windows XP SP2+. MSYS2 and zig
+          # default to UCRT (api-ms-win-crt-*) and cannot run on XP.
+          - arch: x86
+            winlibs: "winlibs-i686-posix-dwarf-gcc-15.2.0-mingw-w64msvcrt-13.0.0-r6.7z"
+            sha: "e2ec49ec611f98977bd44f8a663b4f5a0e0a417f058f639f485dd1cf8d0f3a83"
+          - arch: x64
+            winlibs: "winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64msvcrt-13.0.0-r6.7z"
+            sha: "e57a4cc387a2c6181f358bf799effcfd3dc454c7bfd94a7c2974659701b9c9d9"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp build version (release builds only)
+        if: ${{ inputs.version != '' || github.ref_type == 'tag' }}
+        shell: bash
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
+          V="${V#v}"
+          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          echo "stamped DAEMON_BUILD_VERSION=$V"
+
+      - name: Download and unpack WinLibs (${{ matrix.arch }})
+        shell: bash
+        run: |
+          curl -sSL -o winlibs.7z "https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-13.0.0-msvcrt-r6/${{ matrix.winlibs }}"
+          echo "${{ matrix.sha }}  winlibs.7z" | sha256sum -c -
+          "C:/Program Files/7-Zip/7z.exe" x -y winlibs.7z >/dev/null
+          echo "$(cygpath -m "$PWD/mingw64/bin")" >> "$GITHUB_PATH"
+
+      # contrib/msi/build-msi.sh builds the daemon with mingw32-make,
+      # stages the pinned wintun/TAP-Windows downloads and compiles
+      # the MSI with WiX 3.14 (single package design: wintun on
+      # Windows 7+, TAP-Windows on XP/Vista; InstallerVersion 300).
+      - name: Build MSI (${{ matrix.arch }})
+        shell: bash
+        run: |
+          export OS=Windows_NT
+          export PATH="$(cygpath -m "$PWD/mingw64/bin"):$PATH"
+          [ -f mingw64/bin/mingw32-make.exe ] || cp mingw64/bin/make.exe mingw64/bin/mingw32-make.exe
+          sed -i 's/\r$//' contrib/msi/build-msi.sh
+          gcc --version | head -1
+          bash contrib/msi/build-msi.sh ${{ matrix.arch }}
+          echo "--- DLL imports of yggdrasil-c.exe (${{ matrix.arch }}):"
+          objdump -p "dist-win/${{ matrix.arch }}/yggdrasil-c.exe" | grep "DLL Name" || true
+          echo "--- DLL imports of yggdrasilctl-c.exe (${{ matrix.arch }}):"
+          objdump -p "dist-win/${{ matrix.arch }}/yggdrasilctl-c.exe" | grep "DLL Name" || true
+          echo "--- DLL imports of tapdrv.exe (${{ matrix.arch }}):"
+          objdump -p "build/msi/${{ matrix.arch }}/payload/tapdrv.exe" 2>/dev/null | grep "DLL Name" || true
+
+      - name: Upload MSI and binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: |
+            yggdrasil-c-*-${{ matrix.arch }}.msi
+            dist-win/${{ matrix.arch }}/*.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: build-macos
+    # Compile-only: the macOS TUN backend in src/ygg/tuntap.c is a
+    # stub ("not supported") at this time; the binary still runs
+    # headless (no TUN) and the ctl works against a local admin socket.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp build version (release builds only)
+        if: ${{ inputs.version != '' || github.ref_type == 'tag' }}
+        shell: bash
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
+          V="${V#v}"
+          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          echo "stamped DAEMON_BUILD_VERSION=$V"
+
+      - name: Determine build version
+        shell: bash
+        run: |
+          VER=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
+          echo "ver=$VER" >> "$GITHUB_ENV"
+          echo "Version: $VER"
+
+      - name: Build
+        run: make yggdrasil-c yggstack-c yggdrasilctl-c
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          file yggdrasil-c
+          mkdir -p pkg
+          cp yggdrasil-c yggstack-c yggdrasilctl-c pkg/
+          cp LICENSE pkg/
+          tar -czf "yggdrasil-c-${VER}-macos-arm64.tar.gz" -C pkg .
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: yggdrasil-c-*-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  build-bsd:
+    name: build-${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: freebsd-x86_64
+            zig_target: x86_64-freebsd
+          - name: freebsd-aarch64
+            zig_target: aarch64-freebsd
+          - name: openbsd-x86_64
+            zig_target: x86_64-openbsd
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp build version (release builds only)
+        if: ${{ inputs.version != '' || github.ref_type == 'tag' }}
+        shell: bash
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
+          V="${V#v}"
+          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          echo "stamped DAEMON_BUILD_VERSION=$V"
+
+      - name: Determine build version
+        shell: bash
+        run: |
+          VER=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
+          echo "ver=$VER" >> "$GITHUB_ENV"
+          echo "Version: $VER"
+
+      - name: Cache zig
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/zig
+          key: zig-${{ env.ZIG_VERSION }}
+
+      - name: Download zig
+        if: ${{ steps.zig-cache.outputs.cache-hit != 'true' }}
+        run: |
+          mkdir -p ~/zig
+          curl -sSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xf /tmp/zig.tar.xz -C ~/zig --strip-components=1
+
+      # Compile-only cross-check (our BSD TUN backend is a stub,
+      # same status as macOS); binaries link the system libc.
+      - name: Build (${{ matrix.name }})
+        run: |
+          ZIG=$HOME/zig/zig
+          make release CC="$ZIG cc -target ${{ matrix.zig_target }}" AR="$ZIG ar" RANLIB="$ZIG ranlib"
+          make CC="$ZIG cc -target ${{ matrix.zig_target }}" yggdrasilctl-c
+          file dist/yggdrasil-c yggdrasilctl-c
+
+      - name: Package tarball
+        run: |
+          mkdir -p pkg
+          cp dist/yggdrasil-c dist/yggstack-c yggdrasilctl-c pkg/
+          cp LICENSE pkg/
+          tar -czf "yggdrasil-c-${VER}-${{ matrix.name }}.tar.gz" -C pkg .
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: yggdrasil-c-*-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  tests-ok:
+    name: tests-ok
+    if: always()
+    needs: [test-linux, build-musl, build-windows, build-macos, build-bsd]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: re-actors/alls-green@release/v1
+        with:
+          jobs: ${{ toJSON(needs) }}
