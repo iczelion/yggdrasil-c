@@ -229,9 +229,11 @@ jobs:
           # msvcrt.dll and run on Windows XP SP2+. MSYS2 and zig
           # default to UCRT (api-ms-win-crt-*) and cannot run on XP.
           - arch: x86
+            root: mingw32
             winlibs: "winlibs-i686-posix-dwarf-gcc-15.2.0-mingw-w64msvcrt-13.0.0-r6.7z"
             sha: "e2ec49ec611f98977bd44f8a663b4f5a0e0a417f058f639f485dd1cf8d0f3a83"
           - arch: x64
+            root: mingw64
             winlibs: "winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64msvcrt-13.0.0-r6.7z"
             sha: "e57a4cc387a2c6181f358bf799effcfd3dc454c7bfd94a7c2974659701b9c9d9"
     steps:
@@ -253,7 +255,7 @@ jobs:
           curl -sSL -o winlibs.7z "https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-13.0.0-msvcrt-r6/${{ matrix.winlibs }}"
           echo "${{ matrix.sha }}  winlibs.7z" | sha256sum -c -
           "C:/Program Files/7-Zip/7z.exe" x -y winlibs.7z >/dev/null
-          echo "$(cygpath -m "$PWD/mingw64/bin")" >> "$GITHUB_PATH"
+          echo "$(cygpath -m "$PWD/${{ matrix.root }}/bin")" >> "$GITHUB_PATH"
 
       # contrib/msi/build-msi.sh builds the daemon with mingw32-make,
       # stages the pinned wintun/TAP-Windows downloads and compiles
@@ -263,10 +265,36 @@ jobs:
         shell: bash
         run: |
           export OS=Windows_NT
-          export PATH="$(cygpath -m "$PWD/mingw64/bin"):$PATH"
-          [ -f mingw64/bin/mingw32-make.exe ] || cp mingw64/bin/make.exe mingw64/bin/mingw32-make.exe
+          export PATH="$(cygpath -m "$PWD/${{ matrix.root }}/bin"):$PATH"
           sed -i 's/\r$//' contrib/msi/build-msi.sh
+          echo "--- toolchain diagnostics:"
+          which gcc mingw32-make curl sha256sum sed cygpath unzip 2>/dev/null || true
           gcc --version | head -1
+          mingw32-make --version | head -1
+          # contrib/msi/build-msi.sh needs unzip(1); Git-Bash on the
+          # runner may not provide it, so fall back to a small
+          # 7-Zip based shim with the same CLI shape:
+          #   unzip -q -o ZIP [PATTERN...] -d DIR
+          if ! command -v unzip >/dev/null 2>&1; then
+            echo "unzip not found in PATH; installing 7-Zip shim"
+            mkdir -p ~/shim
+            {
+              echo '#!/bin/bash'
+              echo 'zip=""; dir="."; pats=()'
+              echo 'while [ $# -gt 0 ]; do'
+              echo '  case "$1" in'
+              echo '    -q|-o) shift ;;'
+              echo '    -d) dir="$2"; shift 2 ;;'
+              echo '    *) if [ -z "$zip" ]; then zip="$1"; else pats+=("$1"); fi; shift ;;'
+              echo '  esac'
+              echo 'done'
+              echo 'mkdir -p "$dir"'
+              echo 'exec "/c/Program Files/7-Zip/7z.exe" x -y -o"$(cygpath -w "$dir")" "$(cygpath -w "$zip")" "${pats[@]}" >/dev/null'
+            } > ~/shim/unzip
+            chmod +x ~/shim/unzip
+            export PATH="$HOME/shim:$PATH"
+          fi
+          which unzip || true
           bash contrib/msi/build-msi.sh ${{ matrix.arch }}
           echo "--- DLL imports of yggdrasil-c.exe (${{ matrix.arch }}):"
           objdump -p "dist-win/${{ matrix.arch }}/yggdrasil-c.exe" | grep "DLL Name" || true
@@ -408,4 +436,6 @@ jobs:
     steps:
       - uses: re-actors/alls-green@release/v1
         with:
+          jobs: ${{ toJSON(needs) }}
+th:
           jobs: ${{ toJSON(needs) }}
