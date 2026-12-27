@@ -306,8 +306,11 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
             if (received >= 0) {
                 udpfwd_entry *entry = &mgr->entries[flow->entry_index];
                 flow->last_used_ms = now_ms;
-                (void)send_ygg(mgr, entry->spec.ygg_port, flow->ygg_addr,
-                               flow->ygg_port, scratch, (size_t)received);
+                /* Go's ReverseProxyUDP drops zero-length reads (n > 0
+                 * gate) on this host-to-ygg return path; mirror it. */
+                if (received > 0)
+                    (void)send_ygg(mgr, entry->spec.ygg_port, flow->ygg_addr,
+                                   flow->ygg_port, scratch, (size_t)received);
             } else if (received < 0 && !socket_would_block(socket_last_error())) {
                 /* Free the flow entirely: keeping it with an invalid socket
                  * would blackhole the client's datagrams until the idle GC. */
@@ -475,9 +478,12 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
         client.sin_port = htons(flow->client_port);
         client.sin_addr.s_addr = htonl(flow->client_ipv4);
         flow->last_used_ms = now_ms;
-        (void)sendto(entry->host, (const char *)udp->payload,
-                     (int)udp->payload_length, 0,
-                     (const struct sockaddr *)&client, sizeof client);
+        /* Go's ReverseProxyUDP drops zero-length reads (n > 0 gate) on
+         * this ygg-to-host return path; mirror it. */
+        if (udp->payload_length > 0)
+            (void)sendto(entry->host, (const char *)udp->payload,
+                         (int)udp->payload_length, 0,
+                         (const struct sockaddr *)&client, sizeof client);
         return 1;
     }
     return 0;
