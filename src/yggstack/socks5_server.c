@@ -976,6 +976,11 @@ static uint8_t map_connect_error(ygg_tcp_stack_result result)
     if (result == YGG_TCP_STACK_ERR_NO_PORT ||
         result == YGG_TCP_STACK_ERR_NOMEM)
         return YGG_SOCKS5_REP_GENERAL_FAILURE;
+    /* Port 0 dials fail in gonet with a "connection refused" error,
+     * which things-go maps by substring to REP connection-refused.
+     * ERR_ARGUMENT from ygg_tcp_connect is exactly that case here. */
+    if (result == YGG_TCP_STACK_ERR_ARGUMENT)
+        return YGG_SOCKS5_REP_CONNECTION_REFUSED;
     return YGG_SOCKS5_REP_HOST_UNREACHABLE;
 }
 
