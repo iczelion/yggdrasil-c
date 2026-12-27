@@ -164,7 +164,7 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
         stack->node = node;
     }
     stack->netif = ygg_netif_create(ygg_node_public_key(stack->node)->b,
-                                    ygg_node_mtu(stack->node),
+                                    ygg_node_core_mtu(stack->node),
                                     route_adapter, transmit_adapter,
                                     receive_adapter, stack);
     if (stack->netif == NULL) {
@@ -173,7 +173,7 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
         return YGGSTACK_ERR_NOMEM;
     }
     stack->tcp_stack = ygg_tcp_stack_create(
-        ygg_node_public_key(stack->node)->b, ygg_node_mtu(stack->node),
+        ygg_node_public_key(stack->node)->b, ygg_node_core_mtu(stack->node),
         tcp_emit, stack);
     if (stack->tcp_stack == NULL) {
         set_error(error, "tcp", "could not create IPv6 TCP stack");

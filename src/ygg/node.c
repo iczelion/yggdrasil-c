@@ -201,7 +201,9 @@ struct ygg_node {
     uint8_t address[YGG_ADDR_SIZE];
     uint8_t subnet[YGG_SUBNET_SIZE];
     uint32_t mtu;
+    uint32_t core_mtu;
     volatile sig_atomic_t stopping;
+    int stop_logged;
     ygg_node_path_notify_fn path_notify;
     void *path_notify_context;
     uint8_t *read_scratch;
@@ -4070,6 +4072,7 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
     if (packet_mtu > UINT32_MAX)
         packet_mtu = UINT32_MAX;
     owner->mtu = (uint32_t)packet_mtu;
+    owner->core_mtu = owner->mtu;
     if (config->if_mtu != 0 && config->if_mtu < owner->mtu)
         owner->mtu = (uint32_t)config->if_mtu;
     owner->read_scratch = (uint8_t *)malloc(NODE_PACKET_CAPACITY);
@@ -4445,7 +4448,11 @@ ygg_node_result ygg_node_stop(ygg_node *node)
     size_t i;
     if (node == NULL)
         return YGG_NODE_ERR_ARGUMENT;
+    int first_stop = !node->stop_logged;
+    node->stop_logged = 1;
     node->stopping = 1;
+    if (first_stop)
+        node_log(node, YGG_NODE_LOG_INFO, 0, "Stopping...");
     node_tun_stop(node);
     wake_listeners(node);
     join_workers(node, WORKER_LISTENER);
@@ -4529,6 +4536,8 @@ ygg_node_result ygg_node_stop(ygg_node *node)
     node->listeners = NULL;
     free(node->peers);
     node->peers = NULL;
+    if (first_stop)
+        node_log(node, YGG_NODE_LOG_INFO, 0, "Stopped");
     return YGG_NODE_OK;
 }
 
@@ -4562,6 +4571,11 @@ const uint8_t *ygg_node_subnet(const ygg_node *node)
 uint32_t ygg_node_mtu(const ygg_node *node)
 {
     return node != NULL ? node->mtu : 0;
+}
+
+uint32_t ygg_node_core_mtu(const ygg_node *node)
+{
+    return node != NULL ? node->core_mtu : 0;
 }
 
 int ygg_node_route(ygg_node *node, const uint8_t destination[16],

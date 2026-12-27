@@ -65,6 +65,10 @@ const iw_pubkey *ygg_node_public_key(const ygg_node *node);
 const uint8_t *ygg_node_address(const ygg_node *node);
 const uint8_t *ygg_node_subnet(const ygg_node *node);
 uint32_t ygg_node_mtu(const ygg_node *node);
+/* Session MTU without the IfMTU cap: yggstack-go's NIC uses core.MTU(),
+ * which never applies the TUN IfMTU. The daemon TUN path uses
+ * ygg_node_mtu() above instead. */
+uint32_t ygg_node_core_mtu(const ygg_node *node);
 
 /* Route contract matches ygg_netif_route_fn: 1 found (peer_key_out set),
  * 0 no route, -1 ambiguous, 2 partial-key lookup started (buffer the packet),
