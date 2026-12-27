@@ -20,10 +20,14 @@ endif
   LIBS    += -ladvapi32 -lws2_32 -liphlpapi -lsetupapi
 ifeq ($(STATIC_WINPTHREAD),1)
   # POSIX-thread MinGW toolchains: link winpthreads statically
-  # (LIBS sits after the sources on the link line) so produced
-  # exes carry no libwinpthread-1.dll import. Set by
+  # so produced exes carry no libwinpthread-1.dll import. The
+  # driver flag -static is the mechanism: the specs emit
+  # -Bstatic + -lpthread, picking the static libpthread.a.
+  # (-Wl,-Bstatic does NOT work: the driver hoists -Wl options
+  # before the objects, so the archive is searched too early.)
+  # msvcrt.dll stays dynamic (no static msvcrt exists). Set by
   # contrib/msi/build-msi.sh for release/MSI builds only.
-  LIBS    += -Wl,-Bstatic,-lwinpthread,-Bdynamic -static-libgcc
+  LIBS    += -static
 endif
   YGG_ADDR_TEST := test_ygg_addr.exe
   YGG_IP6_TEST  := test_ygg_ip6.exe
