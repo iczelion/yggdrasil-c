@@ -46,7 +46,7 @@ jobs:
           else
             V=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
           fi
-          echo "ver=$V" >> "$GITHUB_ENV"
+          echo "VER=$V" >> "$GITHUB_ENV"
           echo "Version: $V"
 
       # Archive the staged (possibly version-stamped) tree rather
@@ -99,7 +99,7 @@ jobs:
             echo "::error::no release version: set the 'version' input or dispatch from a v* tag"
             exit 1
           fi
-          echo "ver=$V" >> "$GITHUB_ENV"
+          echo "VER=$V" >> "$GITHUB_ENV"
           mkdir -p release-assets
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.msi' \) -exec cp -v {} release-assets/ \;
           cd release-assets

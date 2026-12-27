@@ -58,7 +58,7 @@ jobs:
         shell: bash
         run: |
           VER=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
-          echo "ver=$VER" >> "$GITHUB_ENV"
+          echo "VER=$VER" >> "$GITHUB_ENV"
           echo "Version: $VER"
 
       # The Makefile needs -std=c23; Ubuntu 24.04's default GCC 13
@@ -155,7 +155,7 @@ jobs:
         shell: bash
         run: |
           VER=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
-          echo "ver=$VER" >> "$GITHUB_ENV"
+          echo "VER=$VER" >> "$GITHUB_ENV"
           echo "Version: $VER"
 
       - name: Cache zig
@@ -380,7 +380,7 @@ jobs:
         shell: bash
         run: |
           VER=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
-          echo "ver=$VER" >> "$GITHUB_ENV"
+          echo "VER=$VER" >> "$GITHUB_ENV"
           echo "Version: $VER"
 
       - name: Build
@@ -432,7 +432,7 @@ jobs:
         shell: bash
         run: |
           VER=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
-          echo "ver=$VER" >> "$GITHUB_ENV"
+          echo "VER=$VER" >> "$GITHUB_ENV"
           echo "Version: $VER"
 
       - name: Cache zig
