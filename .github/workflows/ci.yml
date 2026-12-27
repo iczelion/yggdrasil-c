@@ -265,6 +265,12 @@ jobs:
         run: |
           export OS=Windows_NT
           export PATH="$PWD/${{ matrix.root }}/bin:$PATH"
+          # The Makefile defaults to CC=cc, but WinLibs ships no
+          # cc.exe; without this the x86 build silently picks up an
+          # unrelated cc from the runner image (C:\mingw64). Pin CC
+          # to the WinLibs gcc by absolute path (the x64 branch of
+          # build-msi.sh passes CC=gcc itself and PATH resolves it).
+          export CC="$PWD/${{ matrix.root }}/bin/gcc"
           sed -i 's/\r$//' contrib/msi/build-msi.sh
           echo "--- toolchain diagnostics:"
           which gcc mingw32-make curl sha256sum sed cygpath unzip 2>/dev/null || true
