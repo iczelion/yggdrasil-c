@@ -889,7 +889,7 @@ static int wintun_find_adapter_instance(const wchar_t *wide_name,
             continue;
         if (wintun_reg_query_wsz(dev, L"Driver", driver,
                                  sizeof driver / sizeof driver[0])) {
-            _snwprintf_s(path, sizeof path / sizeof path[0], _TRUNCATE,
+            _snwprintf(path, sizeof path / sizeof path[0],
                          L"SYSTEM\\CurrentControlSet\\Control\\Class\\%s",
                          driver);
             if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0,
@@ -897,7 +897,7 @@ static int wintun_find_adapter_instance(const wchar_t *wide_name,
                     ERROR_SUCCESS &&
                 wintun_reg_query_wsz(cls, L"NetCfgInstanceId", cfgid,
                                      sizeof cfgid / sizeof cfgid[0])) {
-                _snwprintf_s(path, sizeof path / sizeof path[0], _TRUNCATE,
+                _snwprintf(path, sizeof path / sizeof path[0],
                              L"SYSTEM\\CurrentControlSet\\Control\\Network\\"
                              L"{4D36E972-E325-11CE-BFC1-08002BE10318}\\%s\\"
                              L"Connection",
@@ -909,7 +909,7 @@ static int wintun_find_adapter_instance(const wchar_t *wide_name,
                                          sizeof connname /
                                              sizeof connname[0]) &&
                     _wcsicmp(connname, wide_name) == 0) {
-                    _snwprintf_s(instance, cap, _TRUNCATE,
+                    _snwprintf(instance, cap,
                                  L"ROOT\\Wintun\\%s", sub);
                     found = 1;
                 }
