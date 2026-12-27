@@ -51,7 +51,7 @@ jobs:
           V="${{ inputs.version }}"
           if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
           V="${V#v}"
-          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          sed "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c > src/main.c.tmp && mv src/main.c.tmp src/main.c
           echo "stamped DAEMON_BUILD_VERSION=$V"
 
       - name: Determine build version
@@ -148,7 +148,7 @@ jobs:
           V="${{ inputs.version }}"
           if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
           V="${V#v}"
-          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          sed "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c > src/main.c.tmp && mv src/main.c.tmp src/main.c
           echo "stamped DAEMON_BUILD_VERSION=$V"
 
       - name: Determine build version
@@ -246,7 +246,7 @@ jobs:
           V="${{ inputs.version }}"
           if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
           V="${V#v}"
-          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          sed "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c > src/main.c.tmp && mv src/main.c.tmp src/main.c
           echo "stamped DAEMON_BUILD_VERSION=$V"
 
       - name: Download and unpack WinLibs (${{ matrix.arch }})
@@ -367,7 +367,7 @@ jobs:
           V="${{ inputs.version }}"
           if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
           V="${V#v}"
-          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          sed "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c > src/main.c.tmp && mv src/main.c.tmp src/main.c
           echo "stamped DAEMON_BUILD_VERSION=$V"
 
       - name: Determine build version
@@ -419,7 +419,7 @@ jobs:
           V="${{ inputs.version }}"
           if [ -z "$V" ]; then V="${GITHUB_REF_NAME}"; fi
           V="${V#v}"
-          sed -i "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c
+          sed "s/#define DAEMON_BUILD_VERSION \"[^\"]*\"/#define DAEMON_BUILD_VERSION \"$V\"/" src/main.c > src/main.c.tmp && mv src/main.c.tmp src/main.c
           echo "stamped DAEMON_BUILD_VERSION=$V"
 
       - name: Determine build version
