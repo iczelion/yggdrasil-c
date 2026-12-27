@@ -1308,12 +1308,14 @@ static int hs_client(ygg_tls *t, const char *sni)
             if (parse_server_hello(t, payload, plen, &is_hrr, peer_pub,
                                    &have_peer_key) != 0)
                 return -1;
-            transcript_add(t, payload - 4, plen + 4);
             if (is_hrr) {
                 if (got_hrr)
                     return -1;
                 got_hrr = 1;
+                /* RFC 8446 4.4.1: snapshot first (hashes ClientHello1
+                 * alone), then the HRR starts the new stream. */
                 transcript_snapshot_hrr(t);
+                transcript_add(t, payload - 4, plen + 4);
                 iw_box_keypair(t->eph_pub, t->eph_priv);
                 if (build_client_hello(t, sni, msg, &mlen) != 0)
                     return -1;
@@ -1322,6 +1324,7 @@ static int hs_client(ygg_tls *t, const char *sni)
                     return -1;
                 continue;
             }
+            transcript_add(t, payload - 4, plen + 4);
             if (!have_peer_key)
                 return -1;
             if (ecdhe_shared(t, peer_pub, shared) != 0)
@@ -1440,10 +1443,16 @@ static int hs_server(ygg_tls *t)
         /* send HelloRetryRequest */
         if (build_server_hello(t, 1, msg, &mlen) != 0)
             return -1;
+        /* RFC 8446 4.4.1: snapshot hashes ClientHello1 alone, then
+         * the HRR starts the new transcript stream. (Adding the HRR
+         * first corrupts both the message_hash and the stream; C-to-C
+         * never noticed because no HRR occurs there, but Go/OpenSSL
+         * clients offering an ML-KEM share first always trigger HRR
+         * and failed with "bad record MAC".) */
+        transcript_snapshot_hrr(t);
         transcript_add(t, msg, mlen);
         if (write_record(t, REC_HANDSHAKE, msg, mlen) != 0)
             return -1;
-        transcript_snapshot_hrr(t);
         iw_box_keypair(t->eph_pub, t->eph_priv);
     }
 
