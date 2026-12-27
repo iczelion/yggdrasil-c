@@ -4,7 +4,7 @@
  * via ironwood's iw_now_ms() (GetTickCount-based, wrap-safe), no
  * inet_pton/inet_ntop. */
 #ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +17,8 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/select.h>
+#include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #endif

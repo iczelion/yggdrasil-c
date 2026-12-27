@@ -21,7 +21,7 @@
  * The stream is exposed as an iw_conn, so the rest of the link layer
  * (peer handshake, ironwood packetconn) is transport-agnostic. */
 #ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #endif
 #include <stdio.h>
 #include <time.h>

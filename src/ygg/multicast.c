@@ -30,6 +30,7 @@ typedef SOCKET mc_sock;
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 typedef int mc_sock;

@@ -1,7 +1,7 @@
 /* yggdrasilctl-c core — C port of cmd/yggdrasilctl (yggdrasil-go v0.5.16,
  * official release behavior per contract item 2.11). */
 #ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #endif
 #include "yggdrasil/ctlcore.h"
 
@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <time.h>
 
 #ifdef _WIN32

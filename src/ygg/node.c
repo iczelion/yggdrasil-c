@@ -806,18 +806,18 @@ static int endpoint_socket_nonblock(int fd, int enable)
 }
 
 static int endpoint_connect_bound(const peer_endpoint *endpoint,
-                                  const volatile int *stop_flag,
+                                  const volatile sig_atomic_t *stop_flag,
                                   const char *sintf, iw_conn **out,
                                   char *err, size_t errcap);
 
 static int endpoint_connect(const peer_endpoint *endpoint,
-                            const volatile int *stop_flag, iw_conn **out)
+                            const volatile sig_atomic_t *stop_flag, iw_conn **out)
 {
     return endpoint_connect_bound(endpoint, stop_flag, NULL, out, NULL, 0);
 }
 
 static int endpoint_connect_bound(const peer_endpoint *endpoint,
-                                  const volatile int *stop_flag,
+                                  const volatile sig_atomic_t *stop_flag,
                                   const char *sintf, iw_conn **out,
                                   char *err, size_t errcap)
 {

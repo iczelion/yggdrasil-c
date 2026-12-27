@@ -3,8 +3,8 @@
 #if !defined(_WIN32)
 
 /* Strict -std=c23 hides POSIX declarations unless requested explicitly. */
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
 #endif
 
 #include "ironwood/iw_platform.h"

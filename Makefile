@@ -55,7 +55,7 @@ endif
   YGG_CTL_APP := yggdrasilctl-c.exe
   YGG_CTL_APP := yggdrasilctl-c.exe
 else
-  CFLAGS  += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
+  CFLAGS  += -D_DEFAULT_SOURCE
   LIBS    += -lpthread
   YGG_ADDR_TEST := test_ygg_addr
   YGG_IP6_TEST  := test_ygg_ip6

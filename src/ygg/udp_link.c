@@ -24,7 +24,7 @@
  * Windows XP: ws2_32 only (select/sendto/recvfrom), timing via
  * iw_now_ms() (GetTickCount, wrap-safe). */
 #ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #endif
 #include <ctype.h>
 #include <stdarg.h>
@@ -37,6 +37,7 @@
 #else
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <sys/types.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
