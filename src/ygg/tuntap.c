@@ -45,7 +45,7 @@
     "SYSTEM\\CurrentControlSet\\Control\\Network\\" \
     "{4D36E972-E325-11CE-BFC1-08002BE10318}"
 
-#define TAP_FRAME_CAPACITY 2048u
+#define TAP_FRAME_CAPACITY (65535u + 14u) /* max IPv6 packet + Ethernet header (panel-set TAP MTU above 1500 must not truncate) */
 
 struct ygg_tuntap {
     HANDLE handle;
