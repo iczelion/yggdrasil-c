@@ -139,17 +139,6 @@
               KeyPath="yes"/>
           </Component>
 
-          <!-- POSIX-thread MinGW builds import libwinpthread-1.dll
-               (its own imports are KERNEL32/msvcrt only - XP-safe);
-               staged by build-msi.sh when the toolchain provides it. -->
-          <Component Id="WinpthreadDll" Guid="aada2f8e-6536-4e75-ade3-e1f81fe1db3b">
-            <File
-              Id="WinpthreadDllFile"
-              Name="libwinpthread-1.dll"
-              DiskId="1"
-              Source="payload/libwinpthread-1.dll" />
-          </Component>
-
           <Component Id="LicenseFiles" Guid="7835b2b7-0b2d-4f4e-9cc4-45c6192a43fb">
             <File
               Id="WintunLicense"
@@ -173,7 +162,6 @@
       <ComponentRef Id="WintunDll" />
       <ComponentRef Id="TapDriver" />
       <ComponentRef Id="ConfigScript" />
-      <ComponentRef Id="WinpthreadDll" />
       <ComponentRef Id="LicenseFiles" />
     </Feature>
 

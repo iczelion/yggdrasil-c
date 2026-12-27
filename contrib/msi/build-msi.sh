@@ -86,12 +86,18 @@ if [ ! -f "$BIN_DIR/yggdrasil-c.exe" ] || [ ! -f "$BIN_DIR/yggdrasilctl-c.exe" ]
     exit 1
   fi
   echo "building daemon binaries for $PKGARCH ..."
+  # Release flags: -O3, no debug symbols (-s), function/data
+  # sections + --gc-sections; winpthread linked statically
+  # (STATIC_WINPTHREAD=1) so no libwinpthread-1.dll is needed.
+  # The Makefile appends -I/-D_WIN32_WINNT/-m32|-m64 to these.
+  export CFLAGS="-std=c23 -O3 -Wall -Wextra -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -DNDEBUG"
+  export LDFLAGS="-Wl,--gc-sections -s"
   if [ "$PKGARCH" = "x86" ]; then
     mingw32-make clean
-    mingw32-make yggdrasil-c.exe yggdrasilctl-c.exe
+    mingw32-make STATIC_WINPTHREAD=1 yggdrasil-c.exe yggdrasilctl-c.exe
   else
     mingw32-make WIN64=1 CC=gcc clean
-    mingw32-make WIN64=1 CC=gcc yggdrasil-c.exe yggdrasilctl-c.exe
+    mingw32-make WIN64=1 CC=gcc STATIC_WINPTHREAD=1 yggdrasil-c.exe yggdrasilctl-c.exe
   fi
   mkdir -p "$BIN_DIR"
   cp yggdrasil-c.exe yggdrasilctl-c.exe "$BIN_DIR"/
@@ -162,19 +168,20 @@ if [ "$PKGARCH" = "x86" ]; then
 else
   ARCHFLAG=-m64
 fi
-$CC $ARCHFLAG -O2 -Wall -Wextra -o "$PAYLOAD/tapdrv.exe" \
+$CC $ARCHFLAG -O3 -Wall -Wextra -Wl,--gc-sections -s -o "$PAYLOAD/tapdrv.exe" \
   tools/windows/tapdrv.c -lsetupapi
 
-# --- libwinpthread runtime -------------------------------------------
-# With a POSIX-thread MinGW toolchain the produced exes import
-# libwinpthread-1.dll; ship it side-by-side (its own imports are
-# KERNEL32/msvcrt only, so it is safe on Windows XP). With a
-# win32-thread toolchain it is not needed; stage it when present
-# next to the compiler (the CI WinLibs toolchains provide it).
-GCCBIN=$(command -v "$CC" 2>/dev/null || true)
-if [ -n "$GCCBIN" ] && [ -f "$(dirname "$GCCBIN")/libwinpthread-1.dll" ]; then
-  cp "$(dirname "$GCCBIN")/libwinpthread-1.dll" "$PAYLOAD/"
-  echo "staged libwinpthread-1.dll from $(dirname "$GCCBIN")"
+# --- libwinpthread: statically linked --------------------------------
+# Release binaries are built with STATIC_WINPTHREAD=1 (above), so
+# neither exe imports libwinpthread-1.dll and no DLL is staged.
+# Fail here if a dynamic import slips back in.
+if command -v objdump >/dev/null 2>&1; then
+  for exe in "$BIN_DIR/yggdrasil-c.exe" "$BIN_DIR/yggdrasilctl-c.exe"; do
+    if objdump -p "$exe" 2>/dev/null | grep -qi "libwinpthread-1"; then
+      echo "error: $exe imports libwinpthread-1.dll despite STATIC_WINPTHREAD=1" >&2
+      exit 1
+    fi
+  done
 fi
 
 # --- first-install config generation script ---------------------------

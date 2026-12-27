@@ -230,12 +230,12 @@ jobs:
           # default to UCRT (api-ms-win-crt-*) and cannot run on XP.
           - arch: x86
             root: mingw32
-            winlibs: "winlibs-i686-posix-dwarf-gcc-15.2.0-mingw-w64msvcrt-13.0.0-r6.7z"
-            sha: "e2ec49ec611f98977bd44f8a663b4f5a0e0a417f058f639f485dd1cf8d0f3a83"
+            winlibs: "winlibs-i686-posix-dwarf-gcc-16.2.0-mingw-w64msvcrt-14.0.0-r2.7z"
+            sha: "b1182f4366b0cf20cbeb31ca85df1d84bfb216c21334dd32bc97759398f4c003"
           - arch: x64
             root: mingw64
-            winlibs: "winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64msvcrt-13.0.0-r6.7z"
-            sha: "e57a4cc387a2c6181f358bf799effcfd3dc454c7bfd94a7c2974659701b9c9d9"
+            winlibs: "winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64msvcrt-14.0.0-r2.7z"
+            sha: "72b0a8e1ba1836d8fc0f12e54695a8708985cc3ea375fd954d9ebd328f842a9c"
     steps:
       - uses: actions/checkout@v4
 
@@ -252,7 +252,7 @@ jobs:
       - name: Download and unpack WinLibs (${{ matrix.arch }})
         shell: bash
         run: |
-          curl -sSL -o winlibs.7z "https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-13.0.0-msvcrt-r6/${{ matrix.winlibs }}"
+          curl -sSL -o winlibs.7z "https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-14.0.0-msvcrt-r2/${{ matrix.winlibs }}"
           echo "${{ matrix.sha }}  winlibs.7z" | sha256sum -c -
           "C:/Program Files/7-Zip/7z.exe" x -y winlibs.7z >/dev/null
 
@@ -277,8 +277,8 @@ jobs:
           gcc --version | head -1
           mingw32-make --version | head -1
           case "$(gcc -dumpversion)" in
-            15.2.0) ;;
-            *) echo "::error::unexpected gcc ($(gcc --version | head -1)); WinLibs 15.2.0 msvcrt not on PATH"; exit 1 ;;
+            16.2.0) ;;
+            *) echo "::error::unexpected gcc ($(gcc --version | head -1)); WinLibs 16.2.0 msvcrt not on PATH"; exit 1 ;;
           esac
           # contrib/msi/build-msi.sh needs unzip(1); Git-Bash on the
           # runner may not provide it, so fall back to a small
@@ -321,10 +321,8 @@ jobs:
               exit 1
             fi
             if objdump -p "$exe" 2>/dev/null | grep -qi "libwinpthread-1"; then
-              if [ ! -f "build/msi/${{ matrix.arch }}/payload/libwinpthread-1.dll" ]; then
-                echo "::error::$exe imports libwinpthread-1.dll but it is not staged in the MSI payload"
-                exit 1
-              fi
+              echo "::error::$exe imports libwinpthread-1.dll; winpthread must be linked statically (STATIC_WINPTHREAD=1)"
+              exit 1
             fi
           done
           echo "CRT check OK: no UCRT imports in produced exes"

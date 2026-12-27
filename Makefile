@@ -18,6 +18,13 @@ else
   LDFLAGS += -m32
 endif
   LIBS    += -ladvapi32 -lws2_32 -liphlpapi -lsetupapi
+ifeq ($(STATIC_WINPTHREAD),1)
+  # POSIX-thread MinGW toolchains: link winpthreads statically
+  # (LIBS sits after the sources on the link line) so produced
+  # exes carry no libwinpthread-1.dll import. Set by
+  # contrib/msi/build-msi.sh for release/MSI builds only.
+  LIBS    += -Wl,-Bstatic,-lwinpthread,-Bdynamic -static-libgcc
+endif
   YGG_ADDR_TEST := test_ygg_addr.exe
   YGG_IP6_TEST  := test_ygg_ip6.exe
   YGG_ICMP6_TEST := test_ygg_icmp6.exe
