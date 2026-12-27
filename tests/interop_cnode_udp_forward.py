@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_C_APP = os.path.join(ROOT, "yggdrasil-c.exe" if os.name == "nt" else "yggdrasil-c")
 DEFAULT_C_STACK = os.path.join(ROOT, "yggstack-c.exe" if os.name == "nt" else "yggstack-c")
 
-ADDR_RE = re.compile(r"(?:C gateway|C node) address: (\S+)")
+ADDR_RE = re.compile(r"Your IPv6 address is (\S+)")
 
 DOMAIN = "svc.ygg"
 
@@ -329,7 +329,8 @@ def run_test(args):
         cfg_c = genconf(args.c_app, True)
         port_b = free_port()
         for cfg in (cfg_a, cfg_b, cfg_c):
-            cfg.pop("AdminListen", None)
+            cfg["AdminListen"] = "none"
+            cfg["IfName"] = "none"
             cfg["MulticastInterfaces"] = []
         cfg_b["Listen"] = ["tcp://127.0.0.1:%d" % port_b]
         cfg_b["Peers"] = []
@@ -354,7 +355,7 @@ def run_test(args):
         # transit node B
         log_b = os.path.join(tempdir, "nodeB.log")
         procs.append(Proc("nodeB", [args.c_app, "--config", paths["b"]], log_b))
-        wait_marker([log_b], "Yggdrasil C node address:", args.timeout, "nodeB ready")
+        wait_marker([log_b], "Your IPv6 address is", args.timeout, "nodeB ready")
 
         # node C: remote-udp to the host UDP echo and to the host DNS server,
         # plus a remote-tcp echo for the SOCKS5 checks. The DNS server answers
@@ -371,27 +372,25 @@ def run_test(args):
             "-remote-udp", "%d:127.0.0.1:%d" % (port_dns_udp, dns.port),
             "-remote-tcp", "%d:127.0.0.1:%d" % (port_remote_tcp, tcp_echo.port),
         ], log_c))
-        wait_marker([log_c], "Yggdrasil C gateway address:", args.timeout, "nodeC ready")
+        wait_marker([log_c], "Your IPv6 address is", args.timeout, "nodeC ready")
         address_c = ADDR_RE.search(read_log(log_c)).group(1)
         dns.address = socket.inet_pton(socket.AF_INET6, address_c)
 
         # node A: local-udp to C's remote-udp echo, nameserver at C, SOCKS5.
         log_a = os.path.join(tempdir, "nodeA.log")
+        # yggstack logs the configured port (0 for ephemeral),
+        # so allocate free ports explicitly instead of parsing logs.
+        port_a_socks = free_port()
+        port_a_udp = free_port()
         procs.append(Proc("nodeA", [
             args.c_stack, "--config", paths["a"],
-            "-socks", "127.0.0.1:0",
+            "-socks", "127.0.0.1:%d" % port_a_socks,
             "-nameserver", "[%s]:%d" % (address_c, port_dns_udp),
-            "-local-udp", "127.0.0.1:0:[%s]:%d" % (address_c, port_remote_udp),
+            "-local-udp", "127.0.0.1:%d:[%s]:%d" % (port_a_udp, address_c, port_remote_udp),
         ], log_a))
-        wait_marker([log_a], "Yggdrasil C gateway address:", args.timeout, "nodeA ready")
-        match = re.search(r"local-udp listening at \S+?:(\d+)", read_log(log_a))
-        if not match:
-            raise RuntimeError("nodeA banner missing local-udp line")
-        port_a_udp = int(match.group(1))
-        match = re.search(r"SOCKS5 TCP listening at \S+?:(\d+)", read_log(log_a))
-        if not match:
-            raise RuntimeError("nodeA banner missing socks line")
-        port_a_socks = int(match.group(1))
+        wait_marker([log_a], "Your IPv6 address is", args.timeout, "nodeA ready")
+        wait_marker([log_a], "Mapping local UDP port", args.timeout, "nodeA udp bound")
+        wait_marker([log_a], "Starting SOCKS server on", args.timeout, "nodeA socks bound")
 
         # 1. UDP echo across two hops (local-udp -> transit -> remote-udp).
         payloads = [b"udp-fwd-%04d" % i for i in range(6)]
