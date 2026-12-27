@@ -255,7 +255,6 @@ jobs:
           curl -sSL -o winlibs.7z "https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-13.0.0-msvcrt-r6/${{ matrix.winlibs }}"
           echo "${{ matrix.sha }}  winlibs.7z" | sha256sum -c -
           "C:/Program Files/7-Zip/7z.exe" x -y winlibs.7z >/dev/null
-          echo "$(cygpath -m "$PWD/${{ matrix.root }}/bin")" >> "$GITHUB_PATH"
 
       # contrib/msi/build-msi.sh builds the daemon with mingw32-make,
       # stages the pinned wintun/TAP-Windows downloads and compiles
@@ -265,12 +264,16 @@ jobs:
         shell: bash
         run: |
           export OS=Windows_NT
-          export PATH="$(cygpath -m "$PWD/${{ matrix.root }}/bin"):$PATH"
+          export PATH="$PWD/${{ matrix.root }}/bin:$PATH"
           sed -i 's/\r$//' contrib/msi/build-msi.sh
           echo "--- toolchain diagnostics:"
           which gcc mingw32-make curl sha256sum sed cygpath unzip 2>/dev/null || true
           gcc --version | head -1
           mingw32-make --version | head -1
+          case "$(gcc -dumpversion)" in
+            15.2.0) ;;
+            *) echo "::error::unexpected gcc ($(gcc --version | head -1)); WinLibs 15.2.0 msvcrt not on PATH"; exit 1 ;;
+          esac
           # contrib/msi/build-msi.sh needs unzip(1); Git-Bash on the
           # runner may not provide it, so fall back to a small
           # 7-Zip based shim with the same CLI shape:
@@ -306,6 +309,13 @@ jobs:
             tail -15 build-msi.log | sed 's/^/::error::log: /' || true
             exit $rc
           fi
+          for exe in "dist-win/${{ matrix.arch }}/yggdrasil-c.exe" "dist-win/${{ matrix.arch }}/yggdrasilctl-c.exe" "build/msi/${{ matrix.arch }}/payload/tapdrv.exe"; do
+            if objdump -p "$exe" 2>/dev/null | grep -qiE "api-ms-win|ucrtbase"; then
+              echo "::error::$exe imports UCRT (api-ms-win-*/ucrtbase) - wrong CRT, not XP/Win7-safe"
+              exit 1
+            fi
+          done
+          echo "CRT check OK: no UCRT imports in produced exes"
           echo "--- DLL imports of yggdrasil-c.exe (${{ matrix.arch }}):"
           objdump -p "dist-win/${{ matrix.arch }}/yggdrasil-c.exe" | grep "DLL Name" || true
           echo "--- DLL imports of yggdrasilctl-c.exe (${{ matrix.arch }}):"
