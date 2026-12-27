@@ -168,6 +168,7 @@ if [ "$PKGARCH" = "x86" ]; then
 else
   ARCHFLAG=-m64
 fi
+echo "building tapdrv.exe ..."
 $CC $ARCHFLAG -O3 -Wall -Wextra -Wl,--gc-sections -s -o "$PAYLOAD/tapdrv.exe" \
   tools/windows/tapdrv.c -lsetupapi
 
@@ -175,6 +176,7 @@ $CC $ARCHFLAG -O3 -Wall -Wextra -Wl,--gc-sections -s -o "$PAYLOAD/tapdrv.exe" \
 # Release binaries are built with STATIC_WINPTHREAD=1 (above), so
 # neither exe imports libwinpthread-1.dll and no DLL is staged.
 # Fail here if a dynamic import slips back in.
+echo "checking exes for dynamic libwinpthread import ..."
 if command -v objdump >/dev/null 2>&1; then
   for exe in "$BIN_DIR/yggdrasil-c.exe" "$BIN_DIR/yggdrasilctl-c.exe"; do
     if objdump -p "$exe" 2>/dev/null | grep -qi "libwinpthread-1"; then
@@ -182,6 +184,7 @@ if command -v objdump >/dev/null 2>&1; then
       exit 1
     fi
   done
+  echo "import check OK (no libwinpthread-1.dll import)"
 fi
 
 # --- first-install config generation script ---------------------------
@@ -213,7 +216,8 @@ if [ -z "$WIXDIR" ]; then
   fi
   rm -rf build/msi/wix314
   mkdir -p build/msi/wix314
-  unzip -q -o "$WIX_ZIP" -d build/msi/wix314
+  unzip -q -o "$WIX_ZIP" -d build/msi/wix314 || {
+    echo "error: unzip of WiX zip failed" >&2; exit 1; }
   echo "WiX tools unpacked"
   WIXDIR=$ROOT/build/msi/wix314
   WIXEXT_REL=../../wix314/WixUtilExtension.dll

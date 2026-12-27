@@ -310,9 +310,10 @@ jobs:
           set -e
           if [ $rc -ne 0 ]; then
             echo "build-msi.sh failed with exit code $rc; key lines:"
-            grep -nEi "error|failed|mismatch|undefined|not found" build-msi.log | head -40 | sed 's/^/::error::/' || true
-            echo "--- last 30 lines of build log:"
-            tail -30 build-msi.log | sed 's/^/::error::log: /' || true
+            echo "--- last 10 lines of build log:"
+            tail -10 build-msi.log | sed 's/^/::error::log: /' || true
+            echo "--- key error lines:"
+            grep -nE ": error:|undefined reference|collect2:|error (CNDL|LGHT)|mismatch|No such file|imports libwinpthread" build-msi.log | head -20 | sed 's/^/::error::/' || true
             exit $rc
           fi
           for exe in "dist-win/${{ matrix.arch }}/yggdrasil-c.exe" "dist-win/${{ matrix.arch }}/yggdrasilctl-c.exe" "build/msi/${{ matrix.arch }}/payload/tapdrv.exe"; do
