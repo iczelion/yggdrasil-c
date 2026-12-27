@@ -165,6 +165,18 @@ fi
 $CC $ARCHFLAG -O2 -Wall -Wextra -o "$PAYLOAD/tapdrv.exe" \
   tools/windows/tapdrv.c -lsetupapi
 
+# --- libwinpthread runtime -------------------------------------------
+# With a POSIX-thread MinGW toolchain the produced exes import
+# libwinpthread-1.dll; ship it side-by-side (its own imports are
+# KERNEL32/msvcrt only, so it is safe on Windows XP). With a
+# win32-thread toolchain it is not needed; stage it when present
+# next to the compiler (the CI WinLibs toolchains provide it).
+GCCBIN=$(command -v "$CC" 2>/dev/null || true)
+if [ -n "$GCCBIN" ] && [ -f "$(dirname "$GCCBIN")/libwinpthread-1.dll" ]; then
+  cp "$(dirname "$GCCBIN")/libwinpthread-1.dll" "$PAYLOAD/"
+  echo "staged libwinpthread-1.dll from $(dirname "$GCCBIN")"
+fi
+
 # --- first-install config generation script ---------------------------
 # (quoted paths: %ALLUSERSPROFILE% contains spaces on Windows XP)
 {

@@ -320,6 +320,12 @@ jobs:
               echo "::error::$exe imports UCRT (api-ms-win-*/ucrtbase) - wrong CRT, not XP/Win7-safe"
               exit 1
             fi
+            if objdump -p "$exe" 2>/dev/null | grep -qi "libwinpthread-1"; then
+              if [ ! -f "build/msi/${{ matrix.arch }}/payload/libwinpthread-1.dll" ]; then
+                echo "::error::$exe imports libwinpthread-1.dll but it is not staged in the MSI payload"
+                exit 1
+              fi
+            fi
           done
           echo "CRT check OK: no UCRT imports in produced exes"
           echo "--- DLL imports of yggdrasil-c.exe (${{ matrix.arch }}):"
