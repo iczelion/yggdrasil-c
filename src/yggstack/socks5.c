@@ -101,9 +101,9 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
             int accepts_no_auth = 0;
 
             if (session->buffer[0] != 5u) {
-                session->method_reply[0] = 5u;
-                session->method_reply[1] = YGG_SOCKS5_METHOD_NONE_ACCEPTABLE;
-                session->method_reply_pending = 1;
+                /* things-go closes silently on a bad greeting version
+                 * (no method reply at all); verified live (T20). */
+                session->method_reply_pending = 0;
                 session->phase = SOCKS5_PHASE_METHOD_FAILED;
                 *consumed = input_position;
                 return YGG_SOCKS5_METHOD_REJECTED;

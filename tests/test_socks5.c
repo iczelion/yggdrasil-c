@@ -230,10 +230,8 @@ static void test_rejections_and_reply_builder(void)
                                  &consumed);
         CHECK(result == YGG_SOCKS5_METHOD_REJECTED && consumed == 2,
               "unsupported SOCKS version rejected at header");
-        CHECK(ygg_socks5_take_method_reply(session, method_reply) &&
-              method_reply[0] == 5 &&
-              method_reply[1] == YGG_SOCKS5_METHOD_NONE_ACCEPTABLE,
-              "bad version receives version-5 method rejection");
+        CHECK(!ygg_socks5_take_method_reply(session, method_reply),
+              "bad version gets no method reply (things-go closes)");
         ygg_socks5_session_destroy(session);
     }
 

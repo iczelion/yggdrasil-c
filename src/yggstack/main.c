@@ -2,6 +2,7 @@
  * Flag parsing, logging, mapping specs and panic behaviour mirror
  * yggstack-go 1.0.7 cmd/yggstack/main.go (see src/ygg/gocli.c). */
 #include "yggstack/yggstack.h"
+#include "yggstack/mapping.h"
 #include "yggdrasil/addr.h"
 #include "yggdrasil/admin.h"
 #include "yggdrasil/config.h"
@@ -264,283 +265,6 @@ static void format_subnet_text(const uint8_t address[16], char *out,
 }
 
 /* ---- Go mapping spec parser (types/mapping.go) ---- */
-
-enum addr_kind { ADDR_NONE, ADDR_V4, ADDR_V6 };
-
-typedef struct {
-    char first_addr[128];
-    long long first_port;
-    char second_addr[128];
-    long long second_port;
-    int first_kind;
-    uint32_t first_v4;
-    uint8_t first_v6[16];
-    int second_kind;
-    uint32_t second_v4;
-    uint8_t second_v6[16];
-} go_mapping;
-
-static int go_atoi64(const char *s, long long *out)
-{
-    const char *p = s;
-    long long v = 0;
-    int neg = 0;
-    if (p == NULL || *p == '\0')
-        return 0;
-    if (*p == '+' || *p == '-') {
-        neg = (*p == '-');
-        p++;
-    }
-    if (*p == '\0')
-        return 0;
-    for (; *p != '\0'; p++) {
-        if (*p < '0' || *p > '9')
-            return 0;
-        v = v * 10 + (*p - '0');
-        if (v > 100000000000000000LL)
-            return 0;
-    }
-    *out = neg ? -v : v;
-    return 1;
-}
-
-/* net.SplitHostPort success/failure + extraction (Go semantics). */
-static int go_split_hostport(const char *s, char *host, size_t hostcap,
-                             char *port, size_t portcap)
-{
-    size_t hlen, plen;
-    if (s[0] == '[') {
-        const char *close = strchr(s, ']');
-        if (close == NULL)
-            return 0;
-        if (close[1] == '\0')
-            return 0; /* missing port */
-        if (close[1] != ':')
-            return 0; /* too many colons */
-        hlen = (size_t)(close - s - 1);
-        if (hlen + 1 > hostcap)
-            return 0;
-        memcpy(host, s + 1, hlen);
-        host[hlen] = '\0';
-        snprintf(port, portcap, "%s", close + 2);
-        return 1;
-    }
-    {
-        const char *colon = strrchr(s, ':');
-        if (colon == NULL)
-            return 0; /* missing port */
-        if (memchr(s, ':', (size_t)(colon - s)) != NULL)
-            return 0; /* too many colons */
-        hlen = (size_t)(colon - s);
-        plen = strlen(colon + 1);
-        if (hlen + 1 > hostcap || plen + 1 > portcap)
-            return 0;
-        memcpy(host, s, hlen);
-        host[hlen] = '\0';
-        memcpy(port, colon + 1, plen + 1);
-        return 1;
-    }
-}
-
-/* XP-safe IP literal parser (inet_pton is absent from the XP
- * headers / ws2_32): strict dotted-quad for IPv4 (no leading zeros,
- * like inet_pton) and the project's own IPv6 parser. */
-static int go_parse_ipv4_strict(const char *s, uint8_t out[4])
-{
-    int part;
-    unsigned long v;
-    const char *p = s;
-    char *end;
-    if (s == NULL || *s == '\0')
-        return 0;
-    for (part = 0; part < 4; part++) {
-        if (*p < '0' || *p > '9')
-            return 0;
-        v = strtoul(p, &end, 10);
-        if (v > 255 || end == p)
-            return 0;
-        if (end - p > 1 && *p == '0')
-            return 0; /* no leading zeros, like inet_pton */
-        out[part] = (uint8_t)v;
-        p = end;
-        if (part < 3) {
-            if (*p != '.')
-                return 0;
-            p++;
-        }
-    }
-    return *p == '\0';
-}
-
-static int go_parse_ip(const char *s, int *kind_out, uint32_t *v4_out,
-                       uint8_t v6_out[16])
-{
-    uint8_t a4[4];
-    uint8_t a6[16];
-    if (s != NULL && go_parse_ipv4_strict(s, a4)) {
-        *kind_out = ADDR_V4;
-        *v4_out = ((uint32_t)a4[0] << 24) | ((uint32_t)a4[1] << 16) |
-                  ((uint32_t)a4[2] << 8) | (uint32_t)a4[3];
-        return 1;
-    }
-    if (s != NULL && ygg_addr_parse(s, a6)) {
-        *kind_out = ADDR_V6;
-        memcpy(v6_out, a6, 16);
-        return 1;
-    }
-    return 0;
-}
-
-static int go_parse_mapping(const char *value, go_mapping *out, char *err,
-                            size_t errcap)
-{
-#define MALFORMED()                                                        \
-    do {                                                                   \
-        snprintf(err, errcap, "Malformed mapping spec '%s'", value);       \
-        return 0;                                                          \
-    } while (0)
-    char *copy = strdup(value);
-    char *tokens[64];
-    int ntok = 0;
-    char *p;
-    long long fp = 0, sp = 0;
-    char fa[128] = "", sa[128] = "";
-    if (copy == NULL) {
-        snprintf(err, errcap, "Malformed mapping spec '%s'", value);
-        return 0;
-    }
-    tokens[ntok++] = copy;
-    for (p = copy; *p != '\0'; p++) {
-        if (*p == ':') {
-            *p = '\0';
-            if (ntok >= 63)
-                break;
-            tokens[ntok++] = p + 1;
-        }
-    }
-    if (ntok == 1) {
-        if (!go_atoi64(tokens[0], &fp))
-            MALFORMED();
-        sp = fp;
-    } else if (ntok == 2) {
-        if (!go_atoi64(tokens[0], &fp) || !go_atoi64(tokens[1], &sp))
-            MALFORMED();
-    } else if (ntok == 3) {
-        char joined[512], portstr[128];
-        if (!go_atoi64(tokens[0], &fp))
-            MALFORMED();
-        snprintf(joined, sizeof joined, "%s:%s", tokens[1], tokens[2]);
-        if (!go_split_hostport(joined, sa, sizeof sa, portstr,
-                               sizeof portstr))
-            MALFORMED();
-        if (!go_atoi64(portstr, &sp))
-            MALFORMED();
-    } else if (ntok == 4) {
-        char joined[512], p1[128], p2[128], fa2[128], sa2[128];
-        snprintf(joined, sizeof joined, "%s:%s", tokens[0], tokens[1]);
-        if (!go_split_hostport(joined, fa2, sizeof fa2, p1, sizeof p1))
-            MALFORMED();
-        snprintf(joined, sizeof joined, "%s:%s", tokens[2], tokens[3]);
-        if (!go_split_hostport(joined, sa2, sizeof sa2, p2, sizeof p2))
-            MALFORMED();
-        if (!go_atoi64(p1, &fp) || !go_atoi64(p2, &sp))
-            MALFORMED();
-        snprintf(fa, sizeof fa, "%s", fa2);
-        snprintf(sa, sizeof sa, "%s", sa2);
-    } else {
-        /* >4: reverse-walk (types/mapping.go) */
-        char *toks[64];
-        int n = ntok, i;
-        memcpy(toks, tokens, sizeof toks);
-        if (!go_atoi64(toks[n - 1], &sp))
-            MALFORMED();
-        n--;
-        if (n >= 1 && strlen(toks[n - 1]) > 0 &&
-            toks[n - 1][strlen(toks[n - 1]) - 1] == ']') {
-            int found = -1;
-            for (i = n - 1; i >= 0; i--) {
-                if (toks[i][0] == '[') {
-                    found = i;
-                    break;
-                }
-            }
-            if (found >= 0) {
-                size_t o = 0;
-                for (i = found; i < n; i++) {
-                    if (i > found && o + 2 < sizeof sa)
-                        sa[o++] = ':';
-                    /* skip leading '[' of first token */
-                    const char *seg = (i == found) ? toks[i] + 1 : toks[i];
-                    size_t sl = strlen(seg);
-                    if (i == n - 1 && sl > 0 && seg[sl - 1] == ']')
-                        sl--;
-                    if (o + sl >= sizeof sa)
-                        sl = sizeof sa - o - 1;
-                    memcpy(sa + o, seg, sl);
-                    o += sl;
-                }
-                sa[o] = '\0';
-                n = found;
-            } else {
-                snprintf(sa, sizeof sa, "%s", "");
-            }
-        } else {
-            if (n >= 1)
-                snprintf(sa, sizeof sa, "%s", toks[n - 1]);
-            n--;
-        }
-        if (n < 1)
-            MALFORMED();
-        if (!go_atoi64(toks[n - 1], &fp))
-            MALFORMED();
-        n--;
-        if (n > 0) {
-            if (strlen(toks[n - 1]) > 0 &&
-                toks[n - 1][strlen(toks[n - 1]) - 1] == ']') {
-                int found = -1;
-                for (i = n - 1; i >= 0; i--) {
-                    if (toks[i][0] == '[') {
-                        found = i;
-                        break;
-                    }
-                }
-                if (found >= 0) {
-                    size_t o = 0;
-                    for (i = found; i < n; i++) {
-                        if (i > found && o + 2 < sizeof fa)
-                            fa[o++] = ':';
-                        const char *seg =
-                            (i == found) ? toks[i] + 1 : toks[i];
-                        size_t sl = strlen(seg);
-                        if (i == n - 1 && sl > 0 && seg[sl - 1] == ']')
-                            sl--;
-                        if (o + sl >= sizeof fa)
-                            sl = sizeof fa - o - 1;
-                        memcpy(fa + o, seg, sl);
-                        o += sl;
-                    }
-                    fa[o] = '\0';
-                }
-            } else {
-                snprintf(fa, sizeof fa, "%s", toks[n - 1]);
-            }
-        }
-    }
-    free(copy);
-    if (fp == 0 || sp == 0) {
-        snprintf(err, errcap, "Ports must not be zero");
-        return 0;
-    }
-    memset(out, 0, sizeof *out);
-    snprintf(out->first_addr, sizeof out->first_addr, "%s", fa);
-    snprintf(out->second_addr, sizeof out->second_addr, "%s", sa);
-    out->first_port = fp;
-    out->second_port = sp;
-    out->first_kind = ADDR_NONE;
-    out->second_kind = ADDR_NONE;
-    return 1;
-#undef MALFORMED
-}
 
 /* Go net.TCPAddr/UDPAddr String() for the mapping log/error lines. */
 static void format_go_addr(char *out, size_t cap, int kind, uint32_t v4,
@@ -884,9 +608,11 @@ static int unix_dial_probe(const char *path)
 }
 #endif
 
-/* Bind the unix SOCKS socket with Go main's exact failure behaviour.
+/* Bind the unix SOCKS socket with Go main's failure behaviour.
  * On success returns 0 with g_socks_unix_fd held open. Panics in Go
- * style otherwise (never returns). */
+ * style otherwise (never returns). One deliberate divergence: a stale
+ * socket file is unlinked and rebound instead of reproducing Go's
+ * nil-listener SIGSEGV (T15). */
 static void socks_unix_listen(const char *path)
 {
 #ifndef _WIN32
@@ -910,7 +636,6 @@ static void socks_unix_listen(const char *path)
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
     if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
         saved_errno = errno;
-        close(fd);
         if (saved_errno == EADDRINUSE) {
             if (unix_dial_probe(path) > 0) {
                 char msg[1024];
@@ -918,37 +643,36 @@ static void socks_unix_listen(const char *path)
                          "Another yggstack instance is listening on "
                          "socket '%s'",
                          path);
+                close(fd);
                 panic_at(msg, 338, 0x307f);
             }
             if (unlink(path) != 0) {
                 char ebuf[128], msg[1024];
                 go_errno_text(errno, ebuf, sizeof ebuf);
+                close(fd);
                 snprintf(msg, sizeof msg, "unlinkat %s: %s", path, ebuf);
                 panic_at(msg, 334, 0x3095);
             }
-            /* Go 1.0.7 release bug: after unlinking a dead socket it
-             * serves on a nil listener and SIGSEGVs in a goroutine. */
-            {
-                char trace[1024];
-                snprintf(trace, sizeof trace,
-                         "goroutine 25 [running]:\n"
-                         "github.com/things-go/go-socks5.(*Server).Serve("
-                         "0x3a5a67e22480, {0x0, 0x0})\n"
-                         "\t/home/runner/go/pkg/mod/github.com/things-go/"
-                         "go-socks5@v0.1.3/server.go:115 +0x33\n"
-                         "main.main.func2()\n"
-                         "\t%s:345 +0x25\n",
-                         STACK_MAIN_GO);
-                ygg_go_panic(
-                    "runtime error: invalid memory address or nil "
-                    "pointer dereference\n[signal SIGSEGV: segmentation "
-                    "violation code=0x1 addr=0x0 pc=0x686b33]",
-                    trace);
+            /* Stale socket file from a dead instance. Go unlinks it and
+             * then serves on a nil listener (SIGSEGV in a goroutine).
+             * Deliberate divergence (T15): a crash is not API — bind a
+             * fresh fd to the unlinked path and keep serving. */
+            close(fd);
+            fd = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd < 0 ||
+                bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+                char ebuf[128], msg[1024];
+                go_errno_text(errno, ebuf, sizeof ebuf);
+                if (fd >= 0)
+                    close(fd);
+                snprintf(msg, sizeof msg, "listen unix %s: bind: %s",
+                         path, ebuf);
+                panic_at(msg, 341, 0x30be);
             }
-        }
-        {
+        } else {
             char ebuf[128], msg[1024];
             go_errno_text(saved_errno, ebuf, sizeof ebuf);
+            close(fd);
             snprintf(msg, sizeof msg, "listen unix %s: bind: %s", path,
                      ebuf);
             panic_at(msg, 341, 0x30be);

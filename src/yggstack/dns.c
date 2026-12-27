@@ -90,46 +90,42 @@ static int hex_nibble(char c)
     return -1;
 }
 
-static int ascii_equal_nocase(const char *a, const char *b)
-{
-    while (*a != '\0' && *b != '\0') {
-        char ca = *a, cb = *b;
-        if (ca >= 'A' && ca <= 'Z')
-            ca = (char)(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z')
-            cb = (char)(cb - 'A' + 'a');
-        if (ca != cb)
-            return 0;
-        a++;
-        b++;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 int ygg_dns_parse_pkygg(const char *hostname, uint8_t address_out[16])
 {
+    /* Go grammar (types/resolver.go): the name must end with ".pk.ygg"
+     * (case-sensitive). The rightmost dot-separated label before the
+     * suffix is hex-decoded (any even length, either case) and copy()ed
+     * into a zeroed 32-byte key: shorter hex is right-padded with
+     * zeroes, longer hex truncated, an empty label yields the zero key.
+     * Odd-length or non-hex labels are errors. */
     uint8_t key[32];
-    size_t i;
     const char *suffix = ".pk.ygg";
-    size_t name_length, suffix_length, hex_length;
+    size_t name_length, suffix_length, head_length, label_length, i, pairs;
+    const char *label;
     if (hostname == NULL || address_out == NULL)
         return 0;
     name_length = strlen(hostname);
     suffix_length = strlen(suffix);
-    if (name_length != 64u + suffix_length)
+    if (name_length < suffix_length ||
+        strcmp(hostname + name_length - suffix_length, suffix) != 0)
         return 0;
-    if (!ascii_equal_nocase(hostname + 64, suffix))
+    head_length = name_length - suffix_length;
+    label = hostname + head_length;
+    while (label > hostname && label[-1] != '.')
+        label--;
+    label_length = (size_t)((hostname + head_length) - label);
+    if ((label_length % 2u) != 0)
         return 0;
-    hex_length = 64;
-    for (i = 0; i < hex_length; i++) {
-        int high = hex_nibble(hostname[i]);
-        int low = hex_nibble(hostname[i + 1]);
+    memset(key, 0, sizeof key);
+    pairs = label_length / 2u;
+    for (i = 0; i < pairs; i++) {
+        int high = hex_nibble(label[i * 2u]);
+        int low = hex_nibble(label[i * 2u + 1u]);
         if (high < 0 || low < 0)
             return 0;
-        key[i / 2] = (uint8_t)((high << 4) | low);
-        i++;
+        if (i < sizeof key)
+            key[i] = (uint8_t)((high << 4) | low);
     }
-    /* The loop above fills 32 bytes in steps of two hex chars. */
     ygg_addr_for_key(key, address_out);
     return 1;
 }

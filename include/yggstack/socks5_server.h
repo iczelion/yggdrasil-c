@@ -20,7 +20,7 @@ typedef enum ygg_socks5_server_result {
 } ygg_socks5_server_result;
 
 #define YGG_SOCKS5_SERVER_MAX_SESSIONS 128u
-#define YGG_SOCKS5_SERVER_POLL_INTERVAL_MS 10u
+#define YGG_SOCKS5_SERVER_POLL_INTERVAL_MS 2u /* was 10ms (T13) */
 
 /* Bind a nonblocking host IPv4 TCP listener. ipv4_host_order uses the usual
  * host-order value (for example 0x7f000001 for 127.0.0.1); port 0 asks the OS

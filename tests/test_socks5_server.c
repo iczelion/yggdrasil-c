@@ -456,16 +456,18 @@ static void exercise_rejection(ygg_event_loop *loop, simulator *sim,
     {
         unsigned i;
         int complete = 0;
+        /* failure replies are 10-byte ATYP=IPv4 (things-go SendReply(nil)) */
         for (i = 0; i < 300u && !complete; i++) {
             if (!run_network_turn(loop, sim, remote, echo, client, 5,
                                   response, sizeof response,
                                   &response_length))
                 break;
-            complete = response_length == sizeof response;
+            complete = response_length == YGG_SOCKS5_REPLY_IPV4_SIZE;
         }
         CHECK(complete, label);
     }
-    CHECK(response[0] == 5 && response[1] == expected_reply,
+    CHECK(response[0] == 5 && response[1] == expected_reply &&
+          response[3] == YGG_SOCKS5_ATYP_IPV4,
           "SOCKS5 server returns expected request rejection");
     test_close_socket(client);
 }
@@ -500,18 +502,19 @@ static void exercise_domain_connect(ygg_event_loop *loop, simulator *sim,
     request[6 + sizeof hostname - 1] = 80;
     CHECK(client_send(client, request, sizeof request),
           "client sends domain-name CONNECT request");
-    for (i = 0; i < 300u && response_length < sizeof response; i++) {
+    for (i = 0; i < 300u && response_length < YGG_SOCKS5_REPLY_IPV4_SIZE;
+         i++) {
         if (!run_network_turn(loop, sim, remote, echo, client, 5,
                               response, sizeof response, &response_length))
             break;
     }
-    CHECK(response_length == sizeof response,
+    CHECK(response_length == YGG_SOCKS5_REPLY_IPV4_SIZE,
           "domain CONNECT receives a SOCKS reply");
-    if (response_length == sizeof response) {
+    if (response_length == YGG_SOCKS5_REPLY_IPV4_SIZE) {
         CHECK(response[0] == 5 &&
               response[1] == YGG_SOCKS5_REP_HOST_UNREACHABLE &&
-              response[3] == YGG_SOCKS5_ATYP_IPV6,
-              "domain is resolved and routed through IPv6 path");
+              response[3] == YGG_SOCKS5_ATYP_IPV4,
+              "domain resolved via host fallback; unroutable here");
     }
     test_close_socket(client);
 }
@@ -641,7 +644,7 @@ static void test_socks5_connect_relay(void)
     exercise_rejection(loop, &sim, &remote, &echo,
                        ygg_socks5_server_port(server),
                        YGG_SOCKS5_CMD_CONNECT, YGG_SOCKS5_ATYP_IPV4,
-                       YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED,
+                       YGG_SOCKS5_REP_HOST_UNREACHABLE,
                        "IPv4 request receives SOCKS reply");
     exercise_domain_connect(loop, &sim, &remote, &echo,
                             ygg_socks5_server_port(server));

@@ -1,5 +1,5 @@
 /* yggstack-c: hostname resolution for the SOCKS5 gateway.
- * Order matches yggstack 1.0.7: built-in <64-hex-pubkey>.pk.ygg names,
+ * Order matches yggstack 1.0.7: built-in *.pk.ygg key names,
  * then — with a configured -nameserver — AAAA queries to it over the
  * project UDP stack, or — without one — the host system resolver (Go's
  * net.Resolver default). Queries run concurrently (no single flight). */
@@ -22,9 +22,10 @@ ygg_dns_result ygg_dns_resolve_ipv6(const char *hostname,
                                     uint8_t address_out[16],
                                     int *os_error_out);
 
-/* Built-in pk.ygg form: "<64-hex-public-key>.pk.ygg" derives the target's
- * Yggdrasil address from the key without any network traffic. Returns 1 on
- * success. */
+/* Built-in pk.ygg form (Go grammar): the rightmost label before the
+ * case-sensitive ".pk.ygg" suffix is hex (any even length), zero-padded
+ * or truncated to a 32-byte key; derives the address without network
+ * traffic. Returns 1 on success. */
 int ygg_dns_parse_pkygg(const char *hostname, uint8_t address_out[16]);
 
 /* Minimal AAAA DNS codec (one question, IN class). */

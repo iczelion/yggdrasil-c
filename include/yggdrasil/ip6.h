@@ -12,6 +12,11 @@
 #define YGG_IP6_NH_TCP  6U
 #define YGG_IP6_NH_UDP 17U
 #define YGG_IP6_NH_ICMP6 58U
+#define YGG_IP6_NH_HBH 0U
+#define YGG_IP6_NH_ROUTING 43U
+#define YGG_IP6_NH_FRAGMENT 44U
+#define YGG_IP6_NH_AH 51U
+#define YGG_IP6_NH_DESTOPTS 60U
 
 typedef enum ygg_ip6_result {
     YGG_IP6_OK = 0,
@@ -21,7 +26,8 @@ typedef enum ygg_ip6_result {
     YGG_IP6_ERR_LENGTH = -4,
     YGG_IP6_ERR_HOP_LIMIT = -5,
     YGG_IP6_ERR_CAPACITY = -6,
-    YGG_IP6_ERR_CHECKSUM = -7
+    YGG_IP6_ERR_CHECKSUM = -7,
+    YGG_IP6_ERR_FRAGMENT = -8
 } ygg_ip6_result;
 
 typedef struct ygg_ip6_view {
@@ -32,7 +38,8 @@ typedef struct ygg_ip6_view {
     uint8_t hop_limit;
     uint8_t source[16];
     uint8_t destination[16];
-    const uint8_t *payload;    /* borrowed from the input packet */
+    const uint8_t *payload;    /* borrowed; first byte past any extension
+                                  * headers (upper-layer segment) */
 } ygg_ip6_view;
 
 typedef struct ygg_udp_view {
@@ -43,7 +50,11 @@ typedef struct ygg_udp_view {
 } ygg_udp_view;
 
 /* Strict base-header parser: requires exactly 40 + payload_length bytes,
- * version 6 and nonzero hop limit. Extension headers are left to callers. */
+ * version 6 and nonzero hop limit. Extension headers (HBH, Routing,
+ * Destination Options, AH) are walked: view->next_header/payload/
+ * payload_length describe the upper layer after the chain. A Fragment
+ * header is rejected with YGG_IP6_ERR_FRAGMENT (no reassembly; the
+ * default 65535-byte ygg MTU does not fragment in practice). */
 ygg_ip6_result ygg_ip6_parse(const uint8_t *packet, size_t packet_length,
                               ygg_ip6_view *out);
 

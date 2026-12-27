@@ -304,8 +304,17 @@ static int queue_socks_reply(socks5_client *client, uint8_t reply_code,
                              const uint8_t address[16], uint16_t port)
 {
     uint8_t reply[YGG_SOCKS5_REPLY_IPV6_SIZE];
-    size_t length = ygg_socks5_build_reply(reply, sizeof reply, reply_code,
-                                           address, port);
+    size_t length;
+    if (address == NULL) {
+        /* Failure replies match things-go's SendReply(nil): ATYP=IPv4
+         * with 0.0.0.0:0, not a zeroed ATYP=IPv6 bound address. */
+        static const uint8_t zero_ipv4[4] = {0, 0, 0, 0};
+        length = ygg_socks5_build_reply_ipv4(reply, sizeof reply,
+                                             reply_code, zero_ipv4, 0);
+    } else {
+        length = ygg_socks5_build_reply(reply, sizeof reply, reply_code,
+                                        address, port);
+    }
     return length != 0 && queue_append(client->stack_to_client,
                                        &client->stack_to_client_length,
                                        reply, length);
@@ -808,7 +817,7 @@ static int server_dns_send(void *context, uint16_t source_port,
                           packet_length) >= 0;
 }
 
-/* YggStack 1.0.7 resolution order: built-in <64-hex>.pk.ygg names, then
+/* YggStack 1.0.7 resolution order: built-in *.pk.ygg key names, then
  * AAAA through the configured -nameserver over the Yggdrasil UDP stack;
  * with no -nameserver, the host system resolver (Go's net.Resolver
  * default when its Dial is unset). Returns 1 with the address filled, 0
@@ -920,9 +929,15 @@ static int client_start_connect(socks5_client *client,
                 return 1;
             }
         } else {
-            if (!queue_socks_reply(client,
-                                   YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED,
-                                   NULL, 0))
+            /* things-go dials IPv4 destinations through the stack
+             * dialer, which fails immediately (REP host-unreachable);
+             * only unknown address types get REP=8 up front. Verified
+             * live against Go yggstack 1.0.8 (TODO T10). */
+            uint8_t reply_code =
+                request->address_type == YGG_SOCKS5_ATYP_IPV4
+                    ? YGG_SOCKS5_REP_HOST_UNREACHABLE
+                    : YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED;
+            if (!queue_socks_reply(client, reply_code, NULL, 0))
                 return 0;
             client_close_after_flush(client);
             return 1;

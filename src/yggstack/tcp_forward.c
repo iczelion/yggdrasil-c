@@ -31,7 +31,7 @@ typedef int fwd_socket;
 #endif
 
 #define FWD_BUFFER_CAPACITY 16384u
-#define FWD_POLL_INTERVAL_MS 10u
+#define FWD_POLL_INTERVAL_MS 2u /* was 10ms: tick quantisation dominated RTT on loopback transfers (T13) */
 #define FWD_LISTEN_BACKLOG 16u
 #define FWD_CONNECT_TIMEOUT_MS 30000u
 #define FWD_CONNECT_RETRY_MS 250u

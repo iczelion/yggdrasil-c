@@ -43,6 +43,7 @@ endif
   YGG_CONFIG_TEST := test_ygg_config.exe
   YGG_SOCKS5_TEST := test_ygg_socks5.exe
   YGG_DNS_TEST := test_ygg_dns.exe
+  YGG_MAPPING_TEST := test_ygg_mapping.exe
   YGG_PEER_HANDSHAKE_TEST := test_ygg_peer_handshake.exe
   YGG_SESSION_CRYPTO_TEST := test_session_crypto.exe
   YGG_ADMIN_TEST := test_ygg_admin.exe
@@ -82,6 +83,7 @@ else
   YGG_CONFIG_TEST := test_ygg_config
   YGG_SOCKS5_TEST := test_ygg_socks5
   YGG_DNS_TEST := test_ygg_dns
+  YGG_MAPPING_TEST := test_ygg_mapping
   YGG_PEER_HANDSHAKE_TEST := test_ygg_peer_handshake
   YGG_SESSION_CRYPTO_TEST := test_session_crypto
   YGG_ADMIN_TEST := test_ygg_admin
@@ -126,7 +128,7 @@ ironwood/libironwood.a:
 ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TEST) $(YGG_WINTUN_TEST) $(YGG_NET_TEST) \
               $(YGG_TCP_TEST) $(YGG_TCP_STACK_TEST) $(YGG_HJSON_TEST) $(YGG_HJSON_CONF_TEST) \
               $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
-              $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) \
+              $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) $(YGG_MAPPING_TEST) \
               $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST) \
               $(YGG_ADMIN_TEST) $(YGG_MULTICAST_TEST) $(YGG_TLS_TEST) \
               $(YGG_PEERING_TEST) $(YGG_LINKPROTO_TEST) $(YGG_PEER_URI_TEST) \
@@ -187,7 +189,7 @@ YGG_STACK_SRC = src/yggstack/yggstack.c src/yggstack/tcp_forward.c \
                 src/yggstack/tcp_wire.c \
                 src/yggstack/tcp_stack.c src/yggstack/event_loop.c \
                 src/yggstack/socks5.c src/yggstack/socks5_server.c \
-                src/yggstack/dns.c
+                src/yggstack/dns.c src/yggstack/mapping.c
 
 $(YGG_STACK_APP): src/yggstack/main.c $(YGG_STACK_SRC) $(YGG_CORE_SRC) \
                   include/yggstack/yggstack.h include/yggstack/tcp_forward.h \
@@ -195,7 +197,8 @@ $(YGG_STACK_APP): src/yggstack/main.c $(YGG_STACK_SRC) $(YGG_CORE_SRC) \
                   include/yggstack/tcp_stack.h \
                   include/yggstack/tcp_wire.h include/yggstack/event_loop.h \
                   include/yggstack/socks5.h include/yggstack/socks5_server.h \
-                  include/yggstack/dns.h include/yggdrasil/node.h \
+                  include/yggstack/dns.h include/yggstack/mapping.h \
+                  include/yggdrasil/node.h \
                   include/yggdrasil/netif.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/yggstack/main.c $(YGG_STACK_SRC) \
 	    $(YGG_CORE_SRC) ironwood/libironwood.a $(LIBS)
@@ -291,6 +294,9 @@ $(YGG_EVENT_LOOP_TEST): tests/test_event_loop.c src/yggstack/event_loop.c \
 
 $(YGG_DNS_TEST): tests/test_dns.c src/yggstack/dns.c src/ygg/addr.c include/yggstack/dns.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_dns.c src/yggstack/dns.c src/ygg/addr.c ironwood/libironwood.a $(LIBS)
+
+$(YGG_MAPPING_TEST): tests/test_mapping.c src/yggstack/mapping.c src/ygg/addr.c include/yggstack/mapping.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_mapping.c src/yggstack/mapping.c src/ygg/addr.c ironwood/libironwood.a $(LIBS)
 
 $(YGG_SOCKS5_SERVER_TEST): tests/test_socks5_server.c src/ygg/addr.c src/ygg/ip6.c \
                                src/ygg/keystore.c src/ygg/netif.c \
@@ -391,6 +397,7 @@ ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_SOCKS5_TEST)
 	./$(YGG_EVENT_LOOP_TEST)
 	./$(YGG_DNS_TEST)
+	./$(YGG_MAPPING_TEST)
 	./$(YGG_SOCKS5_SERVER_TEST)
 	./$(YGG_PEER_HANDSHAKE_TEST)
 	./$(YGG_SESSION_CRYPTO_TEST)
@@ -489,7 +496,7 @@ clean:
 	      test_ygg_config test_ygg_config.exe test_ygg_socks5 test_ygg_socks5.exe \
 	      yggdrasil-c yggdrasil-c.exe yggstack-c yggstack-c.exe \
       yggdrasilctl-c yggdrasilctl-c.exe $(YGG_CTL_TEST) \
-	      test_ygg_event_loop test_ygg_event_loop.exe test_ygg_socks5_server test_ygg_socks5_server.exe test_ygg_dns test_ygg_dns.exe \
+	      test_ygg_event_loop test_ygg_event_loop.exe test_ygg_socks5_server test_ygg_socks5_server.exe test_ygg_dns test_ygg_dns.exe test_ygg_mapping test_ygg_mapping.exe \
 	      test_ygg_peer_handshake test_ygg_peer_handshake.exe \
 	      test_session_crypto test_session_crypto.exe \
 	      test_ygg_admin test_ygg_admin.exe \

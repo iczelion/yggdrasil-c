@@ -98,6 +98,93 @@ static void test_ipv6_header(void)
     CHECK(ygg_ip6_parse(copy, packet_len, &view) == YGG_IP6_ERR_HOP_LIMIT,
           "zero hop limit rejected");
 
+    /* extension-header walk: HBH/Routing/DestOpts/AH are skipped,
+     * Fragment is rejected (no reassembly), truncated chains and
+     * overlong chains fail closed */
+    {
+        static uint8_t big[512];
+        size_t pos;
+        size_t plen;
+        /* helper: lay down a base header with caller-chosen NH */
+        #define EXT_BASE(nh_, plen_) do { \
+            memset(big, 0, sizeof big); \
+            big[0] = 0x60; \
+            big[4] = (uint8_t)(((plen_) >> 8) & 0xffu); \
+            big[5] = (uint8_t)((plen_) & 0xffu); \
+            big[6] = (uint8_t)(nh_); \
+            big[7] = 64; \
+            memcpy(big + 8, src, 16); \
+            memcpy(big + 24, dst, 16); \
+            pos = YGG_IP6_HEADER_SIZE; \
+            plen = (plen_); \
+        } while (0)
+
+        /* single HBH (8 bytes, len=0) then 2 payload bytes */
+        EXT_BASE(YGG_IP6_NH_HBH, 10);
+        big[pos++] = YGG_IP6_NH_UDP; big[pos++] = 0;
+        pos += 6;
+        big[pos++] = 'A'; big[pos++] = 'B';
+        CHECK(ygg_ip6_parse(big, YGG_IP6_HEADER_SIZE + plen, &view)
+              == YGG_IP6_OK, "HBH packet parses");
+        CHECK(view.next_header == YGG_IP6_NH_UDP &&
+              view.payload == big + YGG_IP6_HEADER_SIZE + 8 &&
+              view.payload_length == 2, "HBH walked to upper layer");
+
+        /* DestOpts -> HBH -> ICMP6 chain */
+        EXT_BASE(YGG_IP6_NH_DESTOPTS, 20);
+        big[pos++] = YGG_IP6_NH_HBH; big[pos++] = 0;
+        pos += 6;
+        big[pos++] = YGG_IP6_NH_ICMP6; big[pos++] = 0;
+        pos += 6;
+        pos += 4;
+        CHECK(ygg_ip6_parse(big, YGG_IP6_HEADER_SIZE + plen, &view)
+              == YGG_IP6_OK &&
+              view.next_header == YGG_IP6_NH_ICMP6 &&
+              view.payload_length == 4, "ext chain walked");
+
+        /* AH: length field counts 32-bit words minus 2 */
+        EXT_BASE(YGG_IP6_NH_AH, 10);
+        big[pos++] = YGG_IP6_NH_UDP; big[pos++] = 0;
+        pos += 6;
+        big[pos++] = 'C'; big[pos++] = 'D';
+        CHECK(ygg_ip6_parse(big, YGG_IP6_HEADER_SIZE + plen, &view)
+              == YGG_IP6_OK &&
+              view.next_header == YGG_IP6_NH_UDP &&
+              view.payload_length == 2, "AH walked");
+
+        /* Fragment header: rejected, never reassembled */
+        EXT_BASE(YGG_IP6_NH_FRAGMENT, 10);
+        big[pos++] = YGG_IP6_NH_UDP; big[pos++] = 0;
+        pos += 6;
+        big[pos++] = 'E'; big[pos++] = 'F';
+        CHECK(ygg_ip6_parse(big, YGG_IP6_HEADER_SIZE + plen, &view)
+              == YGG_IP6_ERR_FRAGMENT, "fragment rejected");
+
+        /* HBH claiming more than the packet holds */
+        EXT_BASE(YGG_IP6_NH_HBH, 10);
+        big[pos++] = YGG_IP6_NH_UDP; big[pos++] = 5; /* 48 bytes > 10 */
+        pos += 6;
+        big[pos++] = 'G'; big[pos++] = 'H';
+        CHECK(ygg_ip6_parse(big, YGG_IP6_HEADER_SIZE + plen, &view)
+              == YGG_IP6_ERR_TRUNCATED, "overlong HBH rejected");
+
+        /* 33 chained HBHs exceed the walk cap */
+        EXT_BASE(YGG_IP6_NH_HBH, 33u * 8u + 2u);
+        {
+            int i;
+            for (i = 0; i < 33; i++) {
+                big[pos++] = (uint8_t)(i == 32 ? YGG_IP6_NH_UDP
+                                               : YGG_IP6_NH_HBH);
+                big[pos++] = 0;
+                pos += 6;
+            }
+        }
+        big[pos++] = 'I'; big[pos++] = 'J';
+        CHECK(ygg_ip6_parse(big, YGG_IP6_HEADER_SIZE + plen, &view)
+              == YGG_IP6_ERR_TRUNCATED, "overlong ext chain rejected");
+        #undef EXT_BASE
+    }
+
     rc = ygg_ip6_build(packet, 39, &packet_len, src, dst, 0, 0,
                        YGG_IP6_NH_TCP, 64, NULL, 0);
     CHECK(rc == YGG_IP6_ERR_CAPACITY, "small output buffer rejected");

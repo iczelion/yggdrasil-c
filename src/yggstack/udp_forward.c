@@ -24,7 +24,7 @@ typedef int fwd_socket;
 #define FWD_INVALID_SOCKET (-1)
 #endif
 
-#define UDPFWD_POLL_INTERVAL_MS 10u
+#define UDPFWD_POLL_INTERVAL_MS 2u /* was 10ms (T13) */
 #define UDPFWD_SEGMENT_CAPACITY 65535u
 #define UDPFWD_FLOW_PORT_BASE 41000u
 

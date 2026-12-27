@@ -3,7 +3,10 @@
  * window, cumulative ACKs with go-back-N retransmission, an RFC6298-style RTO
  * estimator, a fixed receive window, and orderly FIN. Simultaneous open is
  * supported. Window scaling / SACK / timestamps are parsed and ignored: we
- * never offer them in our SYN, so peers must not use them either. */
+ * never offer them in our SYN, so peers must not use them either. Inbound
+ * RST is accepted without a sequence-number check: inside the
+ * authenticated ygg mesh a blind-reset attack needs the peer's key, so the
+ * residual risk is accepted (TODO T18). */
 #include "yggstack/tcp_stack.h"
 #include "yggdrasil/addr.h"
 #include "yggstack/tcp_wire.h"

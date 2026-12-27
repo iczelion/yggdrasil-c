@@ -83,8 +83,12 @@ static int receive_adapter(void *context, const ygg_ip6_view *packet,
     }
     if (packet->next_header == YGG_IP6_NH_ICMP6) {
         /* ICMPv6 echo requests to the node's own yggdrasil address are
-         * answered in-process (gVisor netstack behavior port). */
-        if (ygg_icmp6_is_echo_request(packet)) {
+         * answered in-process. The netif also delivers subnet-addressed
+         * packets locally, but gVisor registers only the node address,
+         * so echo to other subnet addresses stays unanswered (T10). */
+        if (ygg_icmp6_is_echo_request(packet) &&
+            memcmp(packet->destination, ygg_netif_address(stack->netif),
+                   YGG_ADDR_SIZE) == 0) {
             size_t capacity = YGG_IP6_HEADER_SIZE + packet->payload_length;
             uint8_t *reply = (uint8_t *)malloc(capacity);
             if (reply != NULL) {

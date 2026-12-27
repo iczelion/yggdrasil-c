@@ -127,12 +127,43 @@ int main(void)
         CHECK(memcmp(address, expected, 16) == 0,
               "pk.ygg derives the key address");
         snprintf(name, sizeof name, "%s.PK.YGG", key_hex);
-        CHECK(ygg_dns_parse_pkygg(name, address) == 1,
-              "pk.ygg suffix case-insensitive");
+        CHECK(ygg_dns_parse_pkygg(name, address) == 0,
+              "pk.ygg suffix is case-sensitive (Go)");
+        snprintf(name, sizeof name, "node.%s.pk.ygg", key_hex);
+        CHECK(ygg_dns_parse_pkygg(name, address) == 1 &&
+              memcmp(address, expected, 16) == 0,
+              "pk.ygg rightmost label wins over prefixes");
+        snprintf(name, sizeof name, "%sFF.pk.ygg", key_hex);
+        CHECK(ygg_dns_parse_pkygg(name, address) == 1 &&
+              memcmp(address, expected, 16) == 0,
+              "overlong hex truncated to 32 bytes (Go copy)");
+        {
+            /* short hex: zero-padded on the right (Go copy into [32]byte) */
+            uint8_t short_key[32];
+            uint8_t short_expected[16];
+            char short_name[64];
+            memset(short_key, 0, sizeof short_key);
+            memcpy(short_key, key, 4);
+            ygg_addr_for_key(short_key, short_expected);
+            snprintf(short_name, sizeof short_name, "%.8s.pk.ygg", key_hex);
+            CHECK(ygg_dns_parse_pkygg(short_name, address) == 1 &&
+                  memcmp(address, short_expected, 16) == 0,
+                  "short hex zero-padded (Go copy)");
+        }
+        {
+            /* empty label: Go hex-decodes "" to the zero key */
+            uint8_t zero_key[32];
+            uint8_t zero_expected[16];
+            memset(zero_key, 0, sizeof zero_key);
+            ygg_addr_for_key(zero_key, zero_expected);
+            CHECK(ygg_dns_parse_pkygg("node..pk.ygg", address) == 1 &&
+                  memcmp(address, zero_expected, 16) == 0,
+                  "empty pk.ygg label yields zero key (Go)");
+        }
         CHECK(ygg_dns_parse_pkygg("d40d4a7153cf288ea28f1865f6cfe951"
                                   "43a478b5c8c9e7cb002a0633d10a53e.pk.ygg",
                                   address) == 0,
-              "63-hex pk.ygg rejected");
+              "63-hex (odd) pk.ygg rejected");
         CHECK(ygg_dns_parse_pkygg("d40d4a7153cf288ea28f1865f6cfe951"
                                   "43a478b5c8c9e7cb002a0633d10a53ZZ.pk.ygg",
                                   address) == 0,

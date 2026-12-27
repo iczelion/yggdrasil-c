@@ -46,12 +46,45 @@ ygg_ip6_result ygg_ip6_parse(const uint8_t *packet, size_t packet_length,
                  (uint32_t)packet[3];
     out->traffic_class = (uint8_t)((first_word >> 20) & 0xffu);
     out->flow_label = first_word & 0x000fffffu;
-    out->payload_length = payload_length;
-    out->next_header = packet[6];
     out->hop_limit = packet[7];
     memcpy(out->source, packet + 8, 16);
     memcpy(out->destination, packet + 24, 16);
-    out->payload = packet + YGG_IP6_HEADER_SIZE;
+    {
+        /* Walk extension headers so payload/next_header/payload_length
+         * describe the upper layer. Each step advances at least 8 bytes
+         * inside the bounded packet; the hop cap is belt-and-braces. */
+        const uint8_t *cursor = packet + YGG_IP6_HEADER_SIZE;
+        size_t remaining = payload_length;
+        uint8_t next_header = packet[6];
+        int hops = 0;
+        while (next_header == YGG_IP6_NH_HBH ||
+               next_header == YGG_IP6_NH_ROUTING ||
+               next_header == YGG_IP6_NH_FRAGMENT ||
+               next_header == YGG_IP6_NH_AH ||
+               next_header == YGG_IP6_NH_DESTOPTS) {
+            size_t advance;
+            if (next_header == YGG_IP6_NH_FRAGMENT) {
+                if (remaining < 8u)
+                    return YGG_IP6_ERR_TRUNCATED;
+                return YGG_IP6_ERR_FRAGMENT; /* no reassembly */
+            }
+            if (remaining < 2u || hops >= 32)
+                return YGG_IP6_ERR_TRUNCATED;
+            if (next_header == YGG_IP6_NH_AH)
+                advance = ((size_t)cursor[1] + 2u) * 4u;
+            else
+                advance = ((size_t)cursor[1] + 1u) * 8u;
+            if (advance > remaining)
+                return YGG_IP6_ERR_TRUNCATED;
+            next_header = cursor[0];
+            cursor += advance;
+            remaining -= advance;
+            hops++;
+        }
+        out->next_header = next_header;
+        out->payload = cursor;
+        out->payload_length = (uint16_t)remaining;
+    }
     return YGG_IP6_OK;
 }
 
