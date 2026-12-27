@@ -7,6 +7,8 @@
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_platform.h"
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -81,6 +83,8 @@ typedef struct socks5_client {
     socks5_udp_flow udp_flows[SOCKS_UDP_MAX_FLOWS];
     ygg_socks5_session *protocol;
     ygg_tcp_conn *tcp;
+    uint8_t connect_destination[16];
+    uint16_t connect_port;
     client_phase phase;
     char resolve_domain[256];
     uint16_t resolve_port;
@@ -113,6 +117,8 @@ struct ygg_socks5_server {
     uint8_t nameserver_addr[16];
     uint16_t nameserver_port;
     ygg_dns_resolver *resolver;
+    ygg_socks5_log_fn log_fn;
+    void *log_ctx;
     socks_socket listener;
     ygg_event_id listener_watch_id;
     ygg_event_id timer_id;
@@ -124,6 +130,254 @@ struct ygg_socks5_server {
 
 static int resolve_target(ygg_socks5_server *server, const char *hostname,
                           uint8_t destination[16], int *pending_out);
+
+/* ---- things-go debug-log parity (TODO T21) ---- */
+
+static void socks_logf(ygg_socks5_server *server, const char *format, ...)
+{
+    char message[768];
+    va_list arguments;
+    if (server == NULL || server->log_fn == NULL)
+        return;
+    va_start(arguments, format);
+    (void)vsnprintf(message, sizeof message, format, arguments);
+    va_end(arguments);
+    server->log_fn(server->log_ctx, message);
+}
+
+void ygg_socks5_server_set_logger(ygg_socks5_server *server,
+                                  ygg_socks5_log_fn fn, void *context)
+{
+    if (server == NULL)
+        return;
+    server->log_fn = fn;
+    server->log_ctx = context;
+}
+
+static void format_ipv4_go(const uint8_t address[4], char output[16])
+{
+    (void)snprintf(output, 16, "%u.%u.%u.%u", (unsigned)address[0],
+                   (unsigned)address[1], (unsigned)address[2],
+                   (unsigned)address[3]);
+}
+
+/* Go net.IP.String(): an IPv4-in-IPv6 address prints dotted. */
+static void format_ip_go(const uint8_t address[16], char output[46])
+{
+    static const uint8_t mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                              0xff, 0xff};
+    if (memcmp(address, mapped_prefix, sizeof mapped_prefix) == 0) {
+        format_ipv4_go(address + 12, output);
+        return;
+    }
+    ygg_addr_format(address, output);
+}
+
+/* Go net.JoinHostPort(ip, port) spelling. */
+static void format_hostport_go(const uint8_t address[16], uint16_t port,
+                               char *output, size_t capacity)
+{
+    char ip[46];
+    format_ip_go(address, ip);
+    if (strchr(ip, ':') != NULL)
+        (void)snprintf(output, capacity, "[%s]:%u", ip, (unsigned)port);
+    else
+        (void)snprintf(output, capacity, "%s:%u", ip, (unsigned)port);
+}
+
+static int socks_is_hex(unsigned char value)
+{
+    return (value >= '0' && value <= '9') ||
+           (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F');
+}
+
+/* Go %#U invalid-byte report for one byte: "U+007A 'z'" with the
+ * quoted rune only when strconv.IsPrint agrees. */
+static void format_hex_invalid_byte(char *output, size_t capacity,
+                                    unsigned char byte)
+{
+    char base[72];
+    char quoted[8];
+    quoted[0] = '\0';
+    if (byte >= 0x20 && byte < 0x7f) {
+        if (byte == '\'')
+            (void)snprintf(quoted, sizeof quoted, " '\\''");
+        else if (byte == '\\')
+            (void)snprintf(quoted, sizeof quoted, " '\\\\'");
+        else
+            (void)snprintf(quoted, sizeof quoted, " '%c'", byte);
+    } else if (byte >= 0xa1 && byte != 0xad) {
+        /* Latin-1 printable rune as UTF-8. */
+        (void)snprintf(quoted, sizeof quoted, " '%c%c'",
+                       (unsigned)(0xc0u | (byte >> 6)),
+                       (unsigned)(0x80u | (byte & 0x3fu)));
+    }
+    (void)snprintf(base, sizeof base,
+                   "hex.DecodeString: encoding/hex: invalid byte: U+%04X",
+                   (unsigned)byte);
+    (void)snprintf(output, capacity, "%s%s", base, quoted);
+}
+
+/* Replicates the error half of Go hex.DecodeString on the last
+ * dot-token of a <token>.pk.ygg name (types.NameResolver): pairs are
+ * validated left to right and an invalid byte wins over the
+ * odd-length check. Returns 1 and fills output on error. */
+static int format_pkygg_hex_error(const char *domain, char *output,
+                                  size_t capacity)
+{
+    size_t length = strlen(domain);
+    size_t token_start = 0;
+    size_t token_length;
+    size_t i;
+    if (length < 7 || strcmp(domain + length - 7, ".pk.ygg") != 0)
+        return 0;
+    token_length = length - 7;
+    for (i = token_length; i > 0; i--) {
+        if (domain[i - 1] == '.') {
+            token_start = i;
+            token_length -= i;
+            break;
+        }
+    }
+    for (i = 0; i < token_length; i += 2) {
+        unsigned char first = (unsigned char)domain[token_start + i];
+        unsigned char second;
+        if (!socks_is_hex(first)) {
+            format_hex_invalid_byte(output, capacity, first);
+            return 1;
+        }
+        if (i + 1 >= token_length) {
+            (void)snprintf(output, capacity,
+                           "hex.DecodeString: encoding/hex: odd length "
+                           "hex string");
+            return 1;
+        }
+        second = (unsigned char)domain[token_start + i + 1];
+        if (!socks_is_hex(second)) {
+            format_hex_invalid_byte(output, capacity, second);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Minimal Go %q for a domain string (byte-wise; valid UTF-8 printable
+ * multibyte runes are escaped here, unlike Go). */
+static void go_quote_name(const char *name, char *output, size_t capacity)
+{
+    static const char hexdigits[] = "0123456789abcdef";
+    size_t pos = 0;
+    const unsigned char *p = (const unsigned char *)name;
+#define SOCKS_APPEND(ch)                                                       \
+    do {                                                                       \
+        if (pos + 1 < capacity)                                                \
+            output[pos] = (char)(ch);                                          \
+        pos++;                                                                 \
+    } while (0)
+    if (capacity == 0)
+        return;
+    SOCKS_APPEND('"');
+    while (*p != '\0') {
+        unsigned char c = *p++;
+        if (c == '"' || c == '\\') {
+            SOCKS_APPEND('\\');
+            SOCKS_APPEND(c);
+        } else if (c >= 0x20 && c < 0x7f) {
+            SOCKS_APPEND(c);
+        } else {
+            SOCKS_APPEND('\\');
+            SOCKS_APPEND('x');
+            SOCKS_APPEND(hexdigits[c >> 4]);
+            SOCKS_APPEND(hexdigits[c & 15u]);
+        }
+    }
+    SOCKS_APPEND('"');
+    output[pos < capacity ? pos : capacity - 1] = '\0';
+#undef SOCKS_APPEND
+}
+
+/* The DNS server Go's resolver names in its error strings: the first
+ * nameserver in /etc/resolv.conf with port 53. */
+static void resolv_conf_server(char *output, size_t capacity)
+{
+    (void)snprintf(output, capacity, "127.0.0.1:53");
+#ifndef _WIN32
+    {
+        FILE *file = fopen("/etc/resolv.conf", "r");
+        if (file != NULL) {
+            char line[256];
+            while (fgets(line, sizeof line, file) != NULL) {
+                char *p = line;
+                char token[64];
+                size_t token_length;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                if (strncmp(p, "nameserver", 10) != 0)
+                    continue;
+                p += 10;
+                if (*p != ' ' && *p != '\t')
+                    continue;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                token_length = 0;
+                while (p[token_length] != '\0' && p[token_length] != ' ' &&
+                       p[token_length] != '\t' && p[token_length] != '\n' &&
+                       p[token_length] != '\r' && p[token_length] != '#' &&
+                       p[token_length] != ';' &&
+                       token_length < sizeof token - 1) {
+                    token[token_length] = p[token_length];
+                    token_length++;
+                }
+                if (token_length == 0)
+                    continue;
+                token[token_length] = '\0';
+                if (strchr(token, ':') != NULL)
+                    (void)snprintf(output, capacity, "[%s]:53", token);
+                else
+                    (void)snprintf(output, capacity, "%s:53", token);
+                break;
+            }
+            fclose(file);
+        }
+    }
+#endif
+}
+
+/* The inner error of things-go's "failed to resolve destination":
+ * exact for .pk.ygg hex errors; for ordinary names the Go resolver's
+ * no-such-host form (timeout spellings remain environment-specific
+ * and are accepted as divergent, TODO T21). */
+static void log_resolve_failure(ygg_socks5_server *server,
+                                const char *domain)
+{
+    char inner[160];
+    char quoted[512];
+    char dns_server[96];
+    char message[768];
+    if (format_pkygg_hex_error(domain, inner, sizeof inner)) {
+        (void)snprintf(message, sizeof message, "%s", inner);
+    } else {
+        go_quote_name(domain, quoted, sizeof quoted);
+        resolv_conf_server(dns_server, sizeof dns_server);
+        (void)snprintf(message, sizeof message,
+                       "failed to lookup %s: lookup %s on %s: no such host",
+                       quoted, domain, dns_server);
+    }
+    socks_logf(server, "server: failed to resolve destination[%s], %s",
+               domain, message);
+}
+
+/* gonet dial error spellings things-go logs verbatim ("connect tcp
+ * <addr>: <text>"); only the refused and timeout forms occur. */
+static const char *connect_error_text(ygg_tcp_stack_result result)
+{
+    if (result == YGG_TCP_STACK_ERR_RESET ||
+        result == YGG_TCP_STACK_ERR_ARGUMENT)
+        return "connection was refused";
+    if (result == YGG_TCP_STACK_ERR_TIMEOUT)
+        return "operation timed out";
+    return "operation timed out";
+}
 
 static int socket_last_error(void)
 {
@@ -577,7 +831,20 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
         destination_port = read_u16be(data + 5 + domain_length);
         header_length = domain_length + 7;
     } else {
-        return 0; /* The project network stack is IPv6-only. */
+        /* The project network stack is IPv6-only. things-go parses
+         * IPv4 datagrams and fails the per-flow dial, logging the
+         * gonet error (no "server: " prefix on this path). */
+        if (address_type == YGG_SOCKS5_ATYP_IPV4 && length >= 10) {
+            char dotted[16];
+            uint16_t ipv4_port = read_u16be(data + 8);
+            format_ipv4_go(data + 4, dotted);
+            socks_logf(client->server,
+                       "connect to { %s %u 1} failed, gonet.DialUDP: "
+                       "connect udp %s:%u: unknown protocol",
+                       dotted, (unsigned)ipv4_port, dotted,
+                       (unsigned)ipv4_port);
+        }
+        return 0;
     }
     payload = data + header_length;
     payload_length = length - header_length;
@@ -682,6 +949,8 @@ static int client_start_udp_associate(socks5_client *client,
         /* The Go library derives the UDP bind address from the TCP
          * listener's local address; a UNIX listener has none, so it
          * replies with server failure. Mirror that. */
+        socks_logf(client->server,
+                   "server: local address is not TCP: *net.UnixAddr");
         return client_udp_association_failure(
             client, YGG_SOCKS5_REP_GENERAL_FAILURE);
     }
@@ -698,6 +967,8 @@ static int client_start_udp_associate(socks5_client *client,
     uint8_t bound_ipv4[4];
     uint8_t bound6[16];
     uint16_t bound6_port = 0;
+    uint8_t resolved_destination[16];
+    int have_resolved = 0;
     int queued = 0;
 
     if (request->address_type == YGG_SOCKS5_ATYP_DOMAIN &&
@@ -723,9 +994,13 @@ static int client_start_udp_associate(socks5_client *client,
                 client->phase = CLIENT_RESOLVING;
                 return 1;
             }
+            log_resolve_failure(client->server, request->domain);
             return client_udp_association_failure(
                 client, YGG_SOCKS5_REP_HOST_UNREACHABLE);
         }
+        memcpy(resolved_destination, destination,
+               sizeof resolved_destination);
+        have_resolved = 1;
     }
     if (request->address_type == YGG_SOCKS5_ATYP_IPV4 &&
         (request->address[0] != 0 || request->address[1] != 0 ||
@@ -865,6 +1140,43 @@ static int client_start_udp_associate(socks5_client *client,
     client->udp_expected_client_port = request->port;
     client->udp_associated = 1;
     client->phase = CLIENT_UDP_RELAY;
+    {
+        /* things-go logs the requested destination (post-resolution
+         * AddrSpec.String()) and the UDP listener address. */
+        char wanted[80];
+        char listen_text[64];
+        if (request->address_type == YGG_SOCKS5_ATYP_IPV4) {
+            char dotted[16];
+            format_ipv4_go(request->address, dotted);
+            (void)snprintf(wanted, sizeof wanted, "%s:%u", dotted,
+                           (unsigned)request->port);
+        } else if (request->address_type == YGG_SOCKS5_ATYP_DOMAIN &&
+                   request->domain_length == 0) {
+            (void)snprintf(wanted, sizeof wanted, ":%u",
+                           (unsigned)request->port);
+        } else if (have_resolved) {
+            format_hostport_go(resolved_destination, request->port, wanted,
+                               sizeof wanted);
+        } else if (request->address_type == YGG_SOCKS5_ATYP_IPV6) {
+            format_hostport_go(request->address, request->port, wanted,
+                               sizeof wanted);
+        } else {
+            (void)snprintf(wanted, sizeof wanted, "%s:%u", request->domain,
+                           (unsigned)request->port);
+        }
+        if (client->peer_is_v6) {
+            format_hostport_go(bound6, client->udp_local_port, listen_text,
+                               sizeof listen_text);
+        } else {
+            char dotted[16];
+            format_ipv4_go(bound_ipv4, dotted);
+            (void)snprintf(listen_text, sizeof listen_text, "%s:%u", dotted,
+                           (unsigned)client->udp_local_port);
+        }
+        socks_logf(client->server,
+                   "client want to used addr %s, listen addr: %s", wanted,
+                   listen_text);
+    }
     if (client->peer_is_v6)
         queued = queue_socks_reply(client, YGG_SOCKS5_REP_SUCCEEDED,
                                    bound6, client->udp_local_port);
@@ -989,6 +1301,16 @@ static void client_fail_connect(socks5_client *client,
                                 uint64_t now_ms)
 {
     uint8_t reply_code = map_connect_error(reason);
+    {
+        char destination_text[64];
+        format_hostport_go(client->connect_destination,
+                           client->connect_port, destination_text,
+                           sizeof destination_text);
+        socks_logf(client->server,
+                   "server: connect to %s failed, connect tcp %s: %s",
+                   destination_text, destination_text,
+                   connect_error_text(reason));
+    }
     if (client->tcp != NULL) {
         ygg_tcp_conn_state state = ygg_tcp_conn_get_state(client->tcp);
         if (state == YGG_TCP_STATE_CLOSED || state == YGG_TCP_STATE_FAILED) {
@@ -1092,6 +1414,9 @@ static int client_begin_tcp_connect(socks5_client *client,
 {
     ygg_tcp_stack_result result;
     ygg_tcp_conn *connection = NULL;
+    memcpy(client->connect_destination, destination,
+           sizeof client->connect_destination);
+    client->connect_port = port;
     result = ygg_tcp_connect(client->server->stack, destination,
                              port, 0, now_ms, &connection);
     if (connection != NULL)
@@ -1115,6 +1440,11 @@ static int client_start_connect(socks5_client *client,
     if (request->command == YGG_SOCKS5_CMD_UDP_ASSOCIATE)
         return client_start_udp_associate(client, request);
     if (request->command != YGG_SOCKS5_CMD_CONNECT) {
+        /* BIND also lands here (REP command-not-supported, silently);
+         * any other unknown command is logged by things-go. */
+        if (request->command != YGG_SOCKS5_CMD_BIND)
+            socks_logf(client->server, "server: unrecognized command[%u]",
+                       (unsigned)request->command);
         if (!queue_socks_reply(client,
                                YGG_SOCKS5_REP_COMMAND_NOT_SUPPORTED,
                                NULL, 0))
@@ -1153,6 +1483,7 @@ static int client_start_connect(socks5_client *client,
                                        YGG_SOCKS5_REP_HOST_UNREACHABLE,
                                        NULL, 0))
                     return 0;
+                log_resolve_failure(client->server, request->domain);
                 client_close_after_flush(client);
                 return 1;
             }
@@ -1167,6 +1498,15 @@ static int client_start_connect(socks5_client *client,
                     : YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED;
             if (!queue_socks_reply(client, reply_code, NULL, 0))
                 return 0;
+            if (request->address_type == YGG_SOCKS5_ATYP_IPV4) {
+                char dotted[16];
+                format_ipv4_go(request->address, dotted);
+                socks_logf(client->server,
+                           "server: connect to %s:%u failed, connect tcp "
+                           "%s:%u: unknown protocol",
+                           dotted, (unsigned)request->port, dotted,
+                           (unsigned)request->port);
+            }
             client_close_after_flush(client);
             return 1;
         }
@@ -1192,16 +1532,33 @@ static void client_parse_protocol(socks5_client *client,
         if (result == YGG_SOCKS5_METHOD_REPLY_READY ||
             result == YGG_SOCKS5_METHOD_REJECTED) {
             uint8_t method_reply[2];
-            if (!ygg_socks5_take_method_reply(client->protocol, method_reply) ||
-                !queue_append(client->stack_to_client,
-                              &client->stack_to_client_length,
-                              method_reply, sizeof method_reply)) {
-                client_begin_drain(client, now_ms);
-                return;
-            }
+            const char *error_text =
+                ygg_socks5_session_error_text(client->protocol);
+            int have_reply = ygg_socks5_take_method_reply(client->protocol,
+                                                          method_reply) &&
+                             queue_append(client->stack_to_client,
+                                          &client->stack_to_client_length,
+                                          method_reply,
+                                          sizeof method_reply);
             if (result == YGG_SOCKS5_METHOD_REJECTED) {
+                /* Version failures carry their things-go text; the
+                 * no-acceptable-method failure is the auth wrap. */
+                if (error_text[0] != '\0')
+                    socks_logf(client->server, "server: %s", error_text);
+                else
+                    socks_logf(client->server,
+                               "server: failed to authenticate: no "
+                               "supported authentication mechanism");
+                if (!have_reply) {
+                    client_begin_drain(client, now_ms);
+                    return;
+                }
                 client_close_after_flush(client);
                 break;
+            }
+            if (!have_reply) {
+                client_begin_drain(client, now_ms);
+                return;
             }
             continue;
         }
@@ -1225,10 +1582,14 @@ static void client_parse_protocol(socks5_client *client,
         }
         if (result == YGG_SOCKS5_PROTOCOL_REJECTED) {
             uint8_t reply_code = ygg_socks5_rejection_code(client->protocol);
+            const char *error_text =
+                ygg_socks5_session_error_text(client->protocol);
             if (!queue_socks_reply(client, reply_code, NULL, 0)) {
                 client_begin_drain(client, now_ms);
                 return;
             }
+            if (error_text[0] != '\0')
+                socks_logf(client->server, "server: %s", error_text);
             client_close_after_flush(client);
             return;
         }
@@ -1276,6 +1637,12 @@ static int client_read_host(socks5_client *client, uint64_t now_ms)
         return 0;
     if (received == 0) {
         client->host_eof = 1;
+        if (client->phase == CLIENT_PROTOCOL) {
+            char eof_text[192];
+            if (ygg_socks5_session_eof_text(client->protocol, eof_text,
+                                            sizeof eof_text))
+                socks_logf(client->server, "server: %s", eof_text);
+        }
         if (client->phase == CLIENT_PROTOCOL ||
             client->phase == CLIENT_UDP_RELAY) {
             client_begin_drain(client, now_ms);
@@ -1431,6 +1798,7 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
                 client_begin_drain(client, now_ms);
                 return;
             }
+            log_resolve_failure(client->server, client->resolve_domain);
             client_close_after_flush(client);
         }
         return;

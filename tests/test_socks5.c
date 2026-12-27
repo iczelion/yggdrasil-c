@@ -331,6 +331,155 @@ static void test_rejections_and_reply_builder(void)
           "null reply buffer rejected");
 }
 
+
+/* things-go debug-log texts (TODO T21): terminal parse failures carry
+ * their exact Serve-loop error strings; EOF errors are staged exactly
+ * like statute's ReadAtLeast/ReadFull sequence. */
+static void check_eof_after(const uint8_t *input, size_t length,
+                            int complete_greeting, const char *expected,
+                            const char *label)
+{
+    static const uint8_t greeting[] = {5, 1, YGG_SOCKS5_METHOD_NO_AUTH};
+    char text[192];
+    ygg_socks5_session *session = ygg_socks5_session_create();
+    size_t consumed = 0;
+    CHECK(session != NULL, "eof-text session allocated");
+    if (session == NULL)
+        return;
+    if (complete_greeting) {
+        uint8_t reply[2];
+        CHECK(ygg_socks5_feed(session, greeting, sizeof greeting,
+                              &consumed) == YGG_SOCKS5_METHOD_REPLY_READY,
+              "eof-text greeting accepted");
+        CHECK(ygg_socks5_take_method_reply(session, reply),
+              "eof-text greeting reply taken");
+    }
+    if (length != 0) {
+        ygg_socks5_result result =
+            ygg_socks5_feed(session, input, length, &consumed);
+        CHECK(result == YGG_SOCKS5_NEED_MORE,
+              "eof-text input stays incomplete");
+    }
+    CHECK(ygg_socks5_session_eof_text(session, text, sizeof text) == 1,
+          "eof text produced");
+    CHECK(strcmp(text, expected) == 0, label);
+    ygg_socks5_session_destroy(session);
+}
+
+static void test_error_and_eof_texts(void)
+{
+    static const uint8_t v_only[] = {5};
+    static const uint8_t v_nmethods[] = {5, 2};
+    static const uint8_t v_partial_methods[] = {5, 2, 7};
+    static const uint8_t bad_greeting[] = {4, 1, 0};
+    static const uint8_t r_one[] = {5};
+    static const uint8_t r_badver_eof[] = {4, 1};
+    static const uint8_t r_badver_full[] = {4, 1, 0, 1};
+    static const uint8_t r_hdr1[] = {5, 1};
+    static const uint8_t r_hdr_partial[] = {5, 1, 0};
+    static const uint8_t r_hdr[] = {5, 1, 0, 1};
+    static const uint8_t r_addr_partial[] = {5, 1, 0, 1, 127};
+    static const uint8_t r_bad_atyp[] = {5, 1, 0, 9};
+    static const uint8_t r_dom_len[] = {5, 1, 0, 3, 4};
+    static const uint8_t r_dom_partial[] = {5, 1, 0, 3, 4, 'a'};
+    static const char pre[] = "failed to read destination address, ";
+    ygg_socks5_session *session;
+    size_t consumed = 0;
+    char text[192];
+
+    check_eof_after(NULL, 0, 0, "EOF", "greeting 0 bytes EOF");
+    check_eof_after(v_only, sizeof v_only, 0, "EOF",
+                    "greeting VER only EOF");
+    check_eof_after(v_nmethods, sizeof v_nmethods, 0, "EOF",
+                    "greeting no methods EOF");
+    check_eof_after(v_partial_methods, sizeof v_partial_methods, 0,
+                    "unexpected EOF", "greeting partial methods");
+    check_eof_after(NULL, 0, 1,
+                    "failed to read destination address, failed to get "
+                    "request version and command, EOF",
+                    "request 0 bytes");
+    check_eof_after(r_one, sizeof r_one, 1,
+                    "failed to read destination address, failed to get "
+                    "request version and command, unexpected EOF",
+                    "request 1 byte");
+    check_eof_after(r_badver_eof, sizeof r_badver_eof, 1,
+                    "failed to read destination address, unrecognized "
+                    "SOCKS version[4]",
+                    "request bad version at 2 bytes");
+    check_eof_after(r_hdr1, sizeof r_hdr1, 1,
+                    "failed to read destination address, failed to get "
+                    "request RSV and address type, EOF",
+                    "request header half");
+    check_eof_after(r_hdr_partial, sizeof r_hdr_partial, 1,
+                    "failed to read destination address, failed to get "
+                    "request RSV and address type, unexpected EOF",
+                    "request header 3 bytes");
+    check_eof_after(r_hdr, sizeof r_hdr, 1,
+                    "failed to read destination address, failed to get "
+                    "request, EOF",
+                    "request no address bytes");
+    check_eof_after(r_addr_partial, sizeof r_addr_partial, 1,
+                    "failed to read destination address, failed to get "
+                    "request, unexpected EOF",
+                    "request partial IPv4 address");
+    check_eof_after(r_dom_len, sizeof r_dom_len, 1,
+                    "failed to read destination address, failed to get "
+                    "request, EOF",
+                    "request domain length only");
+    check_eof_after(r_dom_partial, sizeof r_dom_partial, 1,
+                    "failed to read destination address, failed to get "
+                    "request, unexpected EOF",
+                    "request partial domain");
+
+    session = ygg_socks5_session_create();
+    CHECK(session != NULL, "error-text session allocated");
+    if (session == NULL)
+        return;
+    CHECK(ygg_socks5_session_eof_text(session, text, sizeof text) == 1 &&
+              strcmp(text, "EOF") == 0,
+          "fresh session eof text");
+    CHECK(strcmp(ygg_socks5_session_error_text(session), "") == 0,
+          "fresh session has no terminal error text");
+    CHECK(ygg_socks5_feed(session, bad_greeting, sizeof bad_greeting,
+                          &consumed) == YGG_SOCKS5_METHOD_REJECTED,
+          "bad greeting version rejected");
+    CHECK(strcmp(ygg_socks5_session_error_text(session),
+                 "not support version") == 0,
+          "bad greeting version text");
+    CHECK(ygg_socks5_session_eof_text(session, text, sizeof text) == 0,
+          "terminal session has no eof text");
+    ygg_socks5_session_destroy(session);
+
+    session = begin_noauth();
+    CHECK(session != NULL, "error-text noauth session");
+    if (session == NULL)
+        return;
+    CHECK(strcmp(ygg_socks5_session_error_text(session), "") == 0,
+          "noauth session has no terminal error text");
+    CHECK(ygg_socks5_feed(session, r_badver_full, sizeof r_badver_full,
+                          &consumed) == YGG_SOCKS5_METHOD_REJECTED,
+          "bad request version rejected");
+    CHECK(strcmp(ygg_socks5_session_error_text(session),
+                 "failed to read destination address, unrecognized "
+                 "SOCKS version[4]") == 0,
+          "bad request version text");
+    ygg_socks5_session_destroy(session);
+
+    session = begin_noauth();
+    CHECK(session != NULL, "error-text atyp session");
+    if (session == NULL)
+        return;
+    (void)pre;
+    CHECK(ygg_socks5_feed(session, r_bad_atyp, sizeof r_bad_atyp,
+                          &consumed) == YGG_SOCKS5_PROTOCOL_REJECTED,
+          "bad address type rejected");
+    CHECK(strcmp(ygg_socks5_session_error_text(session),
+                 "failed to read destination address, unrecognized "
+                 "address type") == 0,
+          "bad address type text");
+    ygg_socks5_session_destroy(session);
+}
+
 int main(void)
 {
     size_t consumed = 99;
@@ -344,6 +493,7 @@ int main(void)
     test_domain_and_ipv4_requests();
     test_maximum_domain_length();
     test_rejections_and_reply_builder();
+    test_error_and_eof_texts();
     printf("socks5_checks=%d socks5_fails=%d\n", checks, fails);
     return fails != 0;
 }

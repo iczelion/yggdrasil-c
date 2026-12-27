@@ -1,6 +1,7 @@
 /* Incremental RFC 1928 SOCKS5 greeting and request parser. */
 #include "yggstack/socks5.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -22,6 +23,7 @@ struct ygg_socks5_session {
     uint8_t method_reply[2];
     int method_reply_pending;
     uint8_t rejection_code;
+    char error_text[128];
     ygg_socks5_request request;
 };
 
@@ -50,6 +52,11 @@ static ygg_socks5_result reject_request(ygg_socks5_session *session,
 {
     session->phase = SOCKS5_PHASE_REJECTED;
     session->rejection_code = reply_code;
+    /* Only caller is the unrecognized-address-type branch; the text is
+     * the things-go wrapped ParseRequest error (TODO T21). */
+    (void)snprintf(session->error_text, sizeof session->error_text,
+                   "failed to read destination address, unrecognized "
+                   "address type");
     return YGG_SOCKS5_PROTOCOL_REJECTED;
 }
 
@@ -102,8 +109,13 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
 
             if (session->buffer[0] != 5u) {
                 /* things-go closes silently on a bad greeting version
-                 * (no method reply at all); verified live (T20). */
+                 * (no method reply at all); verified live (T20). The
+                 * version check happens after the full greeting parse,
+                 * so EOF before that logs EOF instead (T21). */
                 session->method_reply_pending = 0;
+                (void)snprintf(session->error_text,
+                               sizeof session->error_text,
+                               "not support version");
                 session->phase = SOCKS5_PHASE_METHOD_FAILED;
                 *consumed = input_position;
                 return YGG_SOCKS5_METHOD_REJECTED;
@@ -154,6 +166,11 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
                     /* things-go ParseRequest fails on a bad version and
                      * the server closes silently (no reply). */
                     session->method_reply_pending = 0;
+                    (void)snprintf(session->error_text,
+                                   sizeof session->error_text,
+                                   "failed to read destination address, "
+                                   "unrecognized SOCKS version[%u]",
+                                   (unsigned)session->buffer[0]);
                     session->phase = SOCKS5_PHASE_METHOD_FAILED;
                     *consumed = input_position;
                     return YGG_SOCKS5_METHOD_REJECTED;
@@ -249,6 +266,72 @@ ygg_socks5_result ygg_socks5_get_request(const ygg_socks5_session *session,
 uint8_t ygg_socks5_rejection_code(const ygg_socks5_session *session)
 {
     return session == NULL ? 0u : session->rejection_code;
+}
+
+const char *ygg_socks5_session_error_text(const ygg_socks5_session *session)
+{
+    return session == NULL ? "" : session->error_text;
+}
+
+int ygg_socks5_session_eof_text(const ygg_socks5_session *session,
+                                char *output, size_t capacity)
+{
+    static const char request_prefix[] =
+        "failed to read destination address, ";
+    if (session == NULL || output == NULL || capacity == 0)
+        return 0;
+    if (session->phase == SOCKS5_PHASE_GREETING) {
+        /* statute.ParseMethodRequest: single-byte Reads for VER and
+         * NMETHODS, then io.ReadAtLeast for the methods. A bare Read
+         * or a zero-byte ReadAtLeast surfaces io.EOF; a partial
+         * methods read surfaces io.ErrUnexpectedEOF. Errors are
+         * returned unwrapped by things-go's ServeConn. */
+        (void)snprintf(output, capacity, "%s",
+                       session->buffered <= 2u ? "EOF" : "unexpected EOF");
+        return 1;
+    }
+    if (session->phase != SOCKS5_PHASE_REQUEST)
+        return 0;
+    /* statute.ParseRequest: io.ReadFull(2) version+command (version
+     * checked right after), io.ReadFull(2) RSV+ATYP, then the address
+     * read(s). Buffered counts mirror ReadFull byte counts. */
+    if (session->buffered >= 2u && session->buffer[0] != 5u) {
+        (void)snprintf(output, capacity,
+                       "%sunrecognized SOCKS version[%u]", request_prefix,
+                       (unsigned)session->buffer[0]);
+    } else if (session->buffered == 0u) {
+        (void)snprintf(output, capacity,
+                       "%sfailed to get request version and command, EOF",
+                       request_prefix);
+    } else if (session->buffered == 1u) {
+        (void)snprintf(
+            output, capacity,
+            "%sfailed to get request version and command, unexpected EOF",
+            request_prefix);
+    } else if (session->buffered == 2u) {
+        (void)snprintf(output, capacity,
+                       "%sfailed to get request RSV and address type, EOF",
+                       request_prefix);
+    } else if (session->buffered == 3u) {
+        (void)snprintf(output, capacity,
+                       "%sfailed to get request RSV and address type, "
+                       "unexpected EOF",
+                       request_prefix);
+    } else {
+        /* Address stage: IPv4/IPv6 are a single ReadFull(addr+port);
+         * a domain is ReadFull(1) for the length then
+         * ReadFull(length+2). Zero bytes in the current read is EOF,
+         * a partial read is unexpected EOF. */
+        int partial;
+        if (session->buffer[3] == YGG_SOCKS5_ATYP_DOMAIN)
+            partial = session->buffered > 5u;
+        else
+            partial = session->buffered > 4u;
+        (void)snprintf(output, capacity, "%sfailed to get request, %s",
+                       request_prefix,
+                       partial ? "unexpected EOF" : "EOF");
+    }
+    return 1;
 }
 
 size_t ygg_socks5_build_reply(uint8_t *output, size_t capacity,

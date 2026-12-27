@@ -29,6 +29,13 @@ typedef struct yggstack_error {
 /* config is borrowed and must stay valid until yggstack_destroy. */
 yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
                                 yggstack_error *error);
+/* Optional: receive the SOCKS server's things-go-parity debug lines
+ * (TODO T21), preformatted. The callback itself decides on gating;
+ * yggstack-c mirrors Go by passing one only at debug-enabled levels. */
+typedef void (*yggstack_log_fn)(void *context, const char *message);
+void yggstack_set_log_callback(yggstack *stack, yggstack_log_fn fn,
+                               void *context);
+
 /* Optional, before start: bind the SOCKS5 gateway (port 0 = ephemeral). */
 yggstack_result yggstack_set_socks(yggstack *stack,
                                    uint32_t bind_ipv4_host_order,

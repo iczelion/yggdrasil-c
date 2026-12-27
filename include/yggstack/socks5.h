@@ -81,6 +81,19 @@ ygg_socks5_result ygg_socks5_get_request(const ygg_socks5_session *session,
 /* Nonzero only after PROTOCOL_REJECTED. Returns an RFC 1928 REP code. */
 uint8_t ygg_socks5_rejection_code(const ygg_socks5_session *session);
 
+/* things-go debug-log parity (TODO T21): for terminal parse failures
+ * with no reply (bad greeting/request version, unrecognized address
+ * type) this returns the exact error string things-go's Serve loop
+ * logs after the "server: " prefix; empty string otherwise. */
+const char *ygg_socks5_session_error_text(const ygg_socks5_session *session);
+
+/* Format the things-go error for EOF in the current incomplete stage
+ * (io.ReadAtLeast/ReadFull semantics: 0 bytes read -> "EOF", partial
+ * -> "unexpected EOF", each at its own read stage). Returns 1 when a
+ * message was written, 0 when the session is not mid-message. */
+int ygg_socks5_session_eof_text(const ygg_socks5_session *session,
+                                char *output, size_t capacity);
+
 /* Build a SOCKS5 reply with an IPv6 BND.ADDR. If bound_address is NULL, zeros
  * are emitted. `bound_port` is host byte order. Returns bytes written, or 0
  * if the output buffer is invalid/too small. */

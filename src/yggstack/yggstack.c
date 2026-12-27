@@ -47,6 +47,8 @@ struct yggstack {
     uint8_t socks_ipv6[16];
     uint16_t socks_port;
     int socks_enabled;
+    yggstack_log_fn log_fn;
+    void *log_ctx;
     int started;
 };
 
@@ -380,6 +382,15 @@ yggstack_result yggstack_start_multicast(yggstack *stack,
     return YGGSTACK_OK;
 }
 
+void yggstack_set_log_callback(yggstack *stack, yggstack_log_fn fn,
+                               void *context)
+{
+    if (stack == NULL)
+        return;
+    stack->log_fn = fn;
+    stack->log_ctx = context;
+}
+
 yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out)
 {
     if (os_error_out != NULL)
@@ -400,6 +411,8 @@ yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out)
         ygg_socks5_server_set_nameserver(stack->socks5,
                                          stack->nameserver_addr,
                                          stack->nameserver_port);
+    ygg_socks5_server_set_logger(stack->socks5, stack->log_fn,
+                                 stack->log_ctx);
     return YGGSTACK_OK;
 }
 
@@ -424,6 +437,8 @@ yggstack_result yggstack_start_socks_unix(yggstack *stack, int *os_error_out)
         ygg_socks5_server_set_nameserver(stack->socks5,
                                          stack->nameserver_addr,
                                          stack->nameserver_port);
+    ygg_socks5_server_set_logger(stack->socks5, stack->log_fn,
+                                 stack->log_ctx);
     return YGGSTACK_OK;
 }
 

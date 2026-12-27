@@ -69,6 +69,14 @@ typedef struct {
 static deferred_line g_deferred[128];
 static int g_deferred_count;
 
+/* SOCKS things-go-parity lines arrive preformatted; route them
+ * through the debug level (see the registration site). */
+static void socks_log_trampoline(void *context, const char *message)
+{
+    (void)context;
+    ygg_logger_debugf(&g_logger, "%s", message);
+}
+
 static void log_dispatch(int level, const char *message)
 {
     switch (level) {
@@ -1091,6 +1099,10 @@ static int yggstack_main_run(int argc, char **argv)
             snprintf(msg, sizeof msg, "%s", stack_error.message);
         panic_at(msg, 237, 0x3107);
     }
+    /* things-go logs only when the level enables debug (Go passes
+     * WithLogger under the same condition); ygg_logger_debugf applies
+     * the level gate itself. */
+    yggstack_set_log_callback(g_stack, socks_log_trampoline, NULL);
     ygg_node_set_log_fn(yggstack_get_node(g_stack), node_log_cb, NULL);
     (void)yggstack_start_node(g_stack, &stack_error);
     {

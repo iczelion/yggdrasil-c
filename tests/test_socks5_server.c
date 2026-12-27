@@ -821,10 +821,182 @@ cleanup:
     sim.tail = NULL;
 }
 
+
+/* things-go debug-log parity (TODO T21): the server logger callback
+ * receives the same lines the Go server prints at -loglevel debug. */
+static char g_log_capture[16384];
+
+static void capture_log_line(void *context, const char *message)
+{
+    size_t used;
+    (void)context;
+    used = strlen(g_log_capture);
+    (void)snprintf(g_log_capture + used, sizeof g_log_capture - used,
+                   "%s\n", message);
+}
+
+static int pump_until_logged(ygg_event_loop *loop, simulator *sim,
+                             endpoint *remote, const char *needle,
+                             unsigned turns)
+{
+    unsigned i;
+    for (i = 0; i < turns; i++) {
+        if (strstr(g_log_capture, needle) != NULL)
+            return 1;
+        if (!run_overlay_turn(loop, sim, remote, 2))
+            break;
+    }
+    return strstr(g_log_capture, needle) != NULL;
+}
+
+static void test_socks5_debug_log(void)
+{
+    static const uint8_t greeting[] = {5, 1, YGG_SOCKS5_METHOD_NO_AUTH};
+    static const uint8_t auth_only[] = {5, 1, 2};
+    static const uint8_t bad_command[] = {5, 9, 0, 1, 127, 0, 0, 1, 0, 80};
+    static const uint8_t associate[] = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
+    simulator sim;
+    endpoint local, remote;
+    uint8_t key_local[32], key_remote[32];
+    ygg_event_loop *loop = NULL;
+    ygg_socks5_server *server = NULL;
+    ygg_socks5_server_result server_result;
+    int os_error = 0;
+    test_socket client = TEST_INVALID_SOCKET;
+    uint8_t reply[64];
+
+    memset(&sim, 0, sizeof sim);
+    memset(&local, 0, sizeof local);
+    memset(&remote, 0, sizeof remote);
+    memset(reply, 0, sizeof reply);
+    g_log_capture[0] = '\0';
+    make_key(key_local, 0x19);
+    make_key(key_remote, 0x73);
+    CHECK(iw_tcp_init() == 0, "log-test host sockets initialize");
+    CHECK(endpoint_init(&local, &sim, 0, key_local, key_remote),
+          "log-test local endpoint initialized");
+    CHECK(endpoint_init(&remote, &sim, 1, key_remote, key_local),
+          "log-test remote endpoint initialized");
+    if (local.stack == NULL || remote.stack == NULL)
+        goto cleanup;
+    local.peer = &remote;
+    remote.peer = &local;
+    loop = ygg_event_loop_create();
+    CHECK(loop != NULL, "log-test event loop created");
+    if (loop == NULL)
+        goto cleanup;
+    server_result = ygg_socks5_server_create(
+        loop, local.stack, local.netif, AF_INET, 0x7f000001u, NULL, 0,
+        &server, &os_error);
+    CHECK(server_result == YGG_SOCKS5_SERVER_OK && server != NULL,
+          "log-test SOCKS server created");
+    if (server == NULL)
+        goto cleanup;
+    ygg_socks5_server_set_logger(server, capture_log_line, NULL);
+    local.gateway = server;
+
+    /* Zero-byte greeting then close. */
+    client = connect_loopback(ygg_socks5_server_port(server));
+    CHECK(client != TEST_INVALID_SOCKET, "log-test EOF client connects");
+    if (client != TEST_INVALID_SOCKET) {
+        test_close_socket(client);
+        client = TEST_INVALID_SOCKET;
+    }
+    CHECK(pump_until_logged(loop, &sim, &remote, "server: EOF\n", 300),
+          "zero-byte greeting logs server EOF");
+
+    /* No acceptable authentication method. */
+    g_log_capture[0] = '\0';
+    client = connect_loopback(ygg_socks5_server_port(server));
+    CHECK(client != TEST_INVALID_SOCKET, "log-test auth client connects");
+    if (client != TEST_INVALID_SOCKET) {
+        CHECK(client_send(client, auth_only, sizeof auth_only),
+              "log-test auth greeting sent");
+        CHECK(pump_until_logged(loop, &sim, &remote,
+                                "server: failed to authenticate: no "
+                                "supported authentication mechanism\n",
+                                300),
+              "auth failure is logged");
+        test_close_socket(client);
+        client = TEST_INVALID_SOCKET;
+    }
+
+    /* Unknown command after a valid greeting. */
+    g_log_capture[0] = '\0';
+    client = connect_loopback(ygg_socks5_server_port(server));
+    CHECK(client != TEST_INVALID_SOCKET, "log-test cmd client connects");
+    if (client != TEST_INVALID_SOCKET) {
+        CHECK(client_send(client, greeting, sizeof greeting),
+              "log-test cmd greeting sent");
+        CHECK(pump_until_logged(loop, &sim, &remote,
+                                "unrecognized", 5) == 0,
+              "no log before request arrives");
+        CHECK(client_send(client, bad_command, sizeof bad_command),
+              "log-test bad command sent");
+        CHECK(pump_until_logged(loop, &sim, &remote,
+                                "server: unrecognized command[9]\n", 300),
+              "bad command is logged");
+        test_close_socket(client);
+        client = TEST_INVALID_SOCKET;
+    }
+
+    /* Successful UDP ASSOCIATE logs the requested destination. */
+    g_log_capture[0] = '\0';
+    client = connect_loopback(ygg_socks5_server_port(server));
+    CHECK(client != TEST_INVALID_SOCKET, "log-test assoc client connects");
+    if (client != TEST_INVALID_SOCKET) {
+        CHECK(client_send(client, greeting, sizeof greeting),
+              "log-test assoc greeting sent");
+        {
+            size_t received = 0;
+            unsigned i;
+            for (i = 0; i < 300u && received < 2; i++) {
+                size_t amount;
+                if (!run_overlay_turn(loop, &sim, &remote, 5))
+                    break;
+                amount = client_receive(client, reply + received,
+                                        sizeof reply - received);
+                if (amount == (size_t)-1)
+                    break;
+                received += amount;
+            }
+            CHECK(received >= 2 && reply[0] == 5 && reply[1] == 0,
+                  "log-test assoc greeting answered");
+        }
+        CHECK(client_send(client, associate, sizeof associate),
+              "log-test associate request sent");
+        CHECK(pump_until_logged(
+                  loop, &sim, &remote,
+                  "client want to used addr 0.0.0.0:0, listen addr: "
+                  "127.0.0.1:",
+                  300),
+              "associate success is logged");
+        test_close_socket(client);
+        client = TEST_INVALID_SOCKET;
+    }
+
+cleanup:
+    if (client != TEST_INVALID_SOCKET)
+        test_close_socket(client);
+    if (server != NULL)
+        ygg_socks5_server_destroy(server);
+    if (loop != NULL)
+        ygg_event_loop_destroy(loop);
+    endpoint_destroy(&local);
+    endpoint_destroy(&remote);
+    while (sim.head != NULL) {
+        queued_frame *next = sim.head->next;
+        free(sim.head);
+        sim.head = next;
+    }
+    sim.tail = NULL;
+}
+
 int main(void)
 {
     test_socks5_connect_relay();
     test_socks5_udp_associate();
+    test_socks5_debug_log();
     printf("socks5_server_checks=%d socks5_server_fails=%d\n", checks, fails);
     return fails != 0;
 }

@@ -11,6 +11,15 @@
 
 typedef struct ygg_socks5_server ygg_socks5_server;
 
+/* things-go debug-log parity (TODO T21): when set, the server reports
+ * the same lines things-go's logger emits (each already formatted,
+ * without the timestamp prefix). The host application gates on its own
+ * debug level, mirroring yggstack-go passing WithLogger only when the
+ * configured level enables debug. */
+typedef void (*ygg_socks5_log_fn)(void *context, const char *message);
+void ygg_socks5_server_set_logger(ygg_socks5_server *server,
+                                  ygg_socks5_log_fn fn, void *context);
+
 typedef enum ygg_socks5_server_result {
     YGG_SOCKS5_SERVER_OK = 0,
     YGG_SOCKS5_SERVER_ERR_ARGUMENT = -1,
