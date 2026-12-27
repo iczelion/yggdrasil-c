@@ -1316,11 +1316,11 @@ static int yggstack_main_run(int argc, char **argv)
                             : yggstack_start_tcp_forward(
                                   g_stack, e->manager_index, NULL);
                         if (sr != YGGSTACK_OK) {
-                            format_go_addr(listen, sizeof listen, ADDR_NONE,
-                                           0, NULL, m->first_port);
+                            /* gVisor listen failures read "bind tcp :P:
+                             * port is in use" (no "listen" prefix). */
                             snprintf(msg, sizeof msg,
-                                     "listen %s %s: bind: address already in use",
-                                     udp ? "udp" : "tcp", listen);
+                                     "bind %s :%lld: port is in use",
+                                     udp ? "udp" : "tcp", m->first_port);
                             if (udp)
                                 panic_mapping(msg, 6, 478, 0, 474, 0);
                             else

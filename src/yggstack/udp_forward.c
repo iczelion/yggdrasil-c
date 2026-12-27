@@ -382,8 +382,16 @@ int ygg_udp_forward_start_one(ygg_udp_forward_mgr *mgr, size_t index,
         return 0;
     entry = &mgr->entries[index];
     if (entry->spec.remote) {
+        size_t j;
         if (entry->spec.ygg_port == 0)
             return 0;
+        /* Go/gVisor ListenUDP fails on a duplicate ygg port; mirror
+         * it (the input scan would otherwise shadow the first). */
+        for (j = 0; j < index; j++) {
+            if (mgr->entries[j].spec.remote &&
+                mgr->entries[j].spec.ygg_port == entry->spec.ygg_port)
+                return 0;
+        }
     } else if (entry->host == FWD_INVALID_SOCKET) {
         entry->host = udp_socket_bind(entry->spec.listen_ipv4_host_order,
                                       entry->spec.listen_port,
