@@ -1043,7 +1043,6 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     ygg_wintun *t;
     DWORD capacity = 0x800000u; /* 8 MiB, wireguard-go NativeTun parity */
     uint32_t effective_mtu;
-    DWORD driver_version;
     DWORD profile_category;
     int win7 = 0;
     int fresh_profile = 0;
@@ -1090,9 +1089,6 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
                     }
     }
 
-    driver_version = g_wintun.GetRunningDriverVersion();
-    if (driver_version != 0)
-        
     if (t->adapter == NULL) {
         /* NLA profile hygiene: drop the numbered "Yggdrasil N" profiles left by
          * previous runs BEFORE the adapter is created, so NLA names the fresh
@@ -1121,6 +1117,13 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     }
     /* Go: "Waiting for TUN to come up" — one second after adapter
      * creation before the address is assigned. */
+    if (t->adapter == NULL) {
+        wintun_set_error(errbuf, errcap,
+                         "could not create or open the wintun adapter",
+                         GetLastError());
+        free(t);
+        return -1;
+    }
     Sleep(1000);
     t->session = g_wintun.StartSession(t->adapter, capacity);
     if (t->session == NULL && t->persist && !t->created) {
@@ -1139,7 +1142,8 @@ int ygg_wintun_open(ygg_wintun **out, const char *ifname,
     if (t->session == NULL) {
         wintun_set_error(errbuf, errcap, "could not start the wintun session",
                          GetLastError());
-        g_wintun.CloseAdapter(t->adapter);
+        if (t->adapter != NULL)
+            g_wintun.CloseAdapter(t->adapter);
         free(t);
         return -1;
     }
