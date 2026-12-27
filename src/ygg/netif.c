@@ -157,8 +157,13 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
         return YGG_NETIF_ERR_PACKET;
     if (memcmp(view.source, netif->address, YGG_ADDR_SIZE) != 0)
         return YGG_NETIF_ERR_SOURCE;
-    if (!ygg_addr_is_valid(view.destination))
-        return YGG_NETIF_ERR_DESTINATION;
+    if (!ygg_addr_is_valid(view.destination)) {
+        /* Drop silently as if sent: gVisor/gonet accept any destination
+         * and let callers pend on retransmit timers (e.g. a SYN to ::
+         * retries until timeout). Returning an error here would make
+         * TCP connects to unroutable addresses fail instantly. */
+        return YGG_NETIF_OK;
+    }
 
     if (ygg_addr_equal(view.destination, netif->address))
         return deliver(netif, &view, netif->local_key);

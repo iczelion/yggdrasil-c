@@ -1108,8 +1108,10 @@ ygg_tcp_stack_result ygg_tcp_connect(ygg_tcp_stack *stack,
         destination_port == 0)
         return YGG_TCP_STACK_ERR_ARGUMENT;
     *connection_out = NULL;
-    if (!ygg_addr_is_valid(destination))
-        return YGG_TCP_STACK_ERR_ARGUMENT;
+    /* Like gonet, accept any destination: unroutable addresses pend in
+     * SYN_SENT (packets are dropped by the netif) until the retry limit,
+     * instead of failing instantly. Verified against Go yggstack:
+     * SOCKS dial to :: pends ~127 s then REP host-unreachable. */
     if (local_port == 0)
         local_port = allocate_ephemeral_port(stack);
     else if (local_port_in_use(stack, local_port))
