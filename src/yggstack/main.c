@@ -1269,6 +1269,7 @@ static int yggstack_main_run(int argc, char **argv)
                              "Starting SOCKS server with socket file %s",
                              socks_value);
             g_socks_is_unix = 1;
+#ifndef _WIN32
             {
                 int oserr = 0;
                 if (yggstack_start_socks_unix(g_stack, &oserr) !=
@@ -1280,6 +1281,7 @@ static int yggstack_main_run(int argc, char **argv)
                     panic_at(msg, 341, 0x30be);
                 }
             }
+#endif
             socks_unix_listen(socks_value);
         }
     }
