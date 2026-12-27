@@ -295,13 +295,29 @@ jobs:
             export PATH="$HOME/shim:$PATH"
           fi
           which unzip || true
-          bash contrib/msi/build-msi.sh ${{ matrix.arch }}
+          set +e
+          bash contrib/msi/build-msi.sh ${{ matrix.arch }} 2>&1 | tee build-msi.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "build-msi.sh failed with exit code $rc; error lines:"
+            grep -niE "error|undefined|fatal" build-msi.log | head -30 | sed 's/^/::error::/' || true
+            exit $rc
+          fi
           echo "--- DLL imports of yggdrasil-c.exe (${{ matrix.arch }}):"
           objdump -p "dist-win/${{ matrix.arch }}/yggdrasil-c.exe" | grep "DLL Name" || true
           echo "--- DLL imports of yggdrasilctl-c.exe (${{ matrix.arch }}):"
           objdump -p "dist-win/${{ matrix.arch }}/yggdrasilctl-c.exe" | grep "DLL Name" || true
           echo "--- DLL imports of tapdrv.exe (${{ matrix.arch }}):"
           objdump -p "build/msi/${{ matrix.arch }}/payload/tapdrv.exe" 2>/dev/null | grep "DLL Name" || true
+
+      - name: Upload MSI build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}-build-log
+          path: build-msi.log
+          if-no-files-found: ignore
 
       - name: Upload MSI and binaries
         uses: actions/upload-artifact@v4
