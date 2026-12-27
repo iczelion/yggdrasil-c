@@ -19,7 +19,7 @@ typedef enum ygg_socks5_server_result {
     YGG_SOCKS5_SERVER_ERR_NOMEM = -4
 } ygg_socks5_server_result;
 
-#define YGG_SOCKS5_SERVER_MAX_SESSIONS 32u
+#define YGG_SOCKS5_SERVER_MAX_SESSIONS 128u
 #define YGG_SOCKS5_SERVER_POLL_INTERVAL_MS 10u
 
 /* Bind a nonblocking host IPv4 TCP listener. ipv4_host_order uses the usual
@@ -37,6 +37,19 @@ ygg_socks5_server_result ygg_socks5_server_create(
     ygg_event_loop *loop, ygg_tcp_stack *stack, ygg_netif *netif,
     uint32_t bind_ipv4_host_order, uint16_t port,
     ygg_socks5_server **server_out, int *os_error_out);
+/* Create the server without a TCP listener (for AF_UNIX front ends);
+ * clients arrive via ygg_socks5_server_add_unix_client(). The poll timer
+ * still ticks the TCP stack. */
+ygg_socks5_server_result ygg_socks5_server_create_no_listener(
+    ygg_event_loop *loop, ygg_tcp_stack *stack, ygg_netif *netif,
+    ygg_socks5_server **server_out);
+#ifndef _WIN32
+/* Adopt an accepted AF_UNIX stream fd as a SOCKS client. The fd is always
+ * consumed (closed on failure). Returns 1 when registered. UDP ASSOCIATE
+ * over a unix connection fails with REP general failure, mirroring the Go
+ * library (no TCP local address to derive the UDP bind from). */
+int ygg_socks5_server_add_unix_client(ygg_socks5_server *server, int fd);
+#endif
 void ygg_socks5_server_destroy(ygg_socks5_server *server);
 /* Optional Yggdrasil -nameserver for SOCKS5 domain resolution (AAAA over
  * the project UDP stack); without it only <64-hex>.pk.ygg names resolve. */

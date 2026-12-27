@@ -288,9 +288,17 @@ static void test_netif_delivery(void)
     CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_ERR_SOURCE,
           "spoofed local source rejected");
 
+    /* T9 (Go ipv6rwc parity): a source inside the sender key's /64 subnet
+     * is accepted even when it is not the sender's own address; a source
+     * outside the sender's subnet is rejected. */
     CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
-                        addr_local_alt, addr_b, 0, 0, 253, 64, "spoof", 5)
-          == YGG_IP6_OK, "spoofed remote packet built");
+                        addr_local_alt, addr_b, 0, 0, 253, 64, "subnet", 5)
+          == YGG_IP6_OK, "in-subnet remote packet built");
+    CHECK(ygg_netif_input(net_b, key_a, packet, packet_len)
+          == YGG_NETIF_OK, "in-subnet source from peer accepted");
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_b, addr_b, 0, 0, 253, 64, "spoof", 5)
+          == YGG_IP6_OK, "out-of-subnet remote packet built");
     CHECK(ygg_netif_input(net_b, key_a, packet, packet_len)
           == YGG_NETIF_ERR_SOURCE_KEY, "peer/source key mismatch rejected");
 

@@ -80,6 +80,14 @@ yggstack_result yggstack_start_multicast(yggstack *stack,
 /* Bind the configured SOCKS5 listener; os_error_out receives the host
  * errno on failure (may be NULL). */
 yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out);
+#ifndef _WIN32
+/* Create the SOCKS5 server without a TCP listener; accepted AF_UNIX
+ * connections are handed over with yggstack_socks_add_unix_client()
+ * (which always takes ownership of the fd). */
+yggstack_result yggstack_start_socks_unix(yggstack *stack,
+                                          int *os_error_out);
+int yggstack_socks_add_unix_client(yggstack *stack, int fd);
+#endif
 /* Start one registered forward by its per-protocol manager index. */
 yggstack_result yggstack_start_tcp_forward(yggstack *stack, size_t index,
                                            int *os_error_out);

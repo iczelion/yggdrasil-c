@@ -7,10 +7,12 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <process.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
 #include <netdb.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #endif
@@ -229,7 +231,16 @@ int ygg_dns_parse_aaaa_response(const uint8_t *message, size_t length,
 
 /* ---- async resolver over the project UDP stack ---- */
 
-#define DNS_CACHE_ENTRIES 8u
+/* Up to DNS_MAX_PENDING independent AAAA queries may be in flight at once
+ * (Go's LookupIP is fully concurrent; the old single-flight design made the
+ * second SOCKS client wait — or fail with BUSY — while the first resolved).
+ * When no nameserver is configured, queries fall back to the host resolver
+ * on worker threads (ygg_dns_resolver_start_host), mirroring Go's
+ * net.Resolver with an empty -nameserver. */
+
+#define DNS_CACHE_ENTRIES 64u
+#define DNS_MAX_PENDING 16u
+#define DNS_MAX_HOST_JOBS 8u
 #define DNS_QUERY_BUFFER 512u
 #define DNS_SOURCE_PORT 53535u
 #define DNS_RETRY_MS 1000u
@@ -243,25 +254,55 @@ typedef struct dns_cache_entry {
     uint64_t expires_ms;
 } dns_cache_entry;
 
-struct ygg_dns_resolver {
-    ygg_dns_send_fn send;
-    void *context;
-    int active;
+typedef struct dns_pending {
+    int used;
     int completed;
-    uint16_t txid;
-    uint16_t next_txid;
     char hostname[256];
     uint8_t server[16];
     uint16_t server_port;
+    uint16_t txid;
     uint64_t started_ms;
     uint64_t last_send_ms;
     int sent_once;
     uint8_t result[16];
-    dns_cache_entry cache[DNS_CACHE_ENTRIES];
-    size_t cache_next;
     uint8_t query[DNS_QUERY_BUFFER];
     size_t query_length;
+} dns_pending;
+
+struct ygg_dns_resolver;
+
+typedef struct dns_host_job {
+    int used;
+    volatile int running;
+    volatile int ok;
+    char name[256];
+    uint8_t address[16];
+    struct ygg_dns_resolver *resolver;
+#ifdef _WIN32
+    void *thread_handle;
+#else
+    pthread_t thread;
+#endif
+} dns_host_job;
+
+struct ygg_dns_resolver {
+    ygg_dns_send_fn send;
+    void *context;
+    uint16_t next_txid;
+    dns_pending pending[DNS_MAX_PENDING];
+    dns_host_job host_jobs[DNS_MAX_HOST_JOBS];
+    dns_cache_entry cache[DNS_CACHE_ENTRIES];
+    size_t cache_next;
 };
+
+static void copy_name(char *dst, size_t capacity, const char *src)
+{
+    size_t length = strlen(src);
+    if (length >= capacity)
+        length = capacity - 1u;
+    memcpy(dst, src, length);
+    dst[length] = '\0';
+}
 
 ygg_dns_resolver *ygg_dns_resolver_create(ygg_dns_send_fn send, void *context)
 {
@@ -277,8 +318,28 @@ ygg_dns_resolver *ygg_dns_resolver_create(ygg_dns_send_fn send, void *context)
     return resolver;
 }
 
+static void host_job_join(dns_host_job *job)
+{
+#ifdef _WIN32
+    if (job->thread_handle != NULL) {
+        (void)WaitForSingleObject(job->thread_handle, INFINITE);
+        (void)CloseHandle(job->thread_handle);
+        job->thread_handle = NULL;
+    }
+#else
+    if (job->used)
+        (void)pthread_join(job->thread, NULL);
+#endif
+}
+
 void ygg_dns_resolver_destroy(ygg_dns_resolver *resolver)
 {
+    size_t i;
+    if (resolver == NULL)
+        return;
+    for (i = 0; i < DNS_MAX_HOST_JOBS; i++)
+        if (resolver->host_jobs[i].used)
+            host_job_join(&resolver->host_jobs[i]);
     free(resolver);
 }
 
@@ -299,93 +360,193 @@ static void cache_store(ygg_dns_resolver *resolver, const char *hostname,
                         const uint8_t address[16], uint64_t now_ms)
 {
     dns_cache_entry *entry = &resolver->cache[resolver->cache_next];
-    size_t length = strlen(hostname);
-    if (length >= sizeof entry->name)
-        length = sizeof entry->name - 1u;
     resolver->cache_next = (resolver->cache_next + 1u) % DNS_CACHE_ENTRIES;
     entry->used = 1;
-    memcpy(entry->name, hostname, length);
-    entry->name[length] = '\0';
+    copy_name(entry->name, sizeof entry->name, hostname);
     memcpy(entry->address, address, 16);
     entry->expires_ms = now_ms + DNS_CACHE_TTL_MS;
+}
+
+static dns_pending *pending_find(ygg_dns_resolver *resolver,
+                                 const char *hostname)
+{
+    size_t i;
+    for (i = 0; i < DNS_MAX_PENDING; i++)
+        if (resolver->pending[i].used &&
+            strcmp(resolver->pending[i].hostname, hostname) == 0)
+            return &resolver->pending[i];
+    return NULL;
+}
+
+static dns_host_job *host_job_find(ygg_dns_resolver *resolver,
+                                   const char *hostname)
+{
+    size_t i;
+    for (i = 0; i < DNS_MAX_HOST_JOBS; i++)
+        if (resolver->host_jobs[i].used &&
+            strcmp(resolver->host_jobs[i].name, hostname) == 0)
+            return &resolver->host_jobs[i];
+    return NULL;
+}
+
+#ifdef _WIN32
+static unsigned __stdcall host_job_thread(void *arg)
+#else
+static void *host_job_thread(void *arg)
+#endif
+{
+    dns_host_job *job = (dns_host_job *)arg;
+    int os_error = 0;
+    job->ok = (ygg_dns_resolve_ipv6(job->name, job->address, &os_error) ==
+               YGG_DNS_OK);
+    if (job->ok)
+        cache_store(job->resolver, job->name, job->address, iw_now_ms());
+    job->running = 0;
+#ifdef _WIN32
+    return 0u;
+#else
+    return NULL;
+#endif
+}
+
+int ygg_dns_resolver_start_host(ygg_dns_resolver *resolver,
+                                const char *hostname)
+{
+    size_t i;
+    dns_host_job *job = NULL;
+    if (resolver == NULL || hostname == NULL || *hostname == '\0' ||
+        strlen(hostname) >= 255u)
+        return 0;
+    if (cache_lookup(resolver, hostname, iw_now_ms()) != NULL)
+        return 1;
+    if (host_job_find(resolver, hostname) != NULL)
+        return 1;
+    for (i = 0; i < DNS_MAX_HOST_JOBS; i++) {
+        dns_host_job *slot = &resolver->host_jobs[i];
+        if (!slot->used) {
+            job = slot;
+            break;
+        }
+        if (!slot->running) {
+            /* finished earlier; reap and reuse */
+            host_job_join(slot);
+            slot->used = 0;
+            job = slot;
+            break;
+        }
+    }
+    if (job == NULL)
+        return 0;
+    memset(job, 0, sizeof *job);
+    job->used = 1;
+    job->running = 1;
+    job->resolver = resolver;
+    copy_name(job->name, sizeof job->name, hostname);
+#ifdef _WIN32
+    job->thread_handle = (void *)_beginthreadex(NULL, 0, host_job_thread,
+                                                job, 0, NULL);
+    if (job->thread_handle == NULL) {
+        job->used = 0;
+        return 0;
+    }
+#else
+    if (pthread_create(&job->thread, NULL, host_job_thread, job) != 0) {
+        job->used = 0;
+        return 0;
+    }
+#endif
+    return 1;
 }
 
 int ygg_dns_resolver_start(ygg_dns_resolver *resolver, const char *hostname,
                            const uint8_t server[16], uint16_t server_port)
 {
-    dns_cache_entry *cached;
+    dns_pending *slot = NULL;
+    size_t i;
     if (resolver == NULL || hostname == NULL || server == NULL ||
         *hostname == '\0' || server_port == 0 || strlen(hostname) >= 255u)
         return 0;
-    if (resolver->active && !resolver->completed)
-        return YGG_DNS_RESOLVER_BUSY;
-    /* a completed query is already cached; start the new one */
-    resolver->active = 0;
-    cached = cache_lookup(resolver, hostname, iw_now_ms());
-    if (cached != NULL) {
-        resolver->active = 1;
-        resolver->completed = 1;
-        memcpy(resolver->result, cached->address, 16);
-        {
-            size_t length = strlen(hostname);
-            if (length >= sizeof resolver->hostname)
-                length = sizeof resolver->hostname - 1u;
-            memcpy(resolver->hostname, hostname, length);
-            resolver->hostname[length] = '\0';
-        }
+    if (cache_lookup(resolver, hostname, iw_now_ms()) != NULL)
         return 1;
+    if (pending_find(resolver, hostname) != NULL)
+        return 1; /* join the query already in flight */
+    for (i = 0; i < DNS_MAX_PENDING; i++) {
+        if (!resolver->pending[i].used) {
+            slot = &resolver->pending[i];
+            break;
+        }
     }
-    resolver->txid = resolver->next_txid++;
+    if (slot == NULL)
+        return YGG_DNS_RESOLVER_BUSY;
+    memset(slot, 0, sizeof *slot);
+    slot->txid = resolver->next_txid++;
     if (resolver->next_txid == 0)
         resolver->next_txid = 1;
-    resolver->query_length = ygg_dns_build_aaaa_query(
-        resolver->query, sizeof resolver->query, resolver->txid, hostname);
-    if (resolver->query_length == 0)
+    slot->query_length = ygg_dns_build_aaaa_query(
+        slot->query, sizeof slot->query, slot->txid, hostname);
+    if (slot->query_length == 0)
         return 0;
-    {
-        size_t length = strlen(hostname);
-        if (length >= sizeof resolver->hostname)
-            length = sizeof resolver->hostname - 1u;
-        memcpy(resolver->hostname, hostname, length);
-        resolver->hostname[length] = '\0';
-    }
-    memcpy(resolver->server, server, 16);
-    resolver->server_port = server_port;
-    resolver->active = 1;
-    resolver->completed = 0;
-    resolver->sent_once = 0;
-    resolver->started_ms = iw_now_ms();
-    resolver->last_send_ms = 0;
+    slot->used = 1;
+    copy_name(slot->hostname, sizeof slot->hostname, hostname);
+    memcpy(slot->server, server, 16);
+    slot->server_port = server_port;
+    slot->started_ms = iw_now_ms();
     return 1;
 }
 
 int ygg_dns_resolver_poll(ygg_dns_resolver *resolver, uint64_t now_ms,
                           const char *hostname, uint8_t address_out[16])
 {
-    int mine;
-    if (resolver == NULL)
+    dns_pending *pending;
+    dns_host_job *job;
+    dns_cache_entry *cached;
+    if (resolver == NULL || hostname == NULL)
         return YGG_DNS_RESOLVER_FAILED;
-    if (!resolver->active || hostname == NULL ||
-        strcmp(resolver->hostname, hostname) != 0)
-        return YGG_DNS_RESOLVER_PENDING;
-    mine = 1;
-    (void)mine;
-    if (resolver->completed) {
+    cached = cache_lookup(resolver, hostname, now_ms);
+    if (cached != NULL) {
         if (address_out != NULL)
-            memcpy(address_out, resolver->result, 16);
-        resolver->active = 0;
+            memcpy(address_out, cached->address, 16);
+        pending = pending_find(resolver, hostname);
+        if (pending != NULL)
+            pending->used = 0;
         return YGG_DNS_RESOLVER_DONE;
     }
-    if (now_ms - resolver->started_ms >= DNS_TIMEOUT_MS) {
-        resolver->active = 0;
-        return YGG_DNS_RESOLVER_FAILED;
+    pending = pending_find(resolver, hostname);
+    if (pending != NULL) {
+        if (pending->completed) {
+            if (address_out != NULL)
+                memcpy(address_out, pending->result, 16);
+            pending->used = 0;
+            return YGG_DNS_RESOLVER_DONE;
+        }
+        if (now_ms - pending->started_ms >= DNS_TIMEOUT_MS) {
+            pending->used = 0;
+            return YGG_DNS_RESOLVER_FAILED;
+        }
+        if (!pending->sent_once ||
+            now_ms - pending->last_send_ms >= DNS_RETRY_MS) {
+            (void)resolver->send(resolver->context, DNS_SOURCE_PORT,
+                                 pending->server, pending->server_port,
+                                 pending->query, pending->query_length);
+            pending->sent_once = 1;
+            pending->last_send_ms = now_ms;
+        }
+        return YGG_DNS_RESOLVER_PENDING;
     }
-    if (!resolver->sent_once || now_ms - resolver->last_send_ms >= DNS_RETRY_MS) {
-        (void)resolver->send(resolver->context, DNS_SOURCE_PORT,
-                             resolver->server, resolver->server_port,
-                             resolver->query, resolver->query_length);
-        resolver->sent_once = 1;
-        resolver->last_send_ms = now_ms;
+    job = host_job_find(resolver, hostname);
+    if (job != NULL && !job->running) {
+        int ok = job->ok;
+        uint8_t address[16];
+        memcpy(address, job->address, 16);
+        host_job_join(job);
+        job->used = 0;
+        if (ok) {
+            /* cache_store ran in the worker; the lookup above raced it */
+            if (address_out != NULL)
+                memcpy(address_out, address, 16);
+            return YGG_DNS_RESOLVER_DONE;
+        }
+        return YGG_DNS_RESOLVER_FAILED;
     }
     return YGG_DNS_RESOLVER_PENDING;
 }
@@ -395,17 +556,26 @@ int ygg_dns_resolver_input(ygg_dns_resolver *resolver,
                            const uint8_t destination[16], uint16_t destination_port,
                            const uint8_t *payload, size_t payload_length)
 {
+    size_t i;
     (void)destination;
-    if (resolver == NULL || source == NULL || payload == NULL ||
-        !resolver->active || resolver->completed)
+    if (resolver == NULL || source == NULL || payload == NULL)
         return 0;
-    if (destination_port != DNS_SOURCE_PORT || source_port != resolver->server_port ||
-        memcmp(source, resolver->server, 16) != 0)
+    if (destination_port != DNS_SOURCE_PORT)
         return 0;
-    if (!ygg_dns_parse_aaaa_response(payload, payload_length, resolver->txid,
-                                     resolver->result))
-        return 0;
-    resolver->completed = 1;
-    cache_store(resolver, resolver->hostname, resolver->result, iw_now_ms());
-    return 1;
+    for (i = 0; i < DNS_MAX_PENDING; i++) {
+        dns_pending *pending = &resolver->pending[i];
+        if (!pending->used || pending->completed)
+            continue;
+        if (source_port != pending->server_port ||
+            memcmp(source, pending->server, 16) != 0)
+            continue;
+        if (!ygg_dns_parse_aaaa_response(payload, payload_length,
+                                         pending->txid, pending->result))
+            continue;
+        pending->completed = 1;
+        cache_store(resolver, pending->hostname, pending->result,
+                    iw_now_ms());
+        return 1;
+    }
+    return 0;
 }

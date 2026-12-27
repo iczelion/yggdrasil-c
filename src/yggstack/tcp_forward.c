@@ -633,6 +633,33 @@ size_t ygg_tcp_forward_count(const ygg_tcp_forward_mgr *mgr)
     return mgr != NULL ? mgr->entry_count : 0;
 }
 
+size_t ygg_tcp_forward_local_count(const ygg_tcp_forward_mgr *mgr)
+{
+    size_t i, count = 0;
+    if (mgr == NULL)
+        return 0;
+    for (i = 0; i < mgr->entry_count; i++)
+        if (!mgr->entries[i].spec.remote)
+            count++;
+    return count;
+}
+
+uint16_t ygg_tcp_forward_local_bound_port(const ygg_tcp_forward_mgr *mgr,
+                                          size_t ordinal)
+{
+    size_t i;
+    if (mgr == NULL)
+        return 0;
+    for (i = 0; i < mgr->entry_count; i++) {
+        if (mgr->entries[i].spec.remote)
+            continue;
+        if (ordinal == 0)
+            return mgr->entries[i].bound_port;
+        ordinal--;
+    }
+    return 0;
+}
+
 uint16_t ygg_tcp_forward_local_port(const ygg_tcp_forward_mgr *mgr,
                                     size_t index)
 {

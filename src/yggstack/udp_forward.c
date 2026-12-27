@@ -267,8 +267,9 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
                                         &client_length);
                 udpfwd_flow *flow = NULL;
                 size_t f;
-                if (received <= 0)
-                    break; /* EWOULDBLOCK or a zero-length datagram */
+                if (received < 0)
+                    break; /* EWOULDBLOCK/error; zero-length datagrams are
+                              forwarded like Go's local-udp direction */
                 for (f = 0; f < YGG_UDP_FORWARD_MAX_FLOWS; f++) {
                     udpfwd_flow *candidate = &mgr->flows[f];
                     if (candidate->used && !candidate->remote &&
@@ -302,13 +303,16 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
             /* remote-udp: drain replies from the host target */
             int received = recv(flow->host, (char *)scratch,
                                 (int)UDPFWD_SEGMENT_CAPACITY, 0);
-            if (received > 0) {
+            if (received >= 0) {
                 udpfwd_entry *entry = &mgr->entries[flow->entry_index];
                 flow->last_used_ms = now_ms;
                 (void)send_ygg(mgr, entry->spec.ygg_port, flow->ygg_addr,
                                flow->ygg_port, scratch, (size_t)received);
             } else if (received < 0 && !socket_would_block(socket_last_error())) {
+                /* Free the flow entirely: keeping it with an invalid socket
+                 * would blackhole the client's datagrams until the idle GC. */
                 socket_close(flow->host);
+                memset(flow, 0, sizeof *flow);
                 flow->host = FWD_INVALID_SOCKET;
             }
         }
@@ -438,6 +442,15 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
             }
         }
         flow->last_used_ms = now_ms;
+        if (flow->host == FWD_INVALID_SOCKET) {
+            flow->host = udp_socket_connect(entry->spec.host_ipv4_host_order,
+                                            entry->spec.host_port);
+            if (flow->host == FWD_INVALID_SOCKET) {
+                memset(flow, 0, sizeof *flow);
+                flow->host = FWD_INVALID_SOCKET;
+                return 1;
+            }
+        }
         if (udp->payload_length > 0)
             (void)send(flow->host, (const char *)udp->payload,
                        (int)udp->payload_length, 0);
@@ -462,11 +475,37 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
         client.sin_port = htons(flow->client_port);
         client.sin_addr.s_addr = htonl(flow->client_ipv4);
         flow->last_used_ms = now_ms;
-        if (udp->payload_length > 0)
-            (void)sendto(entry->host, (const char *)udp->payload,
-                         (int)udp->payload_length, 0,
-                         (const struct sockaddr *)&client, sizeof client);
+        (void)sendto(entry->host, (const char *)udp->payload,
+                     (int)udp->payload_length, 0,
+                     (const struct sockaddr *)&client, sizeof client);
         return 1;
+    }
+    return 0;
+}
+
+size_t ygg_udp_forward_local_count(const ygg_udp_forward_mgr *mgr)
+{
+    size_t i, count = 0;
+    if (mgr == NULL)
+        return 0;
+    for (i = 0; i < mgr->entry_count; i++)
+        if (!mgr->entries[i].spec.remote)
+            count++;
+    return count;
+}
+
+uint16_t ygg_udp_forward_local_bound_port(const ygg_udp_forward_mgr *mgr,
+                                          size_t ordinal)
+{
+    size_t i;
+    if (mgr == NULL)
+        return 0;
+    for (i = 0; i < mgr->entry_count; i++) {
+        if (mgr->entries[i].spec.remote)
+            continue;
+        if (ordinal == 0)
+            return mgr->entries[i].bound_port;
+        ordinal--;
     }
     return 0;
 }

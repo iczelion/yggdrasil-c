@@ -44,7 +44,8 @@ typedef enum ygg_tcp_stack_result {
 
 #define YGG_TCP_STACK_BUFFER_CAPACITY 16384U
 #define YGG_TCP_STACK_DEFAULT_RTO_MS 1000U
-#define YGG_TCP_STACK_MAX_RETRIES 5U
+#define YGG_TCP_STACK_SYN_MAX_RETRIES 6U
+#define YGG_TCP_STACK_MAX_RETRIES 12U
 #define YGG_TCP_STACK_TIME_WAIT_MS 60000U
 
 typedef int (*ygg_tcp_emit_fn)(void *context,
@@ -87,6 +88,9 @@ ygg_tcp_stack_result ygg_tcp_write(ygg_tcp_conn *connection,
 ygg_tcp_stack_result ygg_tcp_read(ygg_tcp_conn *connection,
                                   void *buffer, size_t capacity,
                                   size_t *received, uint64_t now_ms);
+/* Graceful close from ESTABLISHED/CLOSE_WAIT. Closing a connection in
+ * SYN_SENT/SYN_RECEIVED aborts the handshake (state FAILED, error RESET)
+ * so embryonic connections can be reclaimed immediately. */
 ygg_tcp_stack_result ygg_tcp_close(ygg_tcp_conn *connection,
                                    uint64_t now_ms);
 

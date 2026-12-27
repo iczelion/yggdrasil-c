@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -769,12 +770,24 @@ static int socks_parse_addr(const char *value, socks_addr *out, char *err,
                          (unsigned)out->port);
             } else {
                 char ip[46];
+                size_t b;
+                int unspecified = 1;
                 ygg_addr_format(v6, ip);
-                /* the C stack binds IPv4 only; an IPv6 -socks host
-                 * degrades to the wildcard bind */
-                out->ipv4 = 0;
                 snprintf(out->display, sizeof out->display, "[%s]:%u", ip,
                          (unsigned)out->port);
+                for (b = 0; b < sizeof v6; b++)
+                    if (v6[b] != 0)
+                        unspecified = 0;
+                if (!unspecified) {
+                    /* The SOCKS listener is IPv4-only. Refuse an explicit
+                     * IPv6 bind instead of silently widening it to 0.0.0.0;
+                     * [::] still maps to the IPv4 wildcard. */
+                    snprintf(err, errcap,
+                             "listen tcp %s: bind: invalid argument",
+                             out->display);
+                    return 0;
+                }
+                out->ipv4 = 0;
             }
             return 1;
         }
@@ -818,17 +831,39 @@ static int socks_parse_addr(const char *value, socks_addr *out, char *err,
 /* ---- SOCKS unix listener (startup parity; see note in run) ---- */
 
 #ifndef _WIN32
+static volatile int g_socks_unix_stop;
+static pthread_t g_socks_unix_thread;
+static int g_socks_unix_thread_started;
+
 static void *unix_accept_thread(void *arg)
 {
-    int fd = *(int *)arg;
-    free(arg);
-    for (;;) {
-        int c = accept(fd, NULL, NULL);
-        if (c < 0)
+    /* arg is the yggstack (kept alive by the caller; the thread is joined
+     * before the stack is destroyed). Connections are handed to the SOCKS5
+     * server (which takes ownership of the fd) — parity with Go serving
+     * SOCKS over the unix listener. */
+    yggstack *stack = (yggstack *)arg;
+    int fd = g_socks_unix_fd;
+    while (!g_socks_unix_stop) {
+        struct pollfd pfd;
+        int rc;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, 100);
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
             break;
-        /* The C SOCKS5 server is IPv4-TCP based; unix-sock connections
-         * are accepted and dropped (startup semantics match Go). */
-        close(c);
+        }
+        if (rc == 0)
+            continue;
+        if ((pfd.revents & POLLIN) != 0) {
+            int c = accept(fd, NULL, NULL);
+            if (c >= 0)
+                (void)yggstack_socks_add_unix_client(stack, c);
+        } else if (pfd.revents != 0) {
+            break;
+        }
     }
     return NULL;
 }
@@ -929,17 +964,10 @@ static void socks_unix_listen(const char *path)
     }
     g_socks_unix_fd = fd;
     g_socks_unix_path = strdup(path);
-    {
-        int *arg = (int *)malloc(sizeof *arg);
-        pthread_t th;
-        if (arg != NULL) {
-            *arg = fd;
-            if (pthread_create(&th, NULL, unix_accept_thread, arg) == 0)
-                pthread_detach(th);
-            else
-                free(arg);
-        }
-    }
+    g_socks_unix_stop = 0;
+    if (pthread_create(&g_socks_unix_thread, NULL, unix_accept_thread,
+                       g_stack) == 0)
+        g_socks_unix_thread_started = 1;
 #else
     char msg[1024];
     snprintf(msg, sizeof msg, "listen unix %s: bind: not supported", path);
@@ -1413,11 +1441,6 @@ static int yggstack_main_run(int argc, char **argv)
                 if ((k == MAP_LOCAL_TCP || k == MAP_LOCAL_UDP) &&
                     m->first_kind == ADDR_V4)
                     listen_v4 = m->first_v4;
-                list->items[j].manager_index =
-                    (k == MAP_LOCAL_TCP || k == MAP_REMOTE_TCP)
-                        ? (k == MAP_LOCAL_TCP
-                               ? 0 : 0)
-                        : 0;
                 switch (k) {
                 case MAP_LOCAL_TCP:
                     r = yggstack_add_local_tcp(
@@ -1442,7 +1465,10 @@ static int yggstack_main_run(int argc, char **argv)
                         (uint16_t)m->second_port);
                     break;
                 }
-                (void)r;
+                if (r != YGGSTACK_OK) {
+                    panic_at("too many port mappings (limit reached)",
+                             73, 0);
+                }
             }
         }
     }
@@ -1519,6 +1545,17 @@ static int yggstack_main_run(int argc, char **argv)
                              "Starting SOCKS server with socket file %s",
                              socks_value);
             g_socks_is_unix = 1;
+            {
+                int oserr = 0;
+                if (yggstack_start_socks_unix(g_stack, &oserr) !=
+                    YGGSTACK_OK) {
+                    char ebuf[128], msg[768];
+                    go_errno_text(oserr, ebuf, sizeof ebuf);
+                    snprintf(msg, sizeof msg, "listen unix %s: bind: %s",
+                             socks_value, ebuf);
+                    panic_at(msg, 341, 0x30be);
+                }
+            }
             socks_unix_listen(socks_value);
         }
     }
@@ -1546,12 +1583,24 @@ static int yggstack_main_run(int argc, char **argv)
                     } else {
                         memcpy(v6, m->second_v6, 16);
                     }
-                    if (udp)
-                        (void)yggstack_start_udp_forward(
-                            g_stack, e->manager_index, NULL);
-                    else
-                        (void)yggstack_start_tcp_forward(
-                            g_stack, e->manager_index, NULL);
+                    {
+                        yggstack_result sr = udp
+                            ? yggstack_start_udp_forward(
+                                  g_stack, e->manager_index, NULL)
+                            : yggstack_start_tcp_forward(
+                                  g_stack, e->manager_index, NULL);
+                        if (sr != YGGSTACK_OK) {
+                            format_go_addr(listen, sizeof listen, ADDR_NONE,
+                                           0, NULL, m->first_port);
+                            snprintf(msg, sizeof msg,
+                                     "listen %s %s: bind: address already in use",
+                                     udp ? "udp" : "tcp", listen);
+                            if (udp)
+                                panic_mapping(msg, 6, 478, 0, 474, 0);
+                            else
+                                panic_mapping(msg, 5, 450, 0, 447, 0);
+                        }
+                    }
                     format_go_addr(mapped, sizeof mapped, kind, v4, v6,
                                    m->second_port);
                     ygg_logger_infof(
@@ -1618,6 +1667,11 @@ static int yggstack_main_run(int argc, char **argv)
     g_admin = NULL;
     if (g_socks_is_unix && g_socks_unix_fd >= 0) {
 #ifndef _WIN32
+        g_socks_unix_stop = 1;
+        if (g_socks_unix_thread_started) {
+            (void)pthread_join(g_socks_unix_thread, NULL);
+            g_socks_unix_thread_started = 0;
+        }
         shutdown(g_socks_unix_fd, SHUT_RDWR);
         close(g_socks_unix_fd);
         if (g_socks_unix_path != NULL)

@@ -24,8 +24,8 @@ typedef struct ygg_udp_forward_spec {
     uint16_t ygg_port;               /* remote-udp: listen port / local-udp: target port */
 } ygg_udp_forward_spec;
 
-#define YGG_UDP_FORWARD_MAX 16u
-#define YGG_UDP_FORWARD_MAX_FLOWS 64u
+#define YGG_UDP_FORWARD_MAX 64u
+#define YGG_UDP_FORWARD_MAX_FLOWS 256u
 #define YGG_UDP_FORWARD_FLOW_IDLE_MS 60000u
 
 ygg_udp_forward_mgr *ygg_udp_forward_create(ygg_event_loop *loop,
@@ -43,6 +43,10 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
                           const ygg_ip6_view *packet,
                           const ygg_udp_view *udp);
 size_t ygg_udp_forward_count(const ygg_udp_forward_mgr *mgr);
+size_t ygg_udp_forward_local_count(const ygg_udp_forward_mgr *mgr);
+/* Bound host port of the ordinal-th local-udp entry (0 when out of range). */
+uint16_t ygg_udp_forward_local_bound_port(const ygg_udp_forward_mgr *mgr,
+                                          size_t ordinal);
 uint16_t ygg_udp_forward_local_port(const ygg_udp_forward_mgr *mgr,
                                     size_t index);
 void ygg_udp_forward_destroy(ygg_udp_forward_mgr *mgr);

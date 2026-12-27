@@ -369,7 +369,7 @@ static void test_timeout_and_api_errors(void)
     CHECK(ygg_tcp_write(connection, NULL, 1, &accepted, 100)
           == YGG_TCP_STACK_ERR_ARGUMENT, "null write buffer rejected");
 
-    /* Drop the SYN and every retry: 1, 2, 4, 8, 16, then timeout. */
+    /* Drop the SYN and every retry: 1, 2, 4, 8, 16, 32, 60 (cap), then timeout. */
     sim.drop_next[0] = 16;
     /* The first SYN was queued before setting the drop count; consume it as
      * loss by deleting the queued frame without delivering it. */
@@ -392,6 +392,8 @@ static void test_timeout_and_api_errors(void)
     CHECK(ygg_tcp_stack_tick(a.stack, 31100) == YGG_TCP_STACK_OK,
           "fifth retry dropped");
     CHECK(ygg_tcp_stack_tick(a.stack, 63100) == YGG_TCP_STACK_OK,
+          "sixth retry dropped");
+    CHECK(ygg_tcp_stack_tick(a.stack, 123100) == YGG_TCP_STACK_OK,
           "connection times out after retry budget");
     CHECK(ygg_tcp_conn_get_state(connection) == YGG_TCP_STATE_FAILED,
           "timed-out connection failed");
@@ -409,10 +411,223 @@ static void test_timeout_and_api_errors(void)
     ygg_keystore_destroy(b.store);
 }
 
+
+static int endpoints_pair(endpoint *a, endpoint *b, simulator *sim,
+                          const uint8_t *key_a, const uint8_t *key_b)
+{
+    int init_a = endpoint_init(a, sim, NULL, 0, key_a, key_b);
+    if (!init_a) {
+        endpoint_destroy(a);
+        return 0;
+    }
+    int init_b = endpoint_init(b, sim, a, 1, key_b, key_a);
+    if (!init_b) {
+        endpoint_destroy(a);
+        endpoint_destroy(b);
+        return 0;
+    }
+    a->peer = b;
+    return 1;
+}
+
+static void test_simultaneous_open(void)
+{
+    simulator sim;
+    endpoint a, b;
+    uint8_t key_a[32], key_b[32], addr_a[16], addr_b[16];
+    ygg_tcp_conn *conn_a = NULL, *conn_b = NULL;
+    uint8_t buffer[32];
+    size_t received = 0;
+    memset(&sim, 0, sizeof sim);
+    make_key(key_a, 0x31);
+    make_key(key_b, 0x47);
+    ygg_addr_for_key(key_a, addr_a);
+    ygg_addr_for_key(key_b, addr_b);
+    CHECK(endpoints_pair(&a, &b, &sim, key_a, key_b), "simultaneous endpoints init");
+    if (a.stack == NULL || b.stack == NULL) return;
+
+    /* Both sides dial each other on mirrored ports at the same instant. */
+    CHECK(ygg_tcp_connect(a.stack, addr_b, 5000, 40000, 100, &conn_a)
+          == YGG_TCP_STACK_OK, "A simultaneous open starts");
+    CHECK(ygg_tcp_connect(b.stack, addr_a, 40000, 5000, 100, &conn_b)
+          == YGG_TCP_STACK_OK, "B simultaneous open starts");
+    sim_pump(&sim, 100);
+    CHECK(ygg_tcp_conn_get_state(conn_a) == YGG_TCP_STATE_ESTABLISHED,
+          "A completes simultaneous open");
+    CHECK(ygg_tcp_conn_get_state(conn_b) == YGG_TCP_STATE_ESTABLISHED,
+          "B completes simultaneous open");
+    CHECK(sim.delivery_errors == 0, "simultaneous open passes netif");
+
+    CHECK(ygg_tcp_write(conn_a, "ping", 4, &received, 110) == YGG_TCP_STACK_OK,
+          "A writes after simultaneous open");
+    sim_pump(&sim, 110);
+    CHECK(ygg_tcp_read(conn_b, buffer, sizeof buffer, &received, 110)
+          == YGG_TCP_STACK_OK && received == 4 &&
+          memcmp(buffer, "ping", 4) == 0, "B reads A stream");
+    CHECK(ygg_tcp_write(conn_b, "pong", 4, &received, 120) == YGG_TCP_STACK_OK,
+          "B writes after simultaneous open");
+    sim_pump(&sim, 120);
+    CHECK(ygg_tcp_read(conn_a, buffer, sizeof buffer, &received, 120)
+          == YGG_TCP_STACK_OK && received == 4 &&
+          memcmp(buffer, "pong", 4) == 0, "A reads B stream");
+
+    CHECK(ygg_tcp_close(conn_a, 200) == YGG_TCP_STACK_OK, "A closes");
+    sim_pump(&sim, 200);
+    CHECK(ygg_tcp_read(conn_b, buffer, sizeof buffer, &received, 200)
+          == YGG_TCP_STACK_EOF, "B observes A FIN");
+    CHECK(ygg_tcp_close(conn_b, 210) == YGG_TCP_STACK_OK, "B closes");
+    sim_pump(&sim, 210);
+    CHECK(ygg_tcp_stack_tick(a.stack, 210 + YGG_TCP_STACK_TIME_WAIT_MS)
+          == YGG_TCP_STACK_OK, "A TIME_WAIT expires");
+    CHECK(ygg_tcp_conn_release(conn_a) == YGG_TCP_STACK_OK, "A released");
+    CHECK(ygg_tcp_conn_release(conn_b) == YGG_TCP_STACK_OK, "B released");
+
+    ygg_tcp_stack_destroy(a.stack);
+    ygg_tcp_stack_destroy(b.stack);
+    ygg_netif_destroy(a.netif);
+    ygg_netif_destroy(b.netif);
+    ygg_keystore_destroy(a.store);
+    ygg_keystore_destroy(b.store);
+}
+
+static void test_many_segments_in_flight(void)
+{
+    simulator sim;
+    endpoint a, b;
+    uint8_t key_a[32], key_b[32], addr_b[16];
+    ygg_tcp_listener *listener;
+    ygg_tcp_conn *client = NULL, *server = NULL;
+    uint8_t *sent, *received_buf;
+    size_t total = 60000, sent_count = 0, received_count = 0;
+    uint64_t now = 100;
+    unsigned guard = 0;
+    memset(&sim, 0, sizeof sim);
+    make_key(key_a, 0x52);
+    make_key(key_b, 0x68);
+    ygg_addr_for_key(key_b, addr_b);
+    CHECK(endpoints_pair(&a, &b, &sim, key_a, key_b), "bulk endpoints init");
+    if (a.stack == NULL || b.stack == NULL) return;
+    listener = ygg_tcp_listen(b.stack, 8080, 4);
+    CHECK(listener != NULL, "bulk listener");
+    if (listener == NULL) return;
+    sent = (uint8_t *)malloc(total);
+    received_buf = (uint8_t *)malloc(total);
+    CHECK(sent != NULL && received_buf != NULL, "bulk buffers");
+    if (sent == NULL || received_buf == NULL) {
+        free(sent);
+        free(received_buf);
+        return;
+    }
+    for (size_t i = 0; i < total; i++)
+        sent[i] = (uint8_t)(i * 31u + 7u);
+
+    CHECK(ygg_tcp_connect(a.stack, addr_b, 8080, 0, now, &client)
+          == YGG_TCP_STACK_OK, "bulk connect starts");
+    sim_pump(&sim, now);
+    CHECK(ygg_tcp_accept(listener, &server) == YGG_TCP_STACK_OK,
+          "bulk accept");
+
+    /* Fill the send buffer: many segments must be queued before any ACK
+     * comes back (the old stack queued exactly one). */
+    {
+        size_t accepted = 0;
+        CHECK(ygg_tcp_write(client, sent, total, &accepted, now)
+              == YGG_TCP_STACK_OK && accepted > 0, "bulk first write");
+        sent_count = accepted;
+        CHECK(sim.queued >= 8,
+              "multiple segments in flight before ACKs");
+    }
+
+    while (received_count < total && guard++ < 100000u) {
+        size_t accepted = 0, got = 0;
+        now += 5;
+        if (sent_count < total) {
+            ygg_tcp_stack_result rc = ygg_tcp_write(client, sent + sent_count,
+                                                    total - sent_count,
+                                                    &accepted, now);
+            CHECK(rc == YGG_TCP_STACK_OK || rc == YGG_TCP_STACK_WOULD_BLOCK,
+                  "bulk write progresses");
+            sent_count += accepted;
+        }
+        (void)ygg_tcp_stack_tick(a.stack, now);
+        (void)ygg_tcp_stack_tick(b.stack, now);
+        sim_pump(&sim, now);
+        if (ygg_tcp_read(server, received_buf + received_count,
+                         total - received_count, &got, now)
+            == YGG_TCP_STACK_OK)
+            received_count += got;
+        sim_pump(&sim, now);
+    }
+    CHECK(received_count == total, "bulk stream delivered whole");
+    CHECK(memcmp(sent, received_buf, total) == 0, "bulk stream content intact");
+    CHECK(sim.dropped == 0, "bulk stream without loss");
+
+    free(sent);
+    free(received_buf);
+    ygg_tcp_listener_close(listener);
+    ygg_tcp_stack_destroy(a.stack);
+    ygg_tcp_stack_destroy(b.stack);
+    ygg_netif_destroy(a.netif);
+    ygg_netif_destroy(b.netif);
+    ygg_keystore_destroy(a.store);
+    ygg_keystore_destroy(b.store);
+}
+
+static void test_rto_shrinks_after_clean_handshake(void)
+{
+    simulator sim;
+    endpoint a, b;
+    uint8_t key_a[32], key_b[32], addr_b[16];
+    ygg_tcp_listener *listener;
+    ygg_tcp_conn *client = NULL, *server = NULL;
+    size_t accepted = 0;
+    memset(&sim, 0, sizeof sim);
+    make_key(key_a, 0x71);
+    make_key(key_b, 0x0d);
+    ygg_addr_for_key(key_b, addr_b);
+    CHECK(endpoints_pair(&a, &b, &sim, key_a, key_b), "rto endpoints init");
+    if (a.stack == NULL || b.stack == NULL) return;
+    listener = ygg_tcp_listen(b.stack, 8080, 4);
+    CHECK(listener != NULL, "rto listener");
+    if (listener == NULL) return;
+
+    /* Handshake delivered with a 50 ms RTT and no retransmission: the
+     * estimator must pull the RTO down to the 200 ms floor. */
+    CHECK(ygg_tcp_connect(a.stack, addr_b, 8080, 0, 100, &client)
+          == YGG_TCP_STACK_OK, "rto connect starts");
+    sim_pump(&sim, 150);
+    CHECK(ygg_tcp_accept(listener, &server) == YGG_TCP_STACK_OK, "rto accept");
+    CHECK(ygg_tcp_conn_get_state(client) == YGG_TCP_STATE_ESTABLISHED,
+          "rto client established");
+
+    sim.drop_next[0] = 1;
+    CHECK(ygg_tcp_write(client, "x", 1, &accepted, 1000)
+          == YGG_TCP_STACK_OK && accepted == 1, "rto probe write");
+    CHECK(sim.dropped == 1, "rto probe segment dropped");
+    CHECK(ygg_tcp_stack_tick(a.stack, 1150) == YGG_TCP_STACK_OK,
+          "rto tick before deadline");
+    CHECK(sim.queued == 0, "no retransmit before estimated deadline");
+    CHECK(ygg_tcp_stack_tick(a.stack, 1250) == YGG_TCP_STACK_OK,
+          "rto tick after deadline");
+    CHECK(sim.queued == 1,
+          "retransmit fires near estimated RTO, not the 1 s default");
+
+    ygg_tcp_listener_close(listener);
+    ygg_tcp_stack_destroy(a.stack);
+    ygg_tcp_stack_destroy(b.stack);
+    ygg_netif_destroy(a.netif);
+    ygg_netif_destroy(b.netif);
+    ygg_keystore_destroy(a.store);
+    ygg_keystore_destroy(b.store);
+}
+
 int main(void)
 {
     test_handshake_stream_and_close();
     test_timeout_and_api_errors();
+    test_simultaneous_open();
+    test_many_segments_in_flight();
+    test_rto_shrinks_after_clean_handshake();
     printf("tcp_stack_checks=%d tcp_stack_fails=%d\n", checks, fails);
     return fails != 0;
 }

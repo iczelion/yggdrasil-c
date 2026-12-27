@@ -1,7 +1,8 @@
 /* yggstack-c: hostname resolution for the SOCKS5 gateway.
  * Order matches yggstack 1.0.7: built-in <64-hex-pubkey>.pk.ygg names,
- * then AAAA queries to the configured Yggdrasil -nameserver over the
- * project UDP stack. No host-DNS fallback. */
+ * then — with a configured -nameserver — AAAA queries to it over the
+ * project UDP stack, or — without one — the host system resolver (Go's
+ * net.Resolver default). Queries run concurrently (no single flight). */
 #ifndef YGGDRASIL_DNS_H
 #define YGGDRASIL_DNS_H
 
@@ -46,9 +47,10 @@ void ygg_dns_resolver_destroy(ygg_dns_resolver *resolver);
 
 #define YGG_DNS_RESOLVER_BUSY (-2)
 
-/* Start resolving `hostname` at server:port. Returns 1 when accepted (poll
- * for the result), YGG_DNS_RESOLVER_BUSY while another query is in flight,
- * 0 on argument errors. Cache hits complete immediately. */
+/* Start resolving `hostname` at server:port. Returns 1 when accepted
+ * (poll for the result; a query for the same name joins the one already
+ * in flight), YGG_DNS_RESOLVER_BUSY only when DNS_MAX_PENDING queries are
+ * already running, 0 on argument errors. Cache hits complete immediately. */
 int ygg_dns_resolver_start(ygg_dns_resolver *resolver, const char *hostname,
                            const uint8_t server[16], uint16_t server_port);
 
@@ -56,8 +58,15 @@ int ygg_dns_resolver_start(ygg_dns_resolver *resolver, const char *hostname,
 #define YGG_DNS_RESOLVER_DONE 1
 #define YGG_DNS_RESOLVER_FAILED (-1)
 
-/* Poll the in-flight query; drives retransmission/timeout. Only reports
- * DONE/FAILED when the in-flight query matches `hostname`. */
+/* Start a host-system resolution of `hostname` on a worker thread (the
+ * -nameserver-unset fallback) and cache the result. Returns 1 when the
+ * result is cached, running, or newly started; 0 on argument errors or
+ * when every worker slot is busy. */
+int ygg_dns_resolver_start_host(ygg_dns_resolver *resolver,
+                                const char *hostname);
+
+/* Poll the query for `hostname`; drives retransmission/timeout. Reports
+ * DONE/FAILED for that name only, PENDING while in flight (or unknown). */
 int ygg_dns_resolver_poll(ygg_dns_resolver *resolver, uint64_t now_ms,
                           const char *hostname, uint8_t address_out[16]);
 

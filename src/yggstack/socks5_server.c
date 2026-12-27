@@ -34,7 +34,7 @@ typedef int socks_socket;
 #define SOCKS_LISTEN_BACKLOG 32
 #define SOCKS_ACCEPTS_PER_TURN 8u
 #define SOCKS_UDP_DATAGRAMS_PER_TURN 8u
-#define SOCKS_UDP_MAX_FLOWS 32u
+#define SOCKS_UDP_MAX_FLOWS 64u
 #define SOCKS_UDP_FLOW_TTL_MS 60000u
 #define SOCKS_UDP_HOST_CAPACITY 65507u
 #define SOCKS_UDP_PACKET_CAPACITY (YGG_IP6_HEADER_SIZE + YGG_IP6_MAX_PAYLOAD)
@@ -87,6 +87,7 @@ typedef struct socks5_client {
     int host_eof;
     int remote_eof;
     int host_write_shutdown;
+    int is_unix;
     int tcp_close_requested;
     int close_after_flush;
 } socks5_client;
@@ -554,6 +555,13 @@ static int client_start_udp_associate(socks5_client *client,
                                       const ygg_socks5_request *request)
 {
     socks_socket udp_socket;
+    if (client->is_unix) {
+        /* The Go library derives the UDP bind address from the TCP
+         * listener's local address; a UNIX listener has none, so it
+         * replies with server failure. Mirror that. */
+        return client_udp_association_failure(
+            client, YGG_SOCKS5_REP_GENERAL_FAILURE);
+    }
     struct sockaddr_in local_address;
     struct sockaddr_in advertised_address;
     ygg_event_id watch_id = 0;
@@ -801,9 +809,10 @@ static int server_dns_send(void *context, uint16_t source_port,
 }
 
 /* YggStack 1.0.7 resolution order: built-in <64-hex>.pk.ygg names, then
- * AAAA through the configured -nameserver over the Yggdrasil UDP stack.
- * No host-DNS fallback. Returns 1 with the address filled, 0 with
- * *pending_out=1 while the nameserver query is in flight, 0 otherwise. */
+ * AAAA through the configured -nameserver over the Yggdrasil UDP stack;
+ * with no -nameserver, the host system resolver (Go's net.Resolver
+ * default when its Dial is unset). Returns 1 with the address filled, 0
+ * with *pending_out=1 while the query is in flight, 0 otherwise. */
 static int resolve_target(ygg_socks5_server *server, const char *hostname,
                           uint8_t destination[16], int *pending_out)
 {
@@ -813,8 +822,21 @@ static int resolve_target(ygg_socks5_server *server, const char *hostname,
     *pending_out = 0;
     if (ygg_dns_parse_pkygg(hostname, destination))
         return 1;
-    if (!server->nameserver_set)
+    if (!server->nameserver_set) {
+        if (ygg_dns_resolver_start_host(server->resolver, hostname) == 0)
+            return 0;
+        *pending_out = 1;
+        status = ygg_dns_resolver_poll(server->resolver, iw_now_ms(),
+                                       hostname, result);
+        if (status == YGG_DNS_RESOLVER_DONE) {
+            *pending_out = 0;
+            memcpy(destination, result, 16);
+            return 1;
+        }
+        if (status == YGG_DNS_RESOLVER_FAILED)
+            *pending_out = 0;
         return 0;
+    }
     start = ygg_dns_resolver_start(server->resolver, hostname,
                                    server->nameserver_addr,
                                    server->nameserver_port);
@@ -1124,13 +1146,19 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
     if (client->phase == CLIENT_RESOLVING) {
         uint8_t destination[16];
         int status;
-        if (now_ms - client->resolve_started_ms >= 6000u)
+        if (now_ms - client->resolve_started_ms >= 15000u)
             status = YGG_DNS_RESOLVER_FAILED;
-        else {
+        else if (client->server->nameserver_set) {
             (void)ygg_dns_resolver_start(client->server->resolver,
                                          client->resolve_domain,
                                          client->server->nameserver_addr,
                                          client->server->nameserver_port);
+            status = ygg_dns_resolver_poll(client->server->resolver, now_ms,
+                                           client->resolve_domain,
+                                           destination);
+        } else {
+            (void)ygg_dns_resolver_start_host(client->server->resolver,
+                                              client->resolve_domain);
             status = ygg_dns_resolver_poll(client->server->resolver, now_ms,
                                            client->resolve_domain,
                                            destination);
@@ -1318,7 +1346,7 @@ static void server_poll_timer(ygg_event_loop *loop, ygg_event_id timer_id,
 }
 
 static void server_accept_client(ygg_socks5_server *server,
-                                 socks_socket socket)
+                                 socks_socket socket, int is_unix)
 {
     socks5_client *client;
     ygg_event_id watch_id = 0;
@@ -1347,27 +1375,37 @@ static void server_accept_client(ygg_socks5_server *server,
     client->socket = socket;
     client->udp_socket = SOCKS_INVALID_SOCKET;
     client->phase = CLIENT_PROTOCOL;
+    client->is_unix = is_unix;
+    if (is_unix) {
+        /* An AF_UNIX peer has no IPv4 identity; use a loopback placeholder.
+         * UDP ASSOCIATE is refused for such clients, so control_peer is
+         * never load-bearing on this path. */
+        memset(&client->control_peer, 0, sizeof client->control_peer);
+        client->control_peer.sin_family = AF_INET;
+        client->control_peer.sin_addr.s_addr = htonl(0x7f000001u);
+    } else {
 #ifdef _WIN32
-    {
-        int peer_length = (int)sizeof client->control_peer;
-        if (getpeername(socket, (struct sockaddr *)&client->control_peer,
-                        &peer_length) != 0) {
-            server->last_os_error = socket_last_error();
-            client_free(client);
-            return;
+        {
+            int peer_length = (int)sizeof client->control_peer;
+            if (getpeername(socket, (struct sockaddr *)&client->control_peer,
+                            &peer_length) != 0) {
+                server->last_os_error = socket_last_error();
+                client_free(client);
+                return;
+            }
         }
-    }
 #else
-    {
-        socklen_t peer_length = (socklen_t)sizeof client->control_peer;
-        if (getpeername(socket, (struct sockaddr *)&client->control_peer,
-                        &peer_length) != 0) {
-            server->last_os_error = socket_last_error();
-            client_free(client);
-            return;
+        {
+            socklen_t peer_length = (socklen_t)sizeof client->control_peer;
+            if (getpeername(socket, (struct sockaddr *)&client->control_peer,
+                            &peer_length) != 0) {
+                server->last_os_error = socket_last_error();
+                client_free(client);
+                return;
+            }
         }
-    }
 #endif
+    }
     client->protocol = ygg_socks5_session_create();
     if (client->protocol == NULL) {
         client_free(client);
@@ -1384,6 +1422,27 @@ static void server_accept_client(ygg_socks5_server *server,
     client->watch_id = watch_id;
     server->sessions[i] = client;
 }
+
+#ifndef _WIN32
+int ygg_socks5_server_add_unix_client(ygg_socks5_server *server, int fd)
+{
+    size_t before = 0, after = 0, i;
+    if (server == NULL || fd < 0)
+        return 0;
+    if (server->closed) {
+        socket_close((socks_socket)fd);
+        return 0;
+    }
+    for (i = 0; i < YGG_SOCKS5_SERVER_MAX_SESSIONS; i++)
+        if (server->sessions[i] != NULL)
+            before++;
+    server_accept_client(server, (socks_socket)fd, 1);
+    for (i = 0; i < YGG_SOCKS5_SERVER_MAX_SESSIONS; i++)
+        if (server->sessions[i] != NULL)
+            after++;
+    return after > before;
+}
+#endif
 
 static void server_listener_event(ygg_event_loop *loop, ygg_event_id watch_id,
                                   ygg_event_socket event_socket,
@@ -1410,7 +1469,7 @@ static void server_listener_event(ygg_event_loop *loop, ygg_event_id watch_id,
                 server->last_os_error = error;
             return;
         }
-        server_accept_client(server, socket);
+        server_accept_client(server, socket, 0);
     }
 }
 
@@ -1542,6 +1601,52 @@ static int create_listener(ygg_socks5_server *server,
     return 1;
 }
 
+static ygg_socks5_server *server_allocate(ygg_event_loop *loop,
+                                          ygg_tcp_stack *stack,
+                                          ygg_netif *netif)
+{
+    ygg_socks5_server *server;
+    server = (ygg_socks5_server *)calloc(1, sizeof *server);
+    if (server == NULL)
+        return NULL;
+    server->listener = SOCKS_INVALID_SOCKET;
+    server->loop = loop;
+    server->stack = stack;
+    server->netif = netif;
+    server->next_udp_stack_port = (uint16_t)(49152u +
+        ((uint32_t)iw_now_ms() % 16384u));
+    server->udp_packet_buffer = (uint8_t *)malloc(SOCKS_UDP_PACKET_CAPACITY);
+    server->udp_segment_buffer = (uint8_t *)malloc(YGG_IP6_MAX_PAYLOAD);
+    server->udp_host_buffer = (uint8_t *)malloc(SOCKS_UDP_HOST_CAPACITY);
+    if (server->udp_packet_buffer == NULL ||
+        server->udp_segment_buffer == NULL ||
+        server->udp_host_buffer == NULL) {
+        free(server->udp_host_buffer);
+        free(server->udp_segment_buffer);
+        free(server->udp_packet_buffer);
+        free(server);
+        return NULL;
+    }
+    server->resolver = ygg_dns_resolver_create(server_dns_send, server);
+    if (server->resolver == NULL) {
+        free(server->udp_host_buffer);
+        free(server->udp_segment_buffer);
+        free(server->udp_packet_buffer);
+        free(server);
+        return NULL;
+    }
+    return server;
+}
+
+static void server_free_unstarted(ygg_socks5_server *server)
+{
+    free(server->udp_host_buffer);
+    free(server->udp_segment_buffer);
+    free(server->udp_packet_buffer);
+    ygg_dns_resolver_destroy(server->resolver);
+    free(server);
+}
+
 ygg_socks5_server_result ygg_socks5_server_create(
     ygg_event_loop *loop, ygg_tcp_stack *stack, ygg_netif *netif,
     uint32_t bind_ipv4_host_order, uint16_t port,
@@ -1559,43 +1664,14 @@ ygg_socks5_server_result ygg_socks5_server_create(
         return YGG_SOCKS5_SERVER_ERR_ARGUMENT;
     if (iw_tcp_init() != 0)
         return YGG_SOCKS5_SERVER_ERR_SOCKET;
-    server = (ygg_socks5_server *)calloc(1, sizeof *server);
+    server = server_allocate(loop, stack, netif);
     if (server == NULL)
         return YGG_SOCKS5_SERVER_ERR_NOMEM;
-    server->listener = SOCKS_INVALID_SOCKET;
-    server->loop = loop;
-    server->stack = stack;
-    server->netif = netif;
     server->bind_ipv4_host_order = bind_ipv4_host_order;
-    server->next_udp_stack_port = (uint16_t)(49152u +
-        ((uint32_t)iw_now_ms() % 16384u));
-    server->udp_packet_buffer = (uint8_t *)malloc(SOCKS_UDP_PACKET_CAPACITY);
-    server->udp_segment_buffer = (uint8_t *)malloc(YGG_IP6_MAX_PAYLOAD);
-    server->udp_host_buffer = (uint8_t *)malloc(SOCKS_UDP_HOST_CAPACITY);
-    if (server->udp_packet_buffer == NULL ||
-        server->udp_segment_buffer == NULL ||
-        server->udp_host_buffer == NULL) {
-        free(server->udp_host_buffer);
-        free(server->udp_segment_buffer);
-        free(server->udp_packet_buffer);
-        free(server);
-        return YGG_SOCKS5_SERVER_ERR_NOMEM;
-    }
-    server->resolver = ygg_dns_resolver_create(server_dns_send, server);
-    if (server->resolver == NULL) {
-        free(server->udp_host_buffer);
-        free(server->udp_segment_buffer);
-        free(server->udp_packet_buffer);
-        free(server);
-        return YGG_SOCKS5_SERVER_ERR_NOMEM;
-    }
     if (!create_listener(server, bind_ipv4_host_order, port, &os_error)) {
         if (os_error_out != NULL)
             *os_error_out = os_error;
-        free(server->udp_host_buffer);
-        free(server->udp_segment_buffer);
-        free(server->udp_packet_buffer);
-        free(server);
+        server_free_unstarted(server);
         return YGG_SOCKS5_SERVER_ERR_SOCKET;
     }
     loop_result = ygg_event_loop_add_socket(
@@ -1604,10 +1680,7 @@ ygg_socks5_server_result ygg_socks5_server_create(
         server_listener_event, server, &server->listener_watch_id);
     if (loop_result != YGG_EVENT_LOOP_OK) {
         socket_close(server->listener);
-        free(server->udp_host_buffer);
-        free(server->udp_segment_buffer);
-        free(server->udp_packet_buffer);
-        free(server);
+        server_free_unstarted(server);
         return YGG_SOCKS5_SERVER_ERR_EVENT_LOOP;
     }
     loop_result = ygg_event_loop_add_timer(
@@ -1616,10 +1689,34 @@ ygg_socks5_server_result ygg_socks5_server_create(
     if (loop_result != YGG_EVENT_LOOP_OK) {
         (void)ygg_event_loop_remove_socket(loop, server->listener_watch_id);
         socket_close(server->listener);
-        free(server->udp_host_buffer);
-        free(server->udp_segment_buffer);
-        free(server->udp_packet_buffer);
-        free(server);
+        server_free_unstarted(server);
+        return YGG_SOCKS5_SERVER_ERR_EVENT_LOOP;
+    }
+    *server_out = server;
+    return YGG_SOCKS5_SERVER_OK;
+}
+
+ygg_socks5_server_result ygg_socks5_server_create_no_listener(
+    ygg_event_loop *loop, ygg_tcp_stack *stack, ygg_netif *netif,
+    ygg_socks5_server **server_out)
+{
+    ygg_socks5_server *server;
+    ygg_event_loop_result loop_result;
+    if (server_out != NULL)
+        *server_out = NULL;
+    if (loop == NULL || stack == NULL || netif == NULL ||
+        server_out == NULL)
+        return YGG_SOCKS5_SERVER_ERR_ARGUMENT;
+    if (iw_tcp_init() != 0)
+        return YGG_SOCKS5_SERVER_ERR_SOCKET;
+    server = server_allocate(loop, stack, netif);
+    if (server == NULL)
+        return YGG_SOCKS5_SERVER_ERR_NOMEM;
+    loop_result = ygg_event_loop_add_timer(
+        loop, YGG_SOCKS5_SERVER_POLL_INTERVAL_MS,
+        server_poll_timer, server, &server->timer_id);
+    if (loop_result != YGG_EVENT_LOOP_OK) {
+        server_free_unstarted(server);
         return YGG_SOCKS5_SERVER_ERR_EVENT_LOOP;
     }
     *server_out = server;

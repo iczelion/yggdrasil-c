@@ -1,6 +1,9 @@
 /* yggdrasil-c: cooperative, allocation-bounded TCP over the virtual IPv6 netif.
- * Scope: IPv6 base-header TCP only; one outstanding data segment per flow,
- * cumulative ACKs, a fixed receive window, retransmission, and orderly FIN. */
+ * Scope: IPv6 base-header TCP only; multiple segments in flight up to the peer
+ * window, cumulative ACKs with go-back-N retransmission, an RFC6298-style RTO
+ * estimator, a fixed receive window, and orderly FIN. Simultaneous open is
+ * supported. Window scaling / SACK / timestamps are parsed and ignored: we
+ * never offer them in our SYN, so peers must not use them either. */
 #include "yggstack/tcp_stack.h"
 #include "yggdrasil/addr.h"
 #include "yggstack/tcp_wire.h"
@@ -14,6 +17,9 @@
 #define YGG_TCP_EPHEMERAL_FIRST 49152u
 #define YGG_TCP_EPHEMERAL_LAST 65535u
 #define YGG_TCP_MAX_RTO_MS 60000u
+#define YGG_TCP_MIN_RTO_MS 200u
+#define YGG_TCP_SYN_MAX_RETRIES 6u
+#define YGG_TCP_DATA_MAX_RETRIES 12u
 
 typedef enum ygg_tcp_out_kind {
     YGG_TCP_OUT_NONE = 0,
@@ -21,6 +27,19 @@ typedef enum ygg_tcp_out_kind {
     YGG_TCP_OUT_DATA,
     YGG_TCP_OUT_FIN
 } ygg_tcp_out_kind;
+
+/* One in-flight segment (SYN/FIN consume one sequence number, DATA consumes
+ * `length`). The list is in sequence order; the head is the oldest unacked
+ * segment and drives the retransmission timer. */
+typedef struct ygg_tcp_segment {
+    struct ygg_tcp_segment *next;
+    ygg_tcp_out_kind kind;
+    uint32_t seq;
+    size_t length;
+    size_t ring_pos;
+    uint64_t sent_at_ms;
+    int retransmitted;
+} ygg_tcp_segment;
 
 struct ygg_tcp_listener {
     struct ygg_tcp_listener *next;
@@ -48,13 +67,17 @@ struct ygg_tcp_conn {
     uint32_t snd_una;
     uint32_t snd_nxt;
     uint32_t rcv_nxt;
-    uint32_t out_seq;
-    size_t out_length;
-    ygg_tcp_out_kind out_kind;
-    uint64_t retransmit_at;
     uint64_t time_wait_until;
     uint32_t rto_ms;
+    uint32_t srtt_ms;
+    uint32_t rttvar_ms;
     unsigned retries;
+    unsigned dupacks;
+    int fin_queued;
+
+    ygg_tcp_segment *segments;
+    size_t tx_send_pos;
+    size_t tx_unsent_length;
 
     uint16_t peer_mss;
     uint16_t peer_window;
@@ -148,8 +171,20 @@ static ygg_tcp_conn *connection_allocate(ygg_tcp_stack *stack)
     return connection;
 }
 
+static void segments_free(ygg_tcp_conn *connection)
+{
+    ygg_tcp_segment *segment = connection->segments;
+    while (segment != NULL) {
+        ygg_tcp_segment *next = segment->next;
+        free(segment);
+        segment = next;
+    }
+    connection->segments = NULL;
+}
+
 static void connection_memory_free(ygg_tcp_conn *connection)
 {
+    segments_free(connection);
     free(connection->tx_buffer);
     free(connection->rx_buffer);
     free(connection);
@@ -191,8 +226,7 @@ static void connection_fail(ygg_tcp_conn *connection,
         connection->state == YGG_TCP_STATE_FAILED)
         return;
     listener_detach(connection);
-    connection->out_kind = YGG_TCP_OUT_NONE;
-    connection->out_length = 0;
+    segments_free(connection);
     connection->state = YGG_TCP_STATE_FAILED;
     connection->error = error;
 }
@@ -306,10 +340,57 @@ static ygg_tcp_stack_result send_ack(ygg_tcp_conn *connection)
                         receive_window(connection), NULL, 0, NULL, 0);
 }
 
-static ygg_tcp_stack_result send_outstanding(ygg_tcp_conn *connection)
+static int segment_is_linked(const ygg_tcp_conn *connection,
+                             const ygg_tcp_segment *segment)
 {
-    uint16_t flags = 0;
-    uint32_t acknowledgment = 0;
+    const ygg_tcp_segment *cursor = connection->segments;
+    while (cursor != NULL) {
+        if (cursor == segment)
+            return 1;
+        cursor = cursor->next;
+    }
+    return 0;
+}
+
+static uint32_t estimated_rto(const ygg_tcp_conn *connection)
+{
+    uint32_t rto;
+    if (connection->srtt_ms == 0)
+        return YGG_TCP_STACK_DEFAULT_RTO_MS;
+    rto = connection->srtt_ms + 4u * connection->rttvar_ms;
+    if (rto < YGG_TCP_MIN_RTO_MS)
+        rto = YGG_TCP_MIN_RTO_MS;
+    if (rto > YGG_TCP_MAX_RTO_MS)
+        rto = YGG_TCP_MAX_RTO_MS;
+    return rto;
+}
+
+/* RFC6298-style estimator in whole milliseconds (the 200 ms floor absorbs
+ * the granularity). Karn's algorithm: callers only pass samples from
+ * segments that were never retransmitted. */
+static void rtt_update(ygg_tcp_conn *connection, uint64_t sample_ms)
+{
+    uint32_t sample = sample_ms > 60000u ? 60000u : (uint32_t)sample_ms;
+    if (sample == 0)
+        sample = 1;
+    if (connection->srtt_ms == 0) {
+        connection->srtt_ms = sample;
+        connection->rttvar_ms = sample / 2u;
+    } else {
+        uint32_t error = sample > connection->srtt_ms
+                             ? sample - connection->srtt_ms
+                             : connection->srtt_ms - sample;
+        connection->rttvar_ms = (3u * connection->rttvar_ms + error) / 4u;
+        connection->srtt_ms = (7u * connection->srtt_ms + sample) / 8u;
+    }
+    connection->rto_ms = estimated_rto(connection);
+}
+
+static ygg_tcp_stack_result transmit_segment(ygg_tcp_conn *connection,
+                                             const ygg_tcp_segment *segment)
+{
+    uint16_t flags;
+    uint32_t acknowledgment;
     uint16_t window = receive_window(connection);
     uint8_t mss_option[4];
     const uint8_t *options = NULL;
@@ -317,9 +398,10 @@ static ygg_tcp_stack_result send_outstanding(ygg_tcp_conn *connection)
     const uint8_t *payload = NULL;
     size_t payload_length = 0;
 
-    switch (connection->out_kind) {
+    switch (segment->kind) {
     case YGG_TCP_OUT_SYN:
         flags = YGG_TCP_FLAG_SYN;
+        acknowledgment = 0;
         if (connection->state == YGG_TCP_STATE_SYN_RECEIVED) {
             flags |= YGG_TCP_FLAG_ACK;
             acknowledgment = connection->rcv_nxt;
@@ -334,46 +416,105 @@ static ygg_tcp_stack_result send_outstanding(ygg_tcp_conn *connection)
     case YGG_TCP_OUT_DATA:
         flags = YGG_TCP_FLAG_ACK | YGG_TCP_FLAG_PSH;
         acknowledgment = connection->rcv_nxt;
-        payload = connection->tx_buffer + connection->tx_head;
-        payload_length = connection->out_length;
+        payload = connection->tx_buffer + segment->ring_pos;
+        payload_length = segment->length;
         break;
     case YGG_TCP_OUT_FIN:
+    default:
         flags = YGG_TCP_FLAG_ACK | YGG_TCP_FLAG_FIN;
         acknowledgment = connection->rcv_nxt;
         break;
-    case YGG_TCP_OUT_NONE:
-    default:
-        return YGG_TCP_STACK_ERR_STATE;
     }
     return emit_segment(connection->stack, connection->stack->local_address,
                         connection->remote_address, connection->local_port,
-                        connection->remote_port, connection->out_seq,
-                        acknowledgment, flags, window, options,
-                        options_length, payload, payload_length);
+                        connection->remote_port, segment->seq, acknowledgment,
+                        flags, window, options, options_length, payload,
+                        payload_length);
 }
 
-static ygg_tcp_stack_result start_outstanding(ygg_tcp_conn *connection,
-                                              ygg_tcp_out_kind kind,
-                                              size_t length,
-                                              uint64_t now_ms)
+/* Queue a segment at snd_nxt and transmit it. The segment may be freed by a
+ * reentrant ACK during transmit (loopback delivery), so nothing may touch it
+ * after the transmit call. */
+static ygg_tcp_stack_result segment_queue(ygg_tcp_conn *connection,
+                                          ygg_tcp_out_kind kind,
+                                          size_t length, size_t ring_pos,
+                                          uint64_t now_ms)
 {
+    ygg_tcp_segment *segment;
+    ygg_tcp_segment **link;
     ygg_tcp_stack_result result;
-    if (connection->out_kind != YGG_TCP_OUT_NONE)
-        return YGG_TCP_STACK_ERR_STATE;
-    connection->out_kind = kind;
-    connection->out_length = length;
-    connection->out_seq = connection->snd_nxt;
-    if (kind == YGG_TCP_OUT_SYN || kind == YGG_TCP_OUT_FIN)
-        connection->snd_nxt++;
-    else if (kind == YGG_TCP_OUT_DATA)
-        connection->snd_nxt += (uint32_t)length;
-    connection->rto_ms = YGG_TCP_STACK_DEFAULT_RTO_MS;
-    connection->retries = 0;
-    connection->retransmit_at = now_ms + connection->rto_ms;
-    result = send_outstanding(connection);
-    if (result != YGG_TCP_STACK_OK)
+
+    segment = (ygg_tcp_segment *)calloc(1, sizeof *segment);
+    if (segment == NULL) {
+        connection_fail(connection, YGG_TCP_STACK_ERR_NOMEM);
+        return YGG_TCP_STACK_ERR_NOMEM;
+    }
+    segment->kind = kind;
+    segment->seq = connection->snd_nxt;
+    segment->length = length;
+    segment->ring_pos = ring_pos;
+    segment->sent_at_ms = now_ms;
+    connection->snd_nxt +=
+        kind == YGG_TCP_OUT_DATA ? (uint32_t)length : 1u;
+    link = &connection->segments;
+    while (*link != NULL)
+        link = &(*link)->next;
+    *link = segment;
+    result = transmit_segment(connection, segment);
+    if (result != YGG_TCP_STACK_OK) {
         connection_fail(connection, result);
-    return result;
+        return result;
+    }
+    return YGG_TCP_STACK_OK;
+}
+
+/* Retransmit only the oldest unacknowledged segment (fast retransmit). */
+static ygg_tcp_stack_result retransmit_head(ygg_tcp_conn *connection,
+                                            uint64_t now_ms)
+{
+    ygg_tcp_segment *segment = connection->segments;
+    ygg_tcp_stack_result result;
+    if (segment == NULL)
+        return YGG_TCP_STACK_OK;
+    segment->sent_at_ms = now_ms;
+    segment->retransmitted = 1;
+    result = transmit_segment(connection, segment);
+    if (result != YGG_TCP_STACK_OK) {
+        connection_fail(connection, result);
+        return result;
+    }
+    return YGG_TCP_STACK_OK;
+}
+
+/* Retransmit every unacknowledged segment in order (go-back-N), then back
+ * the RTO off. Segments may be freed by reentrant ACKs during transmit, so
+ * membership is re-checked before each hop. */
+static ygg_tcp_stack_result retransmit(ygg_tcp_conn *connection,
+                                       uint64_t now_ms)
+{
+    ygg_tcp_segment *segment = connection->segments;
+    while (segment != NULL) {
+        ygg_tcp_segment *next = segment->next;
+        ygg_tcp_stack_result result;
+        if (!segment_is_linked(connection, segment)) {
+            segment = next;
+            continue;
+        }
+        segment->sent_at_ms = now_ms;
+        segment->retransmitted = 1;
+        result = transmit_segment(connection, segment);
+        if (result != YGG_TCP_STACK_OK) {
+            connection_fail(connection, result);
+            return result;
+        }
+        segment = next;
+    }
+    connection->retries++;
+    if (connection->rto_ms < YGG_TCP_MAX_RTO_MS / 2u)
+        connection->rto_ms *= 2u;
+    else
+        connection->rto_ms = YGG_TCP_MAX_RTO_MS;
+    return YGG_TCP_STACK_OK;
 }
 
 static ygg_tcp_stack_result send_reset(ygg_tcp_stack *stack,
@@ -429,50 +570,63 @@ static ygg_tcp_stack_result enqueue_accept(ygg_tcp_conn *connection)
     return YGG_TCP_STACK_OK;
 }
 
-static ygg_tcp_stack_result send_fin(ygg_tcp_conn *connection,
-                                     uint64_t now_ms)
+static void tx_advance(ygg_tcp_conn *connection, size_t length)
 {
-    if (connection->out_kind != YGG_TCP_OUT_NONE)
-        return YGG_TCP_STACK_ERR_STATE;
-    if (connection->state == YGG_TCP_STATE_ESTABLISHED)
-        connection->state = YGG_TCP_STATE_FIN_WAIT_1;
-    else if (connection->state == YGG_TCP_STATE_CLOSE_WAIT)
-        connection->state = YGG_TCP_STATE_LAST_ACK;
-    else
-        return YGG_TCP_STACK_ERR_STATE;
-    return start_outstanding(connection, YGG_TCP_OUT_FIN, 0, now_ms);
+    connection->tx_head =
+        (connection->tx_head + length) % YGG_TCP_STACK_BUFFER_CAPACITY;
+    connection->tx_length -= length;
 }
 
 static ygg_tcp_stack_result send_next(ygg_tcp_conn *connection,
                                       uint64_t now_ms)
 {
-    size_t contiguous, length, in_flight;
     if (connection->state != YGG_TCP_STATE_ESTABLISHED &&
         connection->state != YGG_TCP_STATE_CLOSE_WAIT)
         return YGG_TCP_STACK_OK;
-    if (connection->out_kind != YGG_TCP_OUT_NONE)
-        return YGG_TCP_STACK_OK;
 
-    if (connection->tx_length != 0 && connection->peer_window != 0) {
-        in_flight = (uint32_t)(connection->snd_nxt - connection->snd_una);
-        if (in_flight < connection->peer_window) {
-            contiguous = YGG_TCP_STACK_BUFFER_CAPACITY - connection->tx_head;
-            length = connection->tx_length;
-            if (length > contiguous)
-                length = contiguous;
-            if (length > connection->peer_mss)
-                length = connection->peer_mss;
-            if (length > connection->stack->local_mss)
-                length = connection->stack->local_mss;
-            if (length > (size_t)(connection->peer_window - in_flight))
-                length = (size_t)(connection->peer_window - in_flight);
-            if (length != 0)
-                return start_outstanding(connection, YGG_TCP_OUT_DATA,
-                                         length, now_ms);
-        }
+    while (connection->tx_unsent_length != 0) {
+        size_t in_flight = (size_t)(connection->snd_nxt - connection->snd_una);
+        size_t usable, length, ring_pos;
+        ygg_tcp_stack_result result;
+
+        if (connection->state != YGG_TCP_STATE_ESTABLISHED &&
+            connection->state != YGG_TCP_STATE_CLOSE_WAIT)
+            break; /* state changed under a reentrant delivery */
+        if (in_flight >= connection->peer_window)
+            break;
+        usable = (size_t)connection->peer_window - in_flight;
+        length = connection->tx_unsent_length;
+        if (length > YGG_TCP_STACK_BUFFER_CAPACITY - connection->tx_send_pos)
+            length = YGG_TCP_STACK_BUFFER_CAPACITY - connection->tx_send_pos;
+        if (length > connection->peer_mss)
+            length = connection->peer_mss;
+        if (length > connection->stack->local_mss)
+            length = connection->stack->local_mss;
+        if (length > usable)
+            length = usable;
+        if (length == 0)
+            break;
+        ring_pos = connection->tx_send_pos;
+        connection->tx_send_pos =
+            (connection->tx_send_pos + length) % YGG_TCP_STACK_BUFFER_CAPACITY;
+        connection->tx_unsent_length -= length;
+        result = segment_queue(connection, YGG_TCP_OUT_DATA, length, ring_pos,
+                               now_ms);
+        if (result != YGG_TCP_STACK_OK)
+            return result;
     }
-    if (connection->close_requested && connection->tx_length == 0)
-        return send_fin(connection, now_ms);
+
+    if (connection->close_requested && !connection->fin_queued &&
+        connection->tx_unsent_length == 0 &&
+        (connection->state == YGG_TCP_STATE_ESTABLISHED ||
+         connection->state == YGG_TCP_STATE_CLOSE_WAIT)) {
+        if (connection->state == YGG_TCP_STATE_ESTABLISHED)
+            connection->state = YGG_TCP_STATE_FIN_WAIT_1;
+        else
+            connection->state = YGG_TCP_STATE_LAST_ACK;
+        connection->fin_queued = 1;
+        return segment_queue(connection, YGG_TCP_OUT_FIN, 0, 0, now_ms);
+    }
     return YGG_TCP_STACK_OK;
 }
 
@@ -499,37 +653,77 @@ static ygg_tcp_stack_result process_ack(ygg_tcp_conn *connection,
                                         const ygg_tcp_view *tcp,
                                         uint64_t now_ms)
 {
-    ygg_tcp_out_kind acknowledged_kind;
-    size_t acknowledged_length;
+    uint32_t acknowledgment = tcp->acknowledgment;
+    ygg_tcp_segment *segment;
+    uint32_t remaining;
+    uint64_t sample_ms = 0;
+    int have_sample = 0;
+    int fin_acked = 0;
+
     if ((tcp->flags & YGG_TCP_FLAG_ACK) == 0)
         return YGG_TCP_STACK_OK;
+    if (seq_after(acknowledgment, connection->snd_nxt))
+        return YGG_TCP_STACK_OK; /* acknowledges data never sent */
     connection->peer_window = tcp->window;
-    if (!seq_after(tcp->acknowledgment, connection->snd_una) ||
-        seq_after(tcp->acknowledgment, connection->snd_nxt))
-        return YGG_TCP_STACK_OK;
 
-    connection->snd_una = tcp->acknowledgment;
-    if (connection->out_kind == YGG_TCP_OUT_NONE) {
+    if (!seq_after(acknowledgment, connection->snd_una)) {
+        /* Duplicate ACK: three in a row trigger a fast retransmit of the
+         * oldest segment. Pure ACKs on a healthy flow keep this cheap. */
+        if (tcp->payload_length == 0 &&
+            (tcp->flags & YGG_TCP_FLAG_FIN) == 0 &&
+            connection->segments != NULL &&
+            connection->state != YGG_TCP_STATE_SYN_SENT &&
+            connection->state != YGG_TCP_STATE_SYN_RECEIVED) {
+            if (++connection->dupacks >= 3u) {
+                connection->dupacks = 0;
+                (void)retransmit_head(connection, now_ms);
+            }
+        } else {
+            connection->dupacks = 0;
+        }
         return send_next(connection, now_ms);
     }
-    if (tcp->acknowledgment != connection->snd_nxt) {
-        connection->retransmit_at = now_ms + connection->rto_ms;
-        return YGG_TCP_STACK_OK; /* partial ACK; retransmit the original range */
+
+    remaining = acknowledgment - connection->snd_una;
+    connection->snd_una = acknowledgment;
+    connection->dupacks = 0;
+    while (remaining != 0 && connection->segments != NULL) {
+        size_t span;
+        segment = connection->segments;
+        span = segment->kind == YGG_TCP_OUT_DATA ? segment->length : 1u;
+        if (remaining < span) {
+            /* Partial acknowledgement of a data segment: trim it; the
+             * remainder stays queued for retransmission. SYN/FIN spans
+             * are 1 and cannot be partial. */
+            segment->seq += remaining;
+            segment->ring_pos = (segment->ring_pos + remaining) %
+                                YGG_TCP_STACK_BUFFER_CAPACITY;
+            segment->length -= remaining;
+            tx_advance(connection, remaining);
+            remaining = 0;
+            break;
+        }
+        remaining -= (uint32_t)span;
+        if (segment->kind == YGG_TCP_OUT_DATA) {
+            if (!segment->retransmitted && now_ms >= segment->sent_at_ms) {
+                sample_ms = now_ms - segment->sent_at_ms;
+                have_sample = 1;
+            }
+            tx_advance(connection, segment->length);
+        } else if (segment->kind == YGG_TCP_OUT_FIN) {
+            fin_acked = 1;
+        }
+        connection->segments = segment->next;
+        free(segment);
     }
 
-    acknowledged_kind = connection->out_kind;
-    acknowledged_length = connection->out_length;
-    connection->out_kind = YGG_TCP_OUT_NONE;
-    connection->out_length = 0;
     connection->retries = 0;
-    connection->rto_ms = YGG_TCP_STACK_DEFAULT_RTO_MS;
-    if (acknowledged_kind == YGG_TCP_OUT_DATA) {
-        connection->tx_head = (connection->tx_head + acknowledged_length) %
-                              YGG_TCP_STACK_BUFFER_CAPACITY;
-        connection->tx_length -= acknowledged_length;
-    } else if (acknowledged_kind == YGG_TCP_OUT_FIN) {
+    if (have_sample)
+        rtt_update(connection, sample_ms);
+    else
+        connection->rto_ms = estimated_rto(connection);
+    if (fin_acked)
         connection_acknowledged_fin(connection, now_ms);
-    }
     return send_next(connection, now_ms);
 }
 
@@ -587,23 +781,6 @@ static ygg_tcp_stack_result process_payload_fin(ygg_tcp_conn *connection,
     return send_ack(connection);
 }
 
-static ygg_tcp_stack_result retransmit(ygg_tcp_conn *connection,
-                                       uint64_t now_ms)
-{
-    ygg_tcp_stack_result result = send_outstanding(connection);
-    if (result != YGG_TCP_STACK_OK) {
-        connection_fail(connection, result);
-        return result;
-    }
-    connection->retries++;
-    if (connection->rto_ms < YGG_TCP_MAX_RTO_MS / 2u)
-        connection->rto_ms *= 2u;
-    else
-        connection->rto_ms = YGG_TCP_MAX_RTO_MS;
-    connection->retransmit_at = now_ms + connection->rto_ms;
-    return YGG_TCP_STACK_OK;
-}
-
 static ygg_tcp_stack_result handle_new_syn(ygg_tcp_stack *stack,
                                            const ygg_ip6_view *ip,
                                            const ygg_tcp_view *tcp,
@@ -643,7 +820,7 @@ static ygg_tcp_stack_result handle_new_syn(ygg_tcp_stack *stack,
                       (uint32_t)random_isn[3];
     connection->snd_una = connection->iss;
     connection->snd_nxt = connection->iss;
-    if (start_outstanding(connection, YGG_TCP_OUT_SYN, 0, now_ms) !=
+    if (segment_queue(connection, YGG_TCP_OUT_SYN, 0, 0, now_ms) !=
         YGG_TCP_STACK_OK)
         return YGG_TCP_STACK_ERR_OUTPUT;
     return YGG_TCP_STACK_OK;
@@ -654,64 +831,117 @@ static ygg_tcp_stack_result handle_syn_sent(ygg_tcp_conn *connection,
                                             uint64_t now_ms)
 {
     ygg_tcp_options options;
+    ygg_tcp_segment *segment = connection->segments;
+
     if ((tcp->flags & YGG_TCP_FLAG_RST) != 0) {
         connection_fail(connection, YGG_TCP_STACK_ERR_RESET);
         return YGG_TCP_STACK_OK;
     }
-    if ((tcp->flags & (YGG_TCP_FLAG_SYN | YGG_TCP_FLAG_ACK)) !=
-        (YGG_TCP_FLAG_SYN | YGG_TCP_FLAG_ACK))
-        return YGG_TCP_STACK_OK; /* simultaneous open is not implemented */
-    if (tcp->acknowledgment != connection->snd_nxt ||
-        connection->out_kind != YGG_TCP_OUT_SYN)
+    if ((tcp->flags & YGG_TCP_FLAG_SYN) == 0)
+        return YGG_TCP_STACK_OK; /* not a handshake segment */
+
+    if ((tcp->flags & YGG_TCP_FLAG_ACK) != 0) {
+        /* Normal active open: SYN+ACK acknowledging our SYN. */
+        ygg_tcp_stack_result result;
+        if (segment == NULL || segment->kind != YGG_TCP_OUT_SYN ||
+            tcp->acknowledgment != connection->snd_nxt)
+            return YGG_TCP_STACK_OK;
+        if (ygg_tcp_options_parse(tcp->options, tcp->options_length,
+                                  &options) != YGG_TCP_OK) {
+            connection_fail(connection, YGG_TCP_STACK_ERR_PACKET);
+            return YGG_TCP_STACK_ERR_PACKET;
+        }
+        set_peer_options(connection, &options);
+        connection->peer_window = tcp->window;
+        connection->rcv_nxt = tcp->sequence + 1;
+        if (!segment->retransmitted && now_ms >= segment->sent_at_ms)
+            rtt_update(connection, now_ms - segment->sent_at_ms);
+        connection->segments = segment->next;
+        free(segment);
+        connection->snd_una = tcp->acknowledgment;
+        connection->retries = 0;
+        connection->dupacks = 0;
+        connection->rto_ms = estimated_rto(connection);
+        connection->state = YGG_TCP_STATE_ESTABLISHED;
+        if (send_ack(connection) != YGG_TCP_STACK_OK) {
+            connection_fail(connection, YGG_TCP_STACK_ERR_OUTPUT);
+            return YGG_TCP_STACK_ERR_OUTPUT;
+        }
+        result = process_payload_fin(connection, tcp, now_ms);
+        return result;
+    }
+
+    /* Simultaneous open (RFC 793): a bare SYN while our SYN is outstanding.
+     * Adopt the peer sequence space and answer with SYN+ACK; the queued SYN
+     * segment retransmits with the ACK flag because the state is now
+     * SYN_RECEIVED (see transmit_segment). Completion happens in
+     * handle_syn_received on the peer's ACK of our SYN. */
+    if (segment == NULL || segment->kind != YGG_TCP_OUT_SYN)
         return YGG_TCP_STACK_OK;
-    if (ygg_tcp_options_parse(tcp->options, tcp->options_length, &options) !=
-        YGG_TCP_OK) {
+    if (ygg_tcp_options_parse(tcp->options, tcp->options_length,
+                              &options) != YGG_TCP_OK) {
         connection_fail(connection, YGG_TCP_STACK_ERR_PACKET);
         return YGG_TCP_STACK_ERR_PACKET;
     }
     set_peer_options(connection, &options);
     connection->peer_window = tcp->window;
     connection->rcv_nxt = tcp->sequence + 1;
-    connection->snd_una = tcp->acknowledgment;
-    connection->out_kind = YGG_TCP_OUT_NONE;
-    connection->out_length = 0;
-    connection->retries = 0;
-    connection->rto_ms = YGG_TCP_STACK_DEFAULT_RTO_MS;
-    connection->state = YGG_TCP_STATE_ESTABLISHED;
-    if (send_ack(connection) != YGG_TCP_STACK_OK) {
+    connection->state = YGG_TCP_STATE_SYN_RECEIVED;
+    segment->sent_at_ms = now_ms;
+    segment->retransmitted = 1;
+    if (transmit_segment(connection, segment) != YGG_TCP_STACK_OK) {
         connection_fail(connection, YGG_TCP_STACK_ERR_OUTPUT);
         return YGG_TCP_STACK_ERR_OUTPUT;
     }
-    return process_payload_fin(connection, tcp, now_ms);
+    return YGG_TCP_STACK_OK;
 }
 
 static ygg_tcp_stack_result handle_syn_received(ygg_tcp_conn *connection,
-                                               const ygg_tcp_view *tcp,
-                                               uint64_t now_ms)
+                                                const ygg_tcp_view *tcp,
+                                                uint64_t now_ms)
 {
+    /* Listener connections complete into the accept queue; simultaneous-open
+     * client connections (listener == NULL) complete into ESTABLISHED. */
+    const int simultaneous = connection->listener == NULL;
+    ygg_tcp_segment *segment = connection->segments;
     ygg_tcp_stack_result result;
+
     if ((tcp->flags & YGG_TCP_FLAG_RST) != 0) {
         connection_fail(connection, YGG_TCP_STACK_ERR_RESET);
         return YGG_TCP_STACK_OK;
     }
-    if ((tcp->flags & YGG_TCP_FLAG_SYN) != 0) {
+    if ((tcp->flags & YGG_TCP_FLAG_SYN) != 0 &&
+        (tcp->flags & YGG_TCP_FLAG_ACK) == 0) {
         if (tcp->sequence + 1 == connection->rcv_nxt &&
-            connection->out_kind == YGG_TCP_OUT_SYN)
+            segment != NULL && segment->kind == YGG_TCP_OUT_SYN)
             return retransmit(connection, now_ms);
-        return send_ack(connection);
+        return send_ack(connection); /* challenge: unexpected SYN */
     }
     if ((tcp->flags & YGG_TCP_FLAG_ACK) == 0 ||
         tcp->acknowledgment != connection->snd_nxt ||
         tcp->sequence != connection->rcv_nxt)
         return send_ack(connection);
 
+    if (segment != NULL && segment->kind == YGG_TCP_OUT_SYN) {
+        if (!segment->retransmitted && now_ms >= segment->sent_at_ms)
+            rtt_update(connection, now_ms - segment->sent_at_ms);
+        connection->segments = segment->next;
+        free(segment);
+    }
     connection->snd_una = tcp->acknowledgment;
     connection->peer_window = tcp->window;
-    connection->out_kind = YGG_TCP_OUT_NONE;
-    connection->out_length = 0;
     connection->retries = 0;
-    connection->rto_ms = YGG_TCP_STACK_DEFAULT_RTO_MS;
+    connection->dupacks = 0;
+    connection->rto_ms = estimated_rto(connection);
     connection->state = YGG_TCP_STATE_ESTABLISHED;
+
+    if (simultaneous) {
+        if (send_ack(connection) != YGG_TCP_STACK_OK) {
+            connection_fail(connection, YGG_TCP_STACK_ERR_OUTPUT);
+            return YGG_TCP_STACK_ERR_OUTPUT;
+        }
+        return process_payload_fin(connection, tcp, now_ms);
+    }
     result = enqueue_accept(connection);
     if (result != YGG_TCP_STACK_OK)
         return result;
@@ -901,7 +1131,7 @@ ygg_tcp_stack_result ygg_tcp_connect(ygg_tcp_stack *stack,
     connection->snd_una = connection->iss;
     connection->snd_nxt = connection->iss;
     *connection_out = connection;
-    if (start_outstanding(connection, YGG_TCP_OUT_SYN, 0, now_ms) !=
+    if (segment_queue(connection, YGG_TCP_OUT_SYN, 0, 0, now_ms) !=
         YGG_TCP_STACK_OK)
         return YGG_TCP_STACK_ERR_OUTPUT;
     return YGG_TCP_STACK_OK;
@@ -963,17 +1193,30 @@ ygg_tcp_stack_result ygg_tcp_stack_tick(ygg_tcp_stack *stack,
     for (connection = stack->connections; connection != NULL; ) {
         ygg_tcp_conn *next = connection->next;
         if (connection->state == YGG_TCP_STATE_TIME_WAIT &&
-            connection->out_kind == YGG_TCP_OUT_NONE &&
+            connection->segments == NULL &&
             now_ms >= connection->time_wait_until) {
             connection->state = YGG_TCP_STATE_CLOSED;
-        } else if (connection->out_kind != YGG_TCP_OUT_NONE &&
-                   now_ms >= connection->retransmit_at) {
-            if (connection->retries >= YGG_TCP_STACK_MAX_RETRIES) {
-                connection_fail(connection, YGG_TCP_STACK_ERR_TIMEOUT);
-            } else if (retransmit(connection, now_ms) != YGG_TCP_STACK_OK) {
-                /* retransmit() records the failure on the connection */
+        } else if (connection->segments != NULL &&
+                   connection->state != YGG_TCP_STATE_FAILED &&
+                   connection->state != YGG_TCP_STATE_CLOSED) {
+            ygg_tcp_segment *head = connection->segments;
+            if (now_ms >= head->sent_at_ms + connection->rto_ms) {
+                unsigned max_retries =
+                    (connection->state == YGG_TCP_STATE_SYN_SENT ||
+                     connection->state == YGG_TCP_STATE_SYN_RECEIVED)
+                        ? YGG_TCP_SYN_MAX_RETRIES
+                        : YGG_TCP_DATA_MAX_RETRIES;
+                if (connection->retries >= max_retries) {
+                    connection_fail(connection, YGG_TCP_STACK_ERR_TIMEOUT);
+                } else {
+                    (void)retransmit(connection, now_ms);
+                }
+            } else if (connection->state == YGG_TCP_STATE_ESTABLISHED ||
+                       connection->state == YGG_TCP_STATE_CLOSE_WAIT) {
+                (void)send_next(connection, now_ms);
             }
-        } else if (connection->out_kind == YGG_TCP_OUT_NONE) {
+        } else if (connection->state == YGG_TCP_STATE_ESTABLISHED ||
+                   connection->state == YGG_TCP_STATE_CLOSE_WAIT) {
             (void)send_next(connection, now_ms);
         }
         connection = next;
@@ -1007,6 +1250,7 @@ ygg_tcp_stack_result ygg_tcp_write(ygg_tcp_conn *connection,
                connection->tx_head, connection->tx_length,
                (const uint8_t *)data, written);
     connection->tx_length += written;
+    connection->tx_unsent_length += written;
     *accepted = written;
     result = send_next(connection, now_ms);
     return result;
@@ -1057,6 +1301,14 @@ ygg_tcp_stack_result ygg_tcp_close(ygg_tcp_conn *connection,
         return connection->error;
     if (connection->close_requested)
         return YGG_TCP_STACK_OK;
+    if (connection->state == YGG_TCP_STATE_SYN_SENT ||
+        connection->state == YGG_TCP_STATE_SYN_RECEIVED) {
+        /* Abort a pending handshake (embryonic connections have no FIN
+         * semantics; callers such as port-forward bridges rely on this to
+         * reclaim the connection instead of waiting out the SYN retries). */
+        connection_fail(connection, YGG_TCP_STACK_ERR_RESET);
+        return YGG_TCP_STACK_OK;
+    }
     if (connection->state != YGG_TCP_STATE_ESTABLISHED &&
         connection->state != YGG_TCP_STATE_CLOSE_WAIT)
         return YGG_TCP_STACK_ERR_STATE;

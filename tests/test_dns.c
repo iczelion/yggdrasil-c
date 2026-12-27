@@ -7,6 +7,11 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 static int checks;
 static int fails;
@@ -222,6 +227,110 @@ int main(void)
             CHECK(status == YGG_DNS_RESOLVER_DONE,
                   "cached answer completes immediately");
             CHECK(sends == 0, "cache hit sends nothing");
+            ygg_dns_resolver_destroy(resolver);
+        }
+    }
+
+
+    /* concurrent queries: a second name must not be stuck behind the
+     * first (the old single-flight resolver BUSY'd it) */
+    {
+        ygg_dns_resolver *resolver = ygg_dns_resolver_create(capture_send,
+                                                             NULL);
+        uint8_t server[16], expect_a[16], expect_b[16], response[512];
+        uint8_t answer[16];
+        size_t response_length;
+        size_t i;
+        int status;
+        uint64_t t0 = iw_now_ms();
+        CHECK(resolver != NULL, "concurrent resolver allocated");
+        if (resolver != NULL) {
+            for (i = 0; i < 16; i++) {
+                server[i] = (uint8_t)(0x30 + i);
+                expect_a[i] = (uint8_t)(0x50 + i);
+                expect_b[i] = (uint8_t)(0x60 + i);
+            }
+            sends = 0;
+            CHECK(ygg_dns_resolver_start(resolver, "a.ygg", server, 53) == 1,
+                  "first query accepted");
+            CHECK(ygg_dns_resolver_start(resolver, "b.ygg", server, 53) == 1,
+                  "second query accepted concurrently");
+            CHECK(ygg_dns_resolver_start(resolver, "a.ygg", server, 53) == 1,
+                  "same-name start joins in-flight query");
+            status = ygg_dns_resolver_poll(resolver, t0 + 10u, "a.ygg",
+                                           answer);
+            CHECK(status == YGG_DNS_RESOLVER_PENDING, "a pending");
+            status = ygg_dns_resolver_poll(resolver, t0 + 10u, "b.ygg",
+                                           answer);
+            CHECK(status == YGG_DNS_RESOLVER_PENDING, "b pending");
+            CHECK(sends == 2, "both queries sent");
+            /* answer b first (txid 0x1235); a must stay pending */
+            response_length = build_aaaa_response(response, sizeof response,
+                                                  0x1235, "b.ygg", expect_b);
+            CHECK(ygg_dns_resolver_input(resolver, server, 53, server,
+                                         sent_source_port, response,
+                                         response_length) == 1,
+                  "b response accepted");
+            status = ygg_dns_resolver_poll(resolver, t0 + 20u, "b.ygg",
+                                           answer);
+            CHECK(status == YGG_DNS_RESOLVER_DONE &&
+                  memcmp(answer, expect_b, 16) == 0, "b completes");
+            status = ygg_dns_resolver_poll(resolver, t0 + 20u, "a.ygg",
+                                           answer);
+            CHECK(status == YGG_DNS_RESOLVER_PENDING,
+                  "a still pending after b completed");
+            response_length = build_aaaa_response(response, sizeof response,
+                                                  0x1234, "a.ygg", expect_a);
+            CHECK(ygg_dns_resolver_input(resolver, server, 53, server,
+                                         sent_source_port, response,
+                                         response_length) == 1,
+                  "a response accepted");
+            status = ygg_dns_resolver_poll(resolver, t0 + 30u, "a.ygg",
+                                           answer);
+            CHECK(status == YGG_DNS_RESOLVER_DONE &&
+                  memcmp(answer, expect_a, 16) == 0, "a completes");
+            /* timeout: an unanswered query fails instead of hanging */
+            CHECK(ygg_dns_resolver_start(resolver, "gone.ygg", server,
+                                         53) == 1, "timeout query accepted");
+            status = ygg_dns_resolver_poll(resolver, t0 + 6000u, "gone.ygg",
+                                           answer);
+            CHECK(status == YGG_DNS_RESOLVER_FAILED,
+                  "unanswered query fails on timeout");
+            ygg_dns_resolver_destroy(resolver);
+        }
+    }
+
+    /* host fallback (the -nameserver-unset path): runs on a worker thread */
+    {
+        ygg_dns_resolver *resolver = ygg_dns_resolver_create(capture_send,
+                                                             NULL);
+        uint8_t expected[16], answer[16];
+        int status = YGG_DNS_RESOLVER_PENDING;
+        int attempt;
+        CHECK(resolver != NULL, "host-fallback resolver allocated");
+        if (resolver != NULL) {
+            CHECK(ygg_dns_resolve_ipv6("localhost", expected, NULL) ==
+                  YGG_DNS_OK, "host resolver answers directly");
+            sends = 0;
+            CHECK(ygg_dns_resolver_start_host(resolver, "localhost") == 1,
+                  "host job started");
+            CHECK(ygg_dns_resolver_start_host(resolver, "localhost") == 1,
+                  "host job joins");
+            for (attempt = 0; attempt < 500; attempt++) {
+                status = ygg_dns_resolver_poll(resolver, iw_now_ms(),
+                                               "localhost", answer);
+                if (status != YGG_DNS_RESOLVER_PENDING)
+                    break;
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000u);
+#endif
+            }
+            CHECK(status == YGG_DNS_RESOLVER_DONE, "host job completes");
+            CHECK(memcmp(answer, expected, 16) == 0,
+                  "host job returns the host answer");
+            CHECK(sends == 0, "host fallback sends no nameserver query");
             ygg_dns_resolver_destroy(resolver);
         }
     }

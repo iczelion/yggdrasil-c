@@ -17,6 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 struct yggstack {
     const ygg_config *config;
@@ -46,19 +49,6 @@ static void set_error(yggstack_error *error, const char *field,
         return;
     snprintf(error->field, sizeof error->field, "%s", field);
     snprintf(error->message, sizeof error->message, "%s", message);
-}
-
-static void log_path_notify(void *context, const uint8_t key[32],
-                            int newly_added)
-{
-    uint8_t address[16];
-    char address_text[46];
-    (void)context;
-    if (!newly_added)
-        return;
-    (void)key;
-    (void)address;
-    (void)address_text;
 }
 
 static int route_adapter(void *context, const uint8_t destination[16],
@@ -160,7 +150,6 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
         ygg_node_set_tun_disabled(node, 1);
         stack->node = node;
     }
-    ygg_node_set_path_notify(stack->node, log_path_notify, NULL);
     stack->netif = ygg_netif_create(ygg_node_public_key(stack->node)->b,
                                     ygg_node_mtu(stack->node),
                                     route_adapter, transmit_adapter,
@@ -290,14 +279,14 @@ yggstack_result yggstack_add_local_udp(yggstack *stack,
 size_t yggstack_local_udp_count(const yggstack *stack)
 {
     return stack == NULL || stack->udp_forwards == NULL ?
-           0 : ygg_udp_forward_count(stack->udp_forwards);
+           0 : ygg_udp_forward_local_count(stack->udp_forwards);
 }
 
 uint16_t yggstack_local_udp_port(const yggstack *stack, size_t index)
 {
     if (stack == NULL || stack->udp_forwards == NULL)
         return 0;
-    return ygg_udp_forward_local_port(stack->udp_forwards, index);
+    return ygg_udp_forward_local_bound_port(stack->udp_forwards, index);
 }
 
 yggstack_result yggstack_set_nameserver(yggstack *stack,
@@ -314,19 +303,15 @@ yggstack_result yggstack_set_nameserver(yggstack *stack,
 
 size_t yggstack_local_tcp_count(const yggstack *stack)
 {
-    size_t i, count = 0;
-    if (stack == NULL || stack->forwards == NULL)
-        return 0;
-    for (i = 0; i < ygg_tcp_forward_count(stack->forwards); i++)
-        count++;
-    return count;
+    return stack == NULL || stack->forwards == NULL ?
+           0 : ygg_tcp_forward_local_count(stack->forwards);
 }
 
 uint16_t yggstack_local_tcp_port(const yggstack *stack, size_t index)
 {
     if (stack == NULL || stack->forwards == NULL)
         return 0;
-    return ygg_tcp_forward_local_port(stack->forwards, index);
+    return ygg_tcp_forward_local_bound_port(stack->forwards, index);
 }
 
 struct ygg_node *yggstack_get_node(yggstack *stack)
@@ -389,6 +374,41 @@ yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out)
                                          stack->nameserver_port);
     return YGGSTACK_OK;
 }
+
+#ifndef _WIN32
+yggstack_result yggstack_start_socks_unix(yggstack *stack, int *os_error_out)
+{
+    if (os_error_out != NULL)
+        *os_error_out = 0;
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    if (stack->socks5 != NULL)
+        return YGGSTACK_OK;
+    if (ygg_socks5_server_create_no_listener(stack->event_loop,
+                                             stack->tcp_stack,
+                                             stack->netif,
+                                             &stack->socks5) !=
+        YGG_SOCKS5_SERVER_OK) {
+        stack->socks5 = NULL;
+        return YGGSTACK_ERR_SOCKET;
+    }
+    if (stack->nameserver_set)
+        ygg_socks5_server_set_nameserver(stack->socks5,
+                                         stack->nameserver_addr,
+                                         stack->nameserver_port);
+    return YGGSTACK_OK;
+}
+
+int yggstack_socks_add_unix_client(yggstack *stack, int fd)
+{
+    if (stack == NULL || stack->socks5 == NULL) {
+        if (fd >= 0)
+            close(fd);
+        return 0;
+    }
+    return ygg_socks5_server_add_unix_client(stack->socks5, fd);
+}
+#endif
 
 yggstack_result yggstack_start_tcp_forward(yggstack *stack, size_t index,
                                            int *os_error_out)

@@ -22,8 +22,8 @@ typedef struct ygg_tcp_forward_spec {
     uint16_t ygg_port;               /* remote-tcp: listen port / local-tcp: target port */
 } ygg_tcp_forward_spec;
 
-#define YGG_TCP_FORWARD_MAX 16u
-#define YGG_TCP_FORWARD_MAX_BRIDGES 32u
+#define YGG_TCP_FORWARD_MAX 64u
+#define YGG_TCP_FORWARD_MAX_BRIDGES 128u
 
 ygg_tcp_forward_mgr *ygg_tcp_forward_create(ygg_event_loop *loop,
                                             ygg_tcp_stack *stack);
@@ -36,6 +36,10 @@ int ygg_tcp_forward_start(ygg_tcp_forward_mgr *mgr); /* 1 on ok */
 int ygg_tcp_forward_start_one(ygg_tcp_forward_mgr *mgr, size_t index,
                               int *os_error_out);
 size_t ygg_tcp_forward_count(const ygg_tcp_forward_mgr *mgr);
+size_t ygg_tcp_forward_local_count(const ygg_tcp_forward_mgr *mgr);
+/* Bound host port of the ordinal-th local-tcp entry (0 when out of range). */
+uint16_t ygg_tcp_forward_local_bound_port(const ygg_tcp_forward_mgr *mgr,
+                                          size_t ordinal);
 uint16_t ygg_tcp_forward_local_port(const ygg_tcp_forward_mgr *mgr,
                                     size_t index);
 void ygg_tcp_forward_destroy(ygg_tcp_forward_mgr *mgr);

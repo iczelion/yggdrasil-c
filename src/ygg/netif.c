@@ -264,8 +264,15 @@ ygg_netif_result ygg_netif_input(ygg_netif *netif,
          !address_in_subnet(view.destination, netif->subnet)))
         return YGG_NETIF_ERR_DESTINATION;
     ygg_addr_for_key(from_key, expected_source);
-    if (!ygg_addr_equal(view.source, expected_source))
-        return YGG_NETIF_ERR_SOURCE_KEY;
+    if (!ygg_addr_equal(view.source, expected_source)) {
+        /* Go ipv6rwc also accepts sources inside the sender's subnet
+         * (any address whose first 64 bits match the sender's subnet);
+         * the subnet prefix is key-derived, so this stays authenticated. */
+        uint8_t expected_subnet[YGG_SUBNET_SIZE];
+        ygg_subnet_for_key(from_key, expected_subnet);
+        if (!address_in_subnet(view.source, expected_subnet))
+            return YGG_NETIF_ERR_SOURCE_KEY;
+    }
     return deliver(netif, &view, from_key);
 }
 
