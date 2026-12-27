@@ -2366,15 +2366,15 @@ static int tun_receive_cb(void *context, const ygg_ip6_view *packet,
                           const uint8_t from_key[32])
 {
     ygg_node *node = (ygg_node *)context;
-    uint8_t rebuilt[2048];
-    uint8_t frame[2112];
+    uint8_t rebuilt[NODE_PACKET_CAPACITY];
+    uint8_t frame[NODE_PACKET_CAPACITY + 14u]; /* + Ethernet header (TAP) */
     size_t rebuilt_length = 0;
     size_t written = 0;
     (void)from_key;
     if ((node->tun == NULL && node->tun_wintun == NULL) || packet == NULL)
         return -1;
     if ((size_t)YGG_IP6_HEADER_SIZE + packet->payload_length > sizeof rebuilt)
-        return -1; /* larger than the interface MTU; dropped (no fragmentation) */
+        return -1; /* larger than the maximum IPv6 packet; dropped (no fragmentation) */
     if (ygg_ip6_build(rebuilt, sizeof rebuilt, &rebuilt_length, packet->source,
                       packet->destination, packet->traffic_class,
                       packet->flow_label, packet->next_header,
@@ -4567,7 +4567,7 @@ int ygg_node_tun_pump(ygg_node *node)
         return 0;
     while (handled < 64 && !node->stopping) {
         static const uint8_t unspecified[16] = {0};
-        uint8_t frame[2112];
+        uint8_t frame[NODE_PACKET_CAPACITY + 14u];
         size_t frame_length = 0;
         uint16_t ethertype = 0;
         size_t offset = 0;
