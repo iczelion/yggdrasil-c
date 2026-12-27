@@ -163,6 +163,11 @@ int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
  * error.message receives protocol diagnostics on failure. */
 ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
                                   const char *sintf, ygg_node_error *error);
+/* Go CallPeer equivalent: ephemeral peer (multicast discovery); the
+ * entry is deleted after the first failed dial or disconnect. */
+ygg_node_result ygg_node_add_peer_ephemeral(ygg_node *node, const char *uri,
+                                            const char *sintf,
+                                            ygg_node_error *error);
 ygg_node_result ygg_node_remove_peer(ygg_node *node, const char *uri,
                                      const char *sintf, ygg_node_error *error);
 

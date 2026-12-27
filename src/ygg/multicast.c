@@ -853,8 +853,12 @@ static void mc_handle_beacon(ygg_multicast *m, const uint8_t *data,
                        (const char *)state->password);
     }
     {
-        ygg_node_result ar = ygg_node_add_peer(m->node, uri, state->name,
-                                               &error);
+        /* Go multicast uses CallPeer (linkTypeEphemeral), not AddPeer:
+         * the entry must vanish after a failed dial/disconnect
+         * instead of lingering Down and retrying a dead port. */
+        ygg_node_result ar = ygg_node_add_peer_ephemeral(m->node, uri,
+                                                         state->name,
+                                                         &error);
         if (ar == YGG_NODE_ERR_EXISTS) {
             /* already configured and kicked: Go logs this at debug level
              * only, so stay silent here. */

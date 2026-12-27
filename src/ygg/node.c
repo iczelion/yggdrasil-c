@@ -144,6 +144,8 @@ typedef struct link_record {
     int has_endpoint;
     int inbound;
     int configured;   /* outbound persistent link: lives until remove */
+    int ephemeral;    /* multicast-discovered (Go linkTypeEphemeral):
+                       * entry deleted after first failure/disconnect */
     int want;         /* dial worker keeps trying while set */
     int removed;      /* unlinked from getPeers; freed at node stop */
     /* 0.5.16: manual retry request (addPeer kick) and self-connect state. */
@@ -2051,7 +2053,7 @@ static void node_peers_count_add(ygg_node *owner, int delta)
 }
 
 static link_record *link_add(ygg_node *owner, const char *uri, const char *sintf,
-                             int inbound, int configured)
+                             int inbound, int configured, int ephemeral)
 {
     link_record *rec = (link_record *)calloc(1, sizeof *rec);
     if (rec == NULL)
@@ -2062,7 +2064,8 @@ static link_record *link_add(ygg_node *owner, const char *uri, const char *sintf
         snprintf(rec->sintf, sizeof rec->sintf, "%s", sintf);
     rec->inbound = inbound;
     rec->configured = configured;
-    rec->want = configured && !inbound;
+    rec->ephemeral = ephemeral;
+    rec->want = !inbound && (configured || ephemeral);
     iw_mutex_lock(owner->links_lock);
     rec->next = owner->links;
     owner->links = rec;
@@ -2949,6 +2952,27 @@ static int complete_peer_handshake(ygg_node *owner, iw_conn *connection,
     return 1;
 }
 
+/* Hand-format "[fe80:0:...%25scope]" for inbound URIs. getnameinfo()
+ * chokes on scoped link-local addresses on Windows/XP, which used to
+ * leave inbound getPeers rows with an empty URI (Go always fills it
+ * with "<scheme>://<remote-addr>"). Same approach as
+ * multicast.c mc_format_addr6. */
+static void format_addr6_bracketed(const uint8_t addr[16], uint32_t scope,
+                                   char *out, size_t cap)
+{
+    char host[64];
+    size_t n = 0;
+    int i;
+    for (i = 0; i < 8 && n + 8 < sizeof host; i++) {
+        unsigned int g = ((unsigned int)addr[2 * i] << 8) | addr[2 * i + 1];
+        n += (size_t)snprintf(host + n, sizeof host - n, i ? ":%x" : "%x", g);
+    }
+    if (scope != 0 && n + 16 < sizeof host)
+        (void)snprintf(host + n, sizeof host - n, "%%25%u",
+                       (unsigned int)scope);
+    (void)snprintf(out, cap, "[%s]", host);
+}
+
 static void *peer_worker(void *argument)
 {
     peer_worker_context *context = (peer_worker_context *)argument;
@@ -3003,22 +3027,34 @@ static void *peer_worker(void *argument)
             else
                 got_addr = iw_tcp_conn_peer_addr6(addr_source, &is_v6, addr,
                                                   &scope, &port) == 0;
+            if (!got_addr) {
+                /* Fallback chain (mirrors node_conn_name): TLS accepts
+                 * reach peer_worker with raw==NULL (the TCP conn was
+                 * consumed by the TLS wrap in start_peer_connection),
+                 * so the plain TCP helper's ops check fails and every
+                 * TLS inbound row got an empty URI. All helpers are
+                 * ops-checked, so trying the rest is safe. */
+                got_addr = ygg_tls_conn_peer_addr6(addr_source, &is_v6,
+                                                   addr, &scope, &port) == 0;
+                if (!got_addr)
+                    got_addr = ygg_ws_conn_peer_addr6(addr_source, &is_v6,
+                                                      addr, &scope,
+                                                      &port) == 0;
+                if (!got_addr)
+                    got_addr = ygg_quic_conn_peer_addr6(addr_source, &is_v6,
+                                                        addr, &scope,
+                                                        &port) == 0;
+                if (!got_addr)
+                    got_addr = ygg_udp_conn_peer_addr6(addr_source, &is_v6,
+                                                       addr, &scope,
+                                                       &port) == 0;
+            }
             if (got_addr) {
                 if (is_v6) {
-                    struct sockaddr_in6 sa;
                     char host[80];
-                    char service[16];
-                    memset(&sa, 0, sizeof sa);
-                    sa.sin6_family = AF_INET6;
-                    sa.sin6_scope_id = scope;
-                    memcpy(&sa.sin6_addr, addr, 16);
-                    if (getnameinfo((struct sockaddr *)&sa,
-                                    (socklen_t)sizeof sa, host,
-                                    (socklen_t)sizeof host, service,
-                                    (socklen_t)sizeof service,
-                                    NI_NUMERICHOST | NI_NUMERICSERV) == 0)
-                        snprintf(uri, sizeof uri, "%s://[%s]:%u", scheme, host,
-                                 (unsigned)port);
+                    format_addr6_bracketed(addr, scope, host, sizeof host);
+                    snprintf(uri, sizeof uri, "%s://%s:%u", scheme, host,
+                             (unsigned)port);
                 } else {
                     snprintf(uri, sizeof uri, "%s://%u.%u.%u.%u:%u", scheme,
                              (unsigned)addr[0], (unsigned)addr[1],
@@ -3047,7 +3083,7 @@ static void *peer_worker(void *argument)
                 return NULL;
             }
         }
-        rec = link_add(owner, uri, NULL, 1, 0);
+        rec = link_add(owner, uri, NULL, 1, 0, 0);
         if (rec != NULL) {
             node_fill_link_names(rec, connection, &endpoint, &peer_key);
             link_set_up(rec, connection);
@@ -3481,6 +3517,14 @@ static void *dial_record_worker(void *argument)
         int handshake_result;
         int self_connect = 0;
         if (!rec->has_endpoint) {
+            if (rec->ephemeral) {
+                /* Go ephemeral links never linger: drop the entry. */
+                iw_mutex_lock(owner->links_lock);
+                rec->removed = 1;
+                rec->want = 0;
+                iw_mutex_unlock(owner->links_lock);
+                break;
+            }
             /* URI accepted but not dialable: keep the record, retry slowly. */
             wait_before_retry_link(rec, 20000u);
             continue;
@@ -3542,6 +3586,17 @@ static void *dial_record_worker(void *argument)
                 iw_packetconn_is_closed(owner->packetconn))
                 break;
             backoff_ms = 2000u;
+        }
+        if (rec->ephemeral) {
+            /* Go linkTypeEphemeral: after a failed dial, a failed
+             * handshake, or a disconnect the entry is deleted; the
+             * next multicast beacon re-adds it. It must not linger
+             * Down retrying a dead port like a persistent peer. */
+            iw_mutex_lock(owner->links_lock);
+            rec->removed = 1;
+            rec->want = 0;
+            iw_mutex_unlock(owner->links_lock);
+            break;
         }
         if (self_connect) {
             rec->self_connected = 1;
@@ -3787,7 +3842,7 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
         size_t peer_index = 0;
         for (i = 0; i < config->peers.count; i++, peer_index++) {
             link_record *rec = link_add(owner, config->peers.items[i], NULL,
-                                        0, 1);
+                                        0, 1, 0);
             if (rec != NULL) {
                 char stripped[256];
                 uri_strip_query(config->peers.items[i], stripped,
@@ -3809,7 +3864,7 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                 link_record *rec = link_add(owner, list->items[j],
                                             config->interface_peers[i]
                                                 .interface_name,
-                                            0, 1);
+                                            0, 1, 0);
                 if (rec == NULL) {
                     set_error(error, "InterfacePeers",
                               "out of memory for link registry");
@@ -4740,8 +4795,9 @@ static void uri_strip_query(const char *uri, char *out, size_t cap)
     out[n] = '\0';
 }
 
-ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
-                                  const char *sintf, ygg_node_error *error)
+static ygg_node_result add_peer_impl(ygg_node *node, const char *uri,
+                                     const char *sintf, int ephemeral,
+                                     ygg_node_error *error)
 {
     link_record *rec;
     peer_endpoint parsed;
@@ -4772,8 +4828,8 @@ ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
     }
     iw_mutex_lock(node->links_lock);
     for (rec = node->links; rec != NULL; rec = rec->next) {
-        if (rec->configured && !rec->inbound && !rec->removed &&
-            strcmp(rec->uri, stripped) == 0 &&
+        if ((rec->configured || rec->ephemeral) && !rec->inbound &&
+            !rec->removed && strcmp(rec->uri, stripped) == 0 &&
             strcmp(rec->sintf, sintf != NULL ? sintf : "") == 0) {
             /* 0.5.16: already configured — kick the existing link for an
              * immediate retry instead of adding a duplicate, and report
@@ -4785,7 +4841,7 @@ ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
         }
     }
     iw_mutex_unlock(node->links_lock);
-    rec = link_add(node, stripped, sintf, 0, 1);
+    rec = link_add(node, stripped, sintf, 0, 1, ephemeral);
     if (rec == NULL) {
         set_error(error, "uri", "out of memory for peer link");
         return YGG_NODE_ERR_NOMEM;
@@ -4802,6 +4858,21 @@ ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
         }
     }
     return YGG_NODE_OK;
+}
+
+ygg_node_result ygg_node_add_peer(ygg_node *node, const char *uri,
+                                  const char *sintf, ygg_node_error *error)
+{
+    return add_peer_impl(node, uri, sintf, 0, error);
+}
+
+/* Go CallPeer equivalent (used by multicast discovery): ephemeral
+ * link, deleted after the first failed dial or disconnect. */
+ygg_node_result ygg_node_add_peer_ephemeral(ygg_node *node, const char *uri,
+                                            const char *sintf,
+                                            ygg_node_error *error)
+{
+    return add_peer_impl(node, uri, sintf, 1, error);
 }
 
 ygg_node_result ygg_node_remove_peer(ygg_node *node, const char *uri,
@@ -5047,7 +5118,7 @@ ygg_node_result ygg_node_punch_connect(ygg_node *node, const char *offer,
                   errbuf[0] != '\0' ? errbuf : "punch dial failed");
         return YGG_NODE_ERR_RUNTIME;
     }
-    rec = link_add(node, uri, NULL, 0, 1);
+    rec = link_add(node, uri, NULL, 0, 1, 0);
     if (rec == NULL) {
         close_connection(connection);
         set_error(error, "punch", "out of memory for punch link");
