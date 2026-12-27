@@ -78,6 +78,8 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
       INPUT_DRAFT: ${{ inputs.draft }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -89,6 +91,10 @@ jobs:
           V="${INPUT_VERSION}"
           if [ -z "$V" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME}"; fi
           V="${V#v}"
+          if [ -z "$V" ]; then
+            V=$(sed -n 's/^#define DAEMON_BUILD_VERSION "\([^"]*\)".*/\1/p' src/main.c | head -1)
+            echo "version input/tag empty; using src/main.c DAEMON_BUILD_VERSION=$V"
+          fi
           if [ -z "$V" ]; then
             echo "::error::no release version: set the 'version' input or dispatch from a v* tag"
             exit 1
@@ -113,13 +119,33 @@ jobs:
         shell: bash
         run: |
           TAG="v${VER}"
+          echo "::warning::release step: TAG=$TAG VER=$VER draft=$INPUT_DRAFT assets=$(ls release-assets | wc -l)"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists; uploading assets with --clobber"
             gh release upload "$TAG" release-assets/* --clobber
           else
+            set +e
             gh release create "$TAG" \
               --draft="${INPUT_DRAFT}" \
               --title "yggdrasil-c ${VER}" \
               --generate-notes \
               release-assets/*
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "::warning::gh release create --generate-notes failed rc=$rc, retrying without generated notes"
+              gh release create "$TAG" \
+                --draft="${INPUT_DRAFT}" \
+                --title "yggdrasil-c ${VER}" \
+                release-assets/*
+              rc=$?
+            fi
+            if [ $rc -ne 0 ]; then
+              echo "::warning::gh release create failed rc=$rc, trying upload --clobber to $TAG"
+              gh release upload "$TAG" release-assets/* --clobber
+              rc=$?
+            fi
+            if [ $rc -ne 0 ]; then
+              echo "::error::could not create release $TAG (see job log above for gh output)"
+              exit $rc
+            fi
           fi
