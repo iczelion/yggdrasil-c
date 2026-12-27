@@ -202,7 +202,8 @@ if [ -z "$WIXDIR" ]; then
   WIX_ZIP=build/msi/wix314-binaries.zip
   WIX_SHA256=6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31
   if [ ! -f "$WIX_ZIP" ]; then
-    curl -sSL -o "$WIX_ZIP" \
+    echo "downloading WiX binaries zip ..."
+    curl -sSL --fail --retry 3 --retry-delay 2 -o "$WIX_ZIP" \
       https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip
   fi
   ACTUAL=$(sha256sum "$WIX_ZIP" | cut -d' ' -f1)
@@ -213,6 +214,7 @@ if [ -z "$WIXDIR" ]; then
   rm -rf build/msi/wix314
   mkdir -p build/msi/wix314
   unzip -q -o "$WIX_ZIP" -d build/msi/wix314
+  echo "WiX tools unpacked"
   WIXDIR=$ROOT/build/msi/wix314
   WIXEXT_REL=../../wix314/WixUtilExtension.dll
 else
@@ -233,6 +235,7 @@ OUT=$ROOT/yggdrasil-c-$VERSION-$PKGARCH.msi
 OUTWIN=$OUT
 command -v cygpath >/dev/null 2>&1 && OUTWIN=$(cygpath -w "$OUT")
 
+echo "compiling MSI with candle/light ..."
 (
   cd "$WORK"
   "$CANDLE" -nologo -out yggdrasil-c.wixobj -arch "$WIXARCH" wix.xml
