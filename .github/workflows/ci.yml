@@ -300,8 +300,10 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           if [ $rc -ne 0 ]; then
-            echo "build-msi.sh failed with exit code $rc; error lines:"
-            grep -niE "error|undefined|fatal" build-msi.log | head -30 | sed 's/^/::error::/' || true
+            echo "build-msi.sh failed with exit code $rc; key lines:"
+            grep -nE ":[0-9]+:[0-9]+: (fatal )?error:|undefined reference|collect2: error|\*\*\* .*Error [0-9]+" build-msi.log | head -30 | sed 's/^/::error::/' || true
+            echo "--- last 15 lines of build log:"
+            tail -15 build-msi.log | sed 's/^/::error::log: /' || true
             exit $rc
           fi
           echo "--- DLL imports of yggdrasil-c.exe (${{ matrix.arch }}):"
