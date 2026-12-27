@@ -289,6 +289,26 @@ int iw_tcp_accept(iw_tcp_listener *l, iw_conn **out)
     return *out ? 0 : -1;
 }
 
+
+int iw_tcp_accept_timeout(iw_tcp_listener *l, iw_conn **out, int timeout_ms)
+{
+    fd_set rfds;
+    struct timeval tv;
+    int r;
+    /* select(), not WSAPoll: the XP target (_WIN32_WINNT=0x0501) has no
+     * WSAPoll in ws2_32.dll. */
+    FD_ZERO(&rfds);
+    FD_SET(l->s, &rfds);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    r = select(0, &rfds, NULL, NULL, &tv);
+    if (r == 0)
+        return 0;
+    if (r <= 0 || FD_ISSET(l->s, &rfds) == 0)
+        return -1;
+    return iw_tcp_accept(l, out) == 0 ? 1 : -1;
+}
+
 uint16_t iw_tcp_listener_port(const iw_tcp_listener *l)
 {
     struct sockaddr_in6 a;
@@ -302,6 +322,7 @@ void iw_tcp_listener_close(iw_tcp_listener *l)
 {
     if (!l)
         return;
+    (void)shutdown(l->s, SD_BOTH);
     closesocket(l->s);
     free(l);
 }

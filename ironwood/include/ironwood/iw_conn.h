@@ -30,6 +30,8 @@ typedef struct iw_tcp_listener iw_tcp_listener;
 int iw_tcp_init(void);
 int iw_tcp_listen(uint32_t ip_host_order, uint16_t port, iw_tcp_listener **out);
 int iw_tcp_accept(iw_tcp_listener *l, iw_conn **out);      /* blocking */
+/* Timed accept: 1 = accepted (*out set), 0 = timeout, -1 = error.*/
+int iw_tcp_accept_timeout(iw_tcp_listener *l, iw_conn **out, int timeout_ms);
 uint16_t iw_tcp_listener_port(const iw_tcp_listener *l);
 void iw_tcp_listener_close(iw_tcp_listener *l);
 int iw_tcp_connect(uint32_t ip_host_order, uint16_t port, iw_conn **out);

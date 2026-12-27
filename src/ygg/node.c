@@ -3649,12 +3649,19 @@ static void *listener_worker(void *argument)
             if (r == 0)
                 continue;
         } else {
-            if (iw_tcp_accept(listener->socket, &connection) != 0) {
+            /* Timed accept (unlike the other kinds it used to block in
+             * accept() forever: close() does not wake a blocked accept
+             * on Linux, so node shutdown hung in join_workers). */
+            int r = iw_tcp_accept_timeout(listener->socket, &connection,
+                                          200);
+            if (r < 0) {
                 if (owner->stopping)
                     break;
                 iw_sleep_ms(50);
                 continue;
             }
+            if (r == 0)
+                continue; /* timeout — re-check stopping */
         }
         if (owner->stopping) {
             close_connection(connection);

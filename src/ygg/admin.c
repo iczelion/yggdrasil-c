@@ -28,6 +28,7 @@
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -1392,7 +1393,10 @@ static void *accept_worker(void *argument)
     while (!srv->stopping) {
         iw_conn *conn = NULL;
         if (srv->tcp != NULL) {
-            if (iw_tcp_accept(srv->tcp, &conn) != 0) {
+            int r = iw_tcp_accept_timeout(srv->tcp, &conn, 200);
+            if (r == 0)
+                continue; /* timeout — re-check stopping */
+            if (r < 0) {
                 if (srv->stopping)
                     break;
                 iw_sleep_ms(50);
@@ -1403,7 +1407,14 @@ static void *accept_worker(void *argument)
 #ifndef _WIN32
             struct sockaddr_un addr;
             socklen_t alen = (socklen_t)sizeof addr;
-            int fd = accept(srv->unix_fd, (struct sockaddr *)&addr, &alen);
+            struct pollfd pfd;
+            int fd;
+            pfd.fd = srv->unix_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 200) <= 0)
+                continue; /* timeout/error — re-check stopping */
+            fd = accept(srv->unix_fd, (struct sockaddr *)&addr, &alen);
             if (fd < 0) {
                 if (srv->stopping)
                     break;

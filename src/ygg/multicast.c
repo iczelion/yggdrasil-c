@@ -593,12 +593,22 @@ static void *mc_accept_worker(void *argument)
     ygg_multicast *m = state->owner;
     while (m != NULL && m->running && !state->accept_stop) {
         iw_conn *connection = NULL;
-        if (state->listener == NULL ||
-            iw_tcp_accept(state->listener, &connection) != 0) {
-            if (state->accept_stop || m == NULL || !m->running)
-                break;
-            iw_sleep_ms(50);
-            continue;
+        {
+            /* Timed accept: the listener is closed before joining this
+             * thread on shutdown, and close() alone never wakes a
+             * blocked accept() — multicast destroy hung forever. */
+            int r = state->listener == NULL
+                      ? -1
+                      : iw_tcp_accept_timeout(state->listener, &connection,
+                                              200);
+            if (r == 0)
+                continue; /* timeout — re-check accept_stop */
+            if (r < 0) {
+                if (state->accept_stop || m == NULL || !m->running)
+                    break;
+                iw_sleep_ms(50);
+                continue;
+            }
         }
         if (m == NULL || !m->running || state->accept_stop) {
             if (connection != NULL)

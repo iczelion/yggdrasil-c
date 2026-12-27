@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -174,6 +175,45 @@ int iw_tcp_accept(iw_tcp_listener *l, iw_conn **out)
     return *out ? 0 : -1;
 }
 
+
+int iw_tcp_accept_timeout(iw_tcp_listener *l, iw_conn **out, int timeout_ms)
+{
+    struct pollfd pfd;
+    int r;
+    int s;
+    int flags;
+    pfd.fd = l->s;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    do {
+        r = poll(&pfd, 1, timeout_ms);
+    } while (r < 0 && errno == EINTR);
+    if (r == 0)
+        return 0;
+    if (r < 0 || (pfd.revents & POLLIN) == 0)
+        return -1;
+    /* Nonblocking accept: a connection aborted between poll and accept
+     * must not hang the caller (the very failure this API exists to
+     * avoid). Direct-accept fds inherit O_NONBLOCK on Linux, so clear
+     * it again before wrapping. */
+    flags = fcntl(l->s, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    (void)fcntl(l->s, F_SETFL, flags | O_NONBLOCK);
+    s = accept(l->s, NULL, NULL);
+    (void)fcntl(l->s, F_SETFL, flags);
+    if (s < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0;
+        return -1;
+    }
+    flags = fcntl(s, F_GETFL, 0);
+    if (flags >= 0)
+        (void)fcntl(s, F_SETFL, flags & ~O_NONBLOCK);
+    *out = sock_wrap(s);
+    return *out ? 1 : -1;
+}
+
 uint16_t iw_tcp_listener_port(const iw_tcp_listener *l)
 {
     struct sockaddr_in a;
@@ -187,6 +227,9 @@ void iw_tcp_listener_close(iw_tcp_listener *l)
 {
     if (!l)
         return;
+    /* shutdown first: a thread blocked in accept() on this listener is
+     * woken by it (close() alone does not wake it on Linux). */
+    (void)shutdown(l->s, SHUT_RDWR);
     close(l->s);
     free(l);
 }
