@@ -22,3 +22,4 @@ __pycache__/
 /yggstack-c
 *.msi
 /probe_admin_work/
+*.pdb
