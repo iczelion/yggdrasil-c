@@ -150,11 +150,16 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
             size_t port_offset;
 
             if (session->buffered == 4u) {
-                if (session->buffer[0] != 5u || session->buffer[2] != 0u) {
+                if (session->buffer[0] != 5u) {
+                    /* things-go ParseRequest fails on a bad version and
+                     * the server closes silently (no reply). */
+                    session->method_reply_pending = 0;
+                    session->phase = SOCKS5_PHASE_METHOD_FAILED;
                     *consumed = input_position;
-                    return reject_request(session,
-                                          YGG_SOCKS5_REP_GENERAL_FAILURE);
+                    return YGG_SOCKS5_METHOD_REJECTED;
                 }
+                /* RSV (buffer[2]) is read but never validated by
+                 * things-go; accept any value. */
                 address_type = session->buffer[3];
                 if (address_type == YGG_SOCKS5_ATYP_IPV4) {
                     expected = 4u + 4u + 2u;
@@ -173,11 +178,8 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
             if (session->buffered == 5u &&
                 session->buffer[3] == YGG_SOCKS5_ATYP_DOMAIN) {
                 size_t domain_length = session->buffer[4];
-                if (domain_length == 0) {
-                    *consumed = input_position;
-                    return reject_request(
-                        session, YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED);
-                }
+                /* Zero-length FQDN is accepted by things-go (resolution
+                 * is skipped for an empty name); do not reject here. */
                 session->target = 5u + domain_length + 2u;
             }
 

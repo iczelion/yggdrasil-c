@@ -58,6 +58,7 @@ typedef struct socks5_udp_flow {
     uint32_t last_used_ms;
     uint8_t address[16];
     uint16_t port;
+    uint8_t frag;
 } socks5_udp_flow;
 
 typedef struct socks5_client {
@@ -83,6 +84,7 @@ typedef struct socks5_client {
     client_phase phase;
     char resolve_domain[256];
     uint16_t resolve_port;
+    int resolve_for_associate;
     uint64_t resolve_started_ms;
     uint8_t client_to_stack[SOCKS_BUFFER_CAPACITY];
     size_t client_to_stack_length;
@@ -453,14 +455,17 @@ static uint16_t allocate_udp_stack_port(ygg_socks5_server *server)
 
 static socks5_udp_flow *client_touch_udp_flow(socks5_client *client,
                                                const uint8_t address[16],
-                                               uint16_t port, uint32_t now_ms)
+                                               uint16_t port, uint32_t now_ms,
+                                               uint8_t frag)
 {
     socks5_udp_flow *selected = NULL;
+    int existed = 0;
     size_t i;
     for (i = 0; i < SOCKS_UDP_MAX_FLOWS; i++) {
         socks5_udp_flow *flow = &client->udp_flows[i];
         if (same_udp_endpoint(flow, address, port)) {
             selected = flow;
+            existed = 1;
             break;
         }
         if (!flow->active ||
@@ -478,6 +483,10 @@ static socks5_udp_flow *client_touch_udp_flow(socks5_client *client,
     selected->last_used_ms = now_ms;
     selected->port = port;
     memcpy(selected->address, address, 16);
+    /* things-go builds reply headers from the creating datagram
+     * (pk.Header()); only a fresh flow adopts the new FRAG byte. */
+    if (!existed)
+        selected->frag = frag;
     return selected;
 }
 
@@ -536,11 +545,15 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
     ygg_ip6_result result;
     ygg_netif_result send_result;
 
-    if (length < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0)
-        return 0; /* RSV must be zero and fragmented datagrams are unsupported. */
+    if (length < 4)
+        return 0;
+    /* things-go ParseDatagram ignores RSV and never checks FRAG;
+     * fragmented datagrams are forwarded like unfragmented ones. */
     address_type = data[3];
     if (address_type == YGG_SOCKS5_ATYP_IPV6) {
-        if (length < 22)
+        /* things-go requires len > header for IPv6 (zero-payload
+         * datagrams are "too short" and dropped). */
+        if (length <= 22)
             return 0;
         memcpy(destination, data + 4, 16);
         destination_port = read_u16be(data + 20);
@@ -551,7 +564,7 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
         if (length < 5)
             return 0;
         domain_length = data[4];
-        if (domain_length == 0 || length < domain_length + 7)
+        if (domain_length == 0 || length <= domain_length + 7)
             return 0;
         memcpy(hostname, data + 5, domain_length);
         hostname[domain_length] = '\0';
@@ -590,7 +603,7 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
     if (send_result != YGG_NETIF_OK && send_result != YGG_NETIF_QUEUED)
         return 0;
     (void)client_touch_udp_flow(client, destination, destination_port,
-                                (uint32_t)now_ms);
+                                (uint32_t)now_ms, data[2]);
     return 1;
 }
 
@@ -687,6 +700,33 @@ static int client_start_udp_associate(socks5_client *client,
     uint16_t bound6_port = 0;
     int queued = 0;
 
+    if (request->address_type == YGG_SOCKS5_ATYP_DOMAIN &&
+        request->domain_length != 0) {
+        /* things-go resolves a non-empty FQDN destination before
+         * dispatching any command; a resolution failure is answered
+         * with REP host-unreachable even for UDP ASSOCIATE. Mirror
+         * that (deferring through CLIENT_RESOLVING while pending).
+         * The datagram sender check stays control-peer based. */
+        uint8_t destination[16];
+        int pending = 0;
+        if (!resolve_target(client->server, request->domain, destination,
+                            &pending)) {
+            size_t name_length = strlen(request->domain);
+            if (pending) {
+                if (name_length >= sizeof client->resolve_domain)
+                    name_length = sizeof client->resolve_domain - 1u;
+                memcpy(client->resolve_domain, request->domain, name_length);
+                client->resolve_domain[name_length] = '\0';
+                client->resolve_port = request->port;
+                client->resolve_for_associate = 1;
+                client->resolve_started_ms = iw_now_ms();
+                client->phase = CLIENT_RESOLVING;
+                return 1;
+            }
+            return client_udp_association_failure(
+                client, YGG_SOCKS5_REP_HOST_UNREACHABLE);
+        }
+    }
     if (request->address_type == YGG_SOCKS5_ATYP_IPV4 &&
         (request->address[0] != 0 || request->address[1] != 0 ||
          request->address[2] != 0 || request->address[3] != 0)) {
@@ -1001,6 +1041,14 @@ static int resolve_target(ygg_socks5_server *server, const char *hostname,
     *pending_out = 0;
     if (ygg_dns_parse_pkygg(hostname, destination))
         return 1;
+    {
+        /* Go's resolver treats every ".pk.ygg" name as a key name: a
+         * hex error there is final and never falls back to DNS. */
+        size_t name_length = strlen(hostname);
+        if (name_length >= 7 &&
+            strcmp(hostname + name_length - 7, ".pk.ygg") == 0)
+            return 0;
+    }
     if (!server->nameserver_set) {
         if (ygg_dns_resolver_start_host(server->resolver, hostname) == 0)
             return 0;
@@ -1075,8 +1123,12 @@ static int client_start_connect(socks5_client *client,
             memcpy(destination, request->address, sizeof destination);
         } else if (request->address_type == YGG_SOCKS5_ATYP_DOMAIN) {
             int pending = 0;
-            if (!resolve_target(client->server, request->domain, destination,
-                                &pending)) {
+            if (request->domain_length == 0) {
+                /* things-go skips resolution for an empty FQDN and dials
+                 * the zero address, which pends in the stack like Go. */
+                memset(destination, 0, sizeof destination);
+            } else if (!resolve_target(client->server, request->domain,
+                                       destination, &pending)) {
                 if (pending) {
                     {
                         size_t name_length = strlen(request->domain);
@@ -1087,6 +1139,7 @@ static int client_start_connect(socks5_client *client,
                         client->resolve_domain[name_length] = '\0';
                     }
                     client->resolve_port = request->port;
+                    client->resolve_for_associate = 0;
                     client->resolve_started_ms = now_ms;
                     client->phase = CLIENT_RESOLVING;
                     return 1;
@@ -1349,6 +1402,20 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
                                            destination);
         }
         if (status == YGG_DNS_RESOLVER_DONE) {
+            if (client->resolve_for_associate) {
+                ygg_socks5_request assoc_request;
+                memset(&assoc_request, 0, sizeof assoc_request);
+                assoc_request.command = YGG_SOCKS5_CMD_UDP_ASSOCIATE;
+                assoc_request.address_type = YGG_SOCKS5_ATYP_DOMAIN;
+                memcpy(assoc_request.domain, client->resolve_domain,
+                       strlen(client->resolve_domain) + 1u);
+                assoc_request.domain_length =
+                    (uint8_t)strlen(client->resolve_domain);
+                assoc_request.port = client->resolve_port;
+                client->resolve_for_associate = 0;
+                (void)client_start_udp_associate(client, &assoc_request);
+                return;
+            }
             (void)client_begin_tcp_connect(client, destination,
                                            client->resolve_port, now_ms);
             return;
@@ -1715,6 +1782,7 @@ void ygg_socks5_server_udp_input(ygg_socks5_server *server,
         return;
     for (i = 0; i < YGG_SOCKS5_SERVER_MAX_SESSIONS; i++) {
         socks5_client *client = server->sessions[i];
+        socks5_udp_flow *flow = NULL;
         size_t j;
         int authorized = 0;
         if (client == NULL || client->phase != CLIENT_UDP_RELAY ||
@@ -1724,7 +1792,7 @@ void ygg_socks5_server_udp_input(ygg_socks5_server *server,
             client->udp_socket == SOCKS_INVALID_SOCKET)
             continue;
         for (j = 0; j < SOCKS_UDP_MAX_FLOWS; j++) {
-            socks5_udp_flow *flow = &client->udp_flows[j];
+            flow = &client->udp_flows[j];
             if (!same_udp_endpoint(flow, packet->source, udp.source_port))
                 continue;
             if ((uint32_t)(now_ms - flow->last_used_ms) >=
@@ -1741,6 +1809,7 @@ void ygg_socks5_server_udp_input(ygg_socks5_server *server,
         if (udp.payload_length > SOCKS_UDP_HOST_CAPACITY - 22u)
             return;
         memset(server->udp_host_buffer, 0, 3);
+        server->udp_host_buffer[2] = flow->frag;
         server->udp_host_buffer[3] = YGG_SOCKS5_ATYP_IPV6;
         memcpy(server->udp_host_buffer + 4, packet->source, 16);
         write_u16be(server->udp_host_buffer + 20, udp.source_port);

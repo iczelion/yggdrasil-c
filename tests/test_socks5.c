@@ -197,14 +197,17 @@ static void test_rejections_and_reply_builder(void)
     static const uint8_t no_methods[] = {5, 0};
     static const uint8_t bad_version[] = {4, 1, YGG_SOCKS5_METHOD_NO_AUTH};
     static const uint8_t bad_reserved[] = {5, YGG_SOCKS5_CMD_CONNECT, 1,
-                                           YGG_SOCKS5_ATYP_IPV6};
+                                           YGG_SOCKS5_ATYP_IPV6,
+                                           0, 0, 0, 0, 0, 0, 0, 0,
+                                           0, 0, 0, 0, 0, 0, 0, 0, 0, 80};
     static const uint8_t bad_address_type[] = {5, YGG_SOCKS5_CMD_CONNECT, 0, 9};
     static const uint8_t empty_domain[] = {5, YGG_SOCKS5_CMD_CONNECT, 0,
-                                           YGG_SOCKS5_ATYP_DOMAIN, 0};
+                                           YGG_SOCKS5_ATYP_DOMAIN, 0, 0, 80};
     ygg_socks5_session *session;
     ygg_socks5_result result;
     uint8_t method_reply[2];
     uint8_t reply[YGG_SOCKS5_REPLY_IPV6_SIZE];
+    const ygg_socks5_request *request = NULL;
     uint8_t bound[16];
     size_t consumed;
     size_t written;
@@ -255,11 +258,14 @@ static void test_rejections_and_reply_builder(void)
     if (session != NULL) {
         result = ygg_socks5_feed(session, bad_reserved, sizeof bad_reserved,
                                  &consumed);
-        CHECK(result == YGG_SOCKS5_PROTOCOL_REJECTED && consumed == 4,
-              "nonzero reserved field rejected");
-        CHECK(ygg_socks5_rejection_code(session) ==
-                  YGG_SOCKS5_REP_GENERAL_FAILURE,
-              "malformed request maps to general failure");
+        /* things-go reads RSV but never validates it; the request is
+         * accepted like any other (verified live vs Go yggstack). */
+        CHECK(result == YGG_SOCKS5_REQUEST_READY && consumed == 22,
+              "nonzero reserved field accepted like things-go");
+        CHECK(ygg_socks5_get_request(session, &request) ==
+                  YGG_SOCKS5_REQUEST_READY && request != NULL &&
+              request->command == YGG_SOCKS5_CMD_CONNECT,
+              "reserved-field request parses as connect");
         ygg_socks5_session_destroy(session);
     }
 
@@ -281,11 +287,16 @@ static void test_rejections_and_reply_builder(void)
     if (session != NULL) {
         result = ygg_socks5_feed(session, empty_domain, sizeof empty_domain,
                                  &consumed);
-        CHECK(result == YGG_SOCKS5_PROTOCOL_REJECTED && consumed == 5,
-              "zero-length domain rejected");
-        CHECK(ygg_socks5_rejection_code(session) ==
-                  YGG_SOCKS5_REP_ADDRESS_TYPE_NOT_SUPPORTED,
-              "empty domain maps to address-type failure");
+        /* things-go accepts a zero-length FQDN (resolution is skipped
+         * for an empty name); the request parses with an empty domain
+         * and the server dials the zero address (pends like Go). */
+        CHECK(result == YGG_SOCKS5_REQUEST_READY && consumed == 7,
+              "zero-length domain accepted like things-go");
+        CHECK(ygg_socks5_get_request(session, &request) ==
+                  YGG_SOCKS5_REQUEST_READY && request != NULL &&
+              request->address_type == YGG_SOCKS5_ATYP_DOMAIN &&
+              request->domain_length == 0,
+              "empty domain parsed as empty hostname");
         ygg_socks5_session_destroy(session);
     }
 
