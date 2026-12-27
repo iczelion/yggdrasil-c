@@ -357,6 +357,12 @@ jobs:
     # stub ("not supported") at this time; the binary still runs
     # headless (no TUN) and the ctl works against a local admin socket.
     runs-on: macos-latest
+    # Non-blocking: macOS arm64 hosted runners are capacity-starved
+    # (jobs may never get acquired, which aborted Package runs);
+    # this is a compile-only stub-TUN build and must not gate
+    # releases. A failed job still shows red; pkg.yml warns when
+    # the macOS asset ends up missing from a release.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -470,7 +476,9 @@ jobs:
   tests-ok:
     name: tests-ok
     if: always()
-    needs: [test-linux, build-musl, build-windows, build-macos, build-bsd]
+    # build-macos intentionally excluded: it is non-blocking
+    # (continue-on-error there; capacity-starved runners).
+    needs: [test-linux, build-musl, build-windows, build-bsd]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@release/v1

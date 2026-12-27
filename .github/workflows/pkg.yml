@@ -97,6 +97,15 @@ jobs:
           mkdir -p release-assets
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.msi' \) -exec cp -v {} release-assets/ \;
           cd release-assets
+          for f in yggdrasil-c-*-x86.msi yggdrasil-c-*-x64.msi; do
+            if ! ls "$f" >/dev/null 2>&1; then
+              echo "::error::required asset $f missing - refusing to publish incomplete release"
+              exit 1
+            fi
+          done
+          if ! ls *macos* >/dev/null 2>&1; then
+            echo "::warning::macOS artifact missing (build-macos is non-blocking) - release will lack the macOS tarball"
+          fi
           sha256sum * > SHA256SUMS
           ls -la
 
