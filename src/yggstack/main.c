@@ -35,7 +35,7 @@
 #include <ws2tcpip.h>
 #endif
 
-#define STACK_BUILD_NAME "yggstack-1.0.7"
+#define STACK_BUILD_NAME "yggstack-1.0.8"
 #define STACK_BUILD_VERSION "unknown"
 #define STACK_MAIN_GO "/home/runner/work/yggstack/yggstack/cmd/yggstack/main.go"
 
@@ -364,6 +364,8 @@ mapping_list g_map_lists[4];
 
 typedef struct {
     uint32_t ipv4;      /* host order */
+    int family;         /* AF_INET or AF_INET6 */
+    uint8_t ipv6[16];
     uint16_t port;
     char display[96];   /* Go TCPAddr String for error lines */
 } socks_addr;
@@ -421,6 +423,9 @@ static int socks_parse_addr(const char *value, socks_addr *out, char *err,
     char host[256], portstr[128];
     const char *colon;
     size_t hlen;
+    out->family = AF_INET;
+    out->ipv4 = 0;
+    memset(out->ipv6, 0, sizeof out->ipv6);
     /* net.SplitHostPort with Go error texts (prefix "listen tcp: ") */
     if (value[0] == '[') {
         const char *close = strchr(value, ']');
@@ -494,23 +499,13 @@ static int socks_parse_addr(const char *value, socks_addr *out, char *err,
                          (unsigned)out->port);
             } else {
                 char ip[46];
-                size_t b;
-                int unspecified = 1;
                 ygg_addr_format(v6, ip);
                 snprintf(out->display, sizeof out->display, "[%s]:%u", ip,
                          (unsigned)out->port);
-                for (b = 0; b < sizeof v6; b++)
-                    if (v6[b] != 0)
-                        unspecified = 0;
-                if (!unspecified) {
-                    /* The SOCKS listener is IPv4-only. Refuse an explicit
-                     * IPv6 bind instead of silently widening it to 0.0.0.0;
-                     * [::] still maps to the IPv4 wildcard. */
-                    snprintf(err, errcap,
-                             "listen tcp %s: bind: invalid argument",
-                             out->display);
-                    return 0;
-                }
+                /* Go net.Listen binds IPv6 addresses as-is (including
+                 * the [::] wildcard); mirror it instead of refusing. */
+                out->family = AF_INET6;
+                memcpy(out->ipv6, v6, 16);
                 out->ipv4 = 0;
             }
             return 1;
@@ -1255,7 +1250,10 @@ static int yggstack_main_run(int argc, char **argv)
                              socks_value);
             if (!socks_parse_addr(socks_value, &sa, perr, sizeof perr))
                 panic_at(perr, 313, 0x30ca);
-            (void)yggstack_set_socks(g_stack, sa.ipv4, sa.port);
+            if (sa.family == AF_INET6)
+                (void)yggstack_set_socks6(g_stack, sa.ipv6, sa.port);
+            else
+                (void)yggstack_set_socks(g_stack, sa.ipv4, sa.port);
             if (yggstack_start_socks(g_stack, &oserr) != YGGSTACK_OK) {
                 char ebuf[128], msg[768];
                 go_errno_text(oserr, ebuf, sizeof ebuf);

@@ -564,7 +564,7 @@ static void test_socks5_connect_relay(void)
     if (loop == NULL)
         goto cleanup;
     server_result = ygg_socks5_server_create(
-        loop, local.stack, local.netif, 0x7f000001u, 0, &server, &os_error);
+        loop, local.stack, local.netif, AF_INET, 0x7f000001u, NULL, 0, &server, &os_error);
     CHECK(server_result == YGG_SOCKS5_SERVER_OK && server != NULL &&
           ygg_socks5_server_port(server) != 0,
           "loopback SOCKS5 server bound to ephemeral port");
@@ -715,7 +715,7 @@ static void test_socks5_udp_associate(void)
     if (loop == NULL)
         goto cleanup;
     CHECK(ygg_socks5_server_create(loop, local.stack, local.netif,
-                                   0x7f000001u, 0, &server, &os_error) ==
+                                   AF_INET, 0x7f000001u, NULL, 0, &server, &os_error) ==
               YGG_SOCKS5_SERVER_OK && server != NULL,
           "UDP test gateway bound");
     if (server == NULL)

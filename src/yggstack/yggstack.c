@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -37,6 +38,8 @@ struct yggstack {
     uint8_t nameserver_addr[16];
     uint16_t nameserver_port;
     uint32_t socks_ipv4;
+    int socks_family;
+    uint8_t socks_ipv6[16];
     uint16_t socks_port;
     int socks_enabled;
     int started;
@@ -139,6 +142,7 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
     }
     stack->config = config;
     stack->socks_ipv4 = 0x7f000001u;
+    stack->socks_family = AF_INET;
     stack->socks_port = 1080u;
     {
         ygg_node_error node_error;
@@ -203,6 +207,20 @@ yggstack_result yggstack_set_socks(yggstack *stack,
     if (stack == NULL || stack->started)
         return YGGSTACK_ERR_ARGUMENT;
     stack->socks_ipv4 = bind_ipv4_host_order;
+    stack->socks_family = AF_INET;
+    stack->socks_port = port;
+    stack->socks_enabled = 1;
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_set_socks6(yggstack *stack,
+                                    const uint8_t bind_ipv6[16],
+                                    uint16_t port)
+{
+    if (stack == NULL || bind_ipv6 == NULL || stack->started)
+        return YGGSTACK_ERR_ARGUMENT;
+    memcpy(stack->socks_ipv6, bind_ipv6, 16);
+    stack->socks_family = AF_INET6;
     stack->socks_port = port;
     stack->socks_enabled = 1;
     return YGGSTACK_OK;
@@ -366,7 +384,8 @@ yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out)
     if (!stack->socks_enabled || stack->socks5 != NULL)
         return YGGSTACK_OK;
     if (ygg_socks5_server_create(stack->event_loop, stack->tcp_stack,
-                                 stack->netif, stack->socks_ipv4,
+                                 stack->netif, stack->socks_family,
+                                 stack->socks_ipv4, stack->socks_ipv6,
                                  stack->socks_port, &stack->socks5,
                                  os_error_out) != YGG_SOCKS5_SERVER_OK) {
         stack->socks5 = NULL;

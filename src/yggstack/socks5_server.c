@@ -67,6 +67,9 @@ typedef struct socks5_client {
     ygg_event_id udp_watch_id;
     struct sockaddr_in control_peer;
     struct sockaddr_in udp_client;
+    int peer_is_v6;
+    struct sockaddr_in6 control_peer6;
+    struct sockaddr_in6 udp_client6;
     uint16_t udp_local_port;
     uint16_t udp_expected_client_port;
     uint16_t udp_stack_port;
@@ -97,6 +100,8 @@ struct ygg_socks5_server {
     ygg_tcp_stack *stack;
     ygg_netif *netif;
     uint32_t bind_ipv4_host_order;
+    int bind_family;
+    uint8_t bind_ipv6[16];
     uint8_t *udp_packet_buffer;
     uint8_t *udp_segment_buffer;
     uint8_t *udp_host_buffer;
@@ -300,6 +305,63 @@ static int queue_append(uint8_t *buffer, size_t *length,
     return 1;
 }
 
+static int socket_recvfrom6(socks_socket socket, uint8_t *buffer,
+                            size_t capacity, struct sockaddr_in6 *source)
+{
+#ifdef _WIN32
+    int source_length = (int)sizeof *source;
+    int result;
+    if (capacity > (size_t)0x7fffffff)
+        capacity = (size_t)0x7fffffff;
+    result = recvfrom(socket, (char *)buffer, (int)capacity, 0,
+                      (struct sockaddr *)source, &source_length);
+    if (result == SOCKET_ERROR) {
+        int error = socket_last_error();
+        return socket_would_block(error) ? SOCKS_IO_WOULD_BLOCK
+                                         : SOCKS_IO_FAILED;
+    }
+    return result;
+#else
+    socklen_t source_length = (socklen_t)sizeof *source;
+    ssize_t result = recvfrom(socket, buffer, capacity, 0,
+                              (struct sockaddr *)source, &source_length);
+    if (result < 0) {
+        int error = socket_last_error();
+        return socket_would_block(error) ? SOCKS_IO_WOULD_BLOCK
+                                         : SOCKS_IO_FAILED;
+    }
+    if (result > 0x7fffffff)
+        return SOCKS_IO_FAILED;
+    return (int)result;
+#endif
+}
+
+static int socket_sendto6(socks_socket socket, const uint8_t *buffer,
+                          size_t length,
+                          const struct sockaddr_in6 *destination)
+{
+#ifdef _WIN32
+    int result;
+    if (length > (size_t)0x7fffffff)
+        length = (size_t)0x7fffffff;
+    result = sendto(socket, (const char *)buffer, (int)length, 0,
+                    (const struct sockaddr *)destination,
+                    (int)sizeof *destination);
+    if (result == SOCKET_ERROR)
+        return SOCKS_IO_FAILED;
+    return result;
+#else
+    ssize_t result = sendto(socket, buffer, length, 0,
+                            (const struct sockaddr *)destination,
+                            (socklen_t)sizeof *destination);
+    if (result < 0)
+        return SOCKS_IO_FAILED;
+    if (result > 0x7fffffff)
+        return SOCKS_IO_FAILED;
+    return (int)result;
+#endif
+}
+
 static int queue_socks_reply(socks5_client *client, uint8_t reply_code,
                              const uint8_t address[16], uint16_t port)
 {
@@ -436,6 +498,26 @@ static int client_accept_udp_peer(socks5_client *client,
            source->sin_port == client->udp_client.sin_port;
 }
 
+static int client_accept_udp_peer6(socks5_client *client,
+                                   const struct sockaddr_in6 *source)
+{
+    if (source->sin6_family != AF_INET6 ||
+        memcmp(&source->sin6_addr, &client->control_peer6.sin6_addr,
+               sizeof source->sin6_addr) != 0)
+        return 0;
+    if (client->udp_expected_client_port != 0 &&
+        source->sin6_port != htons(client->udp_expected_client_port))
+        return 0;
+    if (!client->udp_client_set) {
+        client->udp_client6 = *source;
+        client->udp_client_set = 1;
+        return 1;
+    }
+    return memcmp(&source->sin6_addr, &client->udp_client6.sin6_addr,
+                  sizeof source->sin6_addr) == 0 &&
+           source->sin6_port == client->udp_client6.sin6_port;
+}
+
 static int client_parse_udp_associate_datagram(socks5_client *client,
                                                const uint8_t *data,
                                                size_t length)
@@ -530,18 +612,36 @@ static void client_udp_event(ygg_event_loop *loop, ygg_event_id watch_id,
     if ((events & YGG_EVENT_READ) == 0)
         return;
     while (count++ < SOCKS_UDP_DATAGRAMS_PER_TURN) {
-        struct sockaddr_in source;
-        int received = socket_recvfrom(client->udp_socket,
+        int received;
+        int accepted;
+        if (client->peer_is_v6) {
+            struct sockaddr_in6 source6;
+            received = socket_recvfrom6(client->udp_socket,
+                                        client->server->udp_host_buffer,
+                                        SOCKS_UDP_HOST_CAPACITY, &source6);
+            if (received == SOCKS_IO_WOULD_BLOCK)
+                return;
+            if (received == SOCKS_IO_FAILED) {
+                client->server->last_os_error = socket_last_error();
+                client_begin_drain(client, iw_now_ms());
+                return;
+            }
+            accepted = client_accept_udp_peer6(client, &source6);
+        } else {
+            struct sockaddr_in source;
+            received = socket_recvfrom(client->udp_socket,
                                        client->server->udp_host_buffer,
                                        SOCKS_UDP_HOST_CAPACITY, &source);
-        if (received == SOCKS_IO_WOULD_BLOCK)
-            return;
-        if (received == SOCKS_IO_FAILED) {
-            client->server->last_os_error = socket_last_error();
-            client_begin_drain(client, iw_now_ms());
-            return;
+            if (received == SOCKS_IO_WOULD_BLOCK)
+                return;
+            if (received == SOCKS_IO_FAILED) {
+                client->server->last_os_error = socket_last_error();
+                client_begin_drain(client, iw_now_ms());
+                return;
+            }
+            accepted = client_accept_udp_peer(client, &source);
         }
-        if (!client_accept_udp_peer(client, &source))
+        if (!accepted)
             continue;
         (void)client_parse_udp_associate_datagram(
             client, client->server->udp_host_buffer, (size_t)received);
@@ -582,18 +682,35 @@ static int client_start_udp_associate(socks5_client *client,
     socklen_t address_length;
 #endif
     uint8_t bound_ipv4[4];
+    uint8_t bound6[16];
+    uint16_t bound6_port = 0;
+    int queued = 0;
 
     if (request->address_type == YGG_SOCKS5_ATYP_IPV4 &&
         (request->address[0] != 0 || request->address[1] != 0 ||
          request->address[2] != 0 || request->address[3] != 0)) {
-        uint32_t requested_address;
-        memcpy(&requested_address, request->address, sizeof requested_address);
-        if (requested_address != client->control_peer.sin_addr.s_addr)
+        int mismatch;
+        if (client->peer_is_v6) {
+            static const uint8_t mapped_prefix[12] = {
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+            uint8_t ctrl[16];
+            memcpy(ctrl, &client->control_peer6.sin6_addr, 16);
+            mismatch = memcmp(ctrl, mapped_prefix, 12) != 0 ||
+                       memcmp(request->address, ctrl + 12, 4) != 0;
+        } else {
+            uint32_t requested_address;
+            memcpy(&requested_address, request->address,
+                   sizeof requested_address);
+            mismatch = requested_address !=
+                       client->control_peer.sin_addr.s_addr;
+        }
+        if (mismatch)
             return client_udp_association_failure(
                 client, YGG_SOCKS5_REP_NOT_ALLOWED);
     }
 
-    udp_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    udp_socket = socket(client->peer_is_v6 ? AF_INET6 : AF_INET,
+                        SOCK_DGRAM, IPPROTO_UDP);
     if (udp_socket == SOCKS_INVALID_SOCKET) {
         client->server->last_os_error = socket_last_error();
         return client_udp_association_failure(
@@ -605,41 +722,84 @@ static int client_start_udp_associate(socks5_client *client,
         return client_udp_association_failure(
             client, YGG_SOCKS5_REP_GENERAL_FAILURE);
     }
-    memset(&local_address, 0, sizeof local_address);
-    local_address.sin_family = AF_INET;
-    local_address.sin_addr.s_addr = htonl(
-        client->server->bind_ipv4_host_order);
-    local_address.sin_port = 0;
-    if (bind(udp_socket, (struct sockaddr *)&local_address,
-             sizeof local_address) != 0) {
-        client->server->last_os_error = socket_last_error();
-        socket_close(udp_socket);
-        return client_udp_association_failure(
-            client, YGG_SOCKS5_REP_GENERAL_FAILURE);
-    }
-    address_length = (int)sizeof local_address;
-    if (getsockname(udp_socket, (struct sockaddr *)&local_address,
-                    &address_length) != 0) {
-        client->server->last_os_error = socket_last_error();
-        socket_close(udp_socket);
-        return client_udp_association_failure(
-            client, YGG_SOCKS5_REP_GENERAL_FAILURE);
-    }
-
-    advertised_address = local_address;
-    if (advertised_address.sin_addr.s_addr == htonl(INADDR_ANY)) {
-        address_length = (int)sizeof advertised_address;
-        if (getsockname(client->socket,
-                        (struct sockaddr *)&advertised_address,
+    if (client->peer_is_v6) {
+        struct sockaddr_in6 local6;
+        struct sockaddr_in6 advertised6;
+        static const uint8_t zero6[16] = {0};
+#ifdef _WIN32
+        int length6;
+#else
+        socklen_t length6;
+#endif
+        memset(&local6, 0, sizeof local6);
+        local6.sin6_family = AF_INET6;
+        memcpy(&local6.sin6_addr, client->server->bind_ipv6, 16);
+        local6.sin6_port = 0;
+        if (bind(udp_socket, (struct sockaddr *)&local6,
+                 sizeof local6) != 0) {
+            client->server->last_os_error = socket_last_error();
+            socket_close(udp_socket);
+            return client_udp_association_failure(
+                client, YGG_SOCKS5_REP_GENERAL_FAILURE);
+        }
+        length6 = (int)sizeof local6;
+        if (getsockname(udp_socket, (struct sockaddr *)&local6,
+                        &length6) != 0) {
+            client->server->last_os_error = socket_last_error();
+            socket_close(udp_socket);
+            return client_udp_association_failure(
+                client, YGG_SOCKS5_REP_GENERAL_FAILURE);
+        }
+        advertised6 = local6;
+        if (memcmp(&advertised6.sin6_addr, zero6, 16) == 0) {
+            length6 = (int)sizeof advertised6;
+            if (getsockname(client->socket,
+                            (struct sockaddr *)&advertised6,
+                            &length6) != 0) {
+                client->server->last_os_error = socket_last_error();
+                socket_close(udp_socket);
+                return client_udp_association_failure(
+                    client, YGG_SOCKS5_REP_GENERAL_FAILURE);
+            }
+        }
+        memcpy(bound6, &advertised6.sin6_addr, 16);
+        bound6_port = ntohs(local6.sin6_port);
+    } else {
+        memset(&local_address, 0, sizeof local_address);
+        local_address.sin_family = AF_INET;
+        local_address.sin_addr.s_addr = htonl(
+            client->server->bind_ipv4_host_order);
+        local_address.sin_port = 0;
+        if (bind(udp_socket, (struct sockaddr *)&local_address,
+                 sizeof local_address) != 0) {
+            client->server->last_os_error = socket_last_error();
+            socket_close(udp_socket);
+            return client_udp_association_failure(
+                client, YGG_SOCKS5_REP_GENERAL_FAILURE);
+        }
+        address_length = (int)sizeof local_address;
+        if (getsockname(udp_socket, (struct sockaddr *)&local_address,
                         &address_length) != 0) {
             client->server->last_os_error = socket_last_error();
             socket_close(udp_socket);
             return client_udp_association_failure(
                 client, YGG_SOCKS5_REP_GENERAL_FAILURE);
         }
+        advertised_address = local_address;
+        if (advertised_address.sin_addr.s_addr == htonl(INADDR_ANY)) {
+            address_length = (int)sizeof advertised_address;
+            if (getsockname(client->socket,
+                            (struct sockaddr *)&advertised_address,
+                            &address_length) != 0) {
+                client->server->last_os_error = socket_last_error();
+                socket_close(udp_socket);
+                return client_udp_association_failure(
+                    client, YGG_SOCKS5_REP_GENERAL_FAILURE);
+            }
+        }
+        memcpy(bound_ipv4, &advertised_address.sin_addr.s_addr,
+               sizeof bound_ipv4);
     }
-    memcpy(bound_ipv4, &advertised_address.sin_addr.s_addr,
-           sizeof bound_ipv4);
 
     client->udp_stack_port = allocate_udp_stack_port(client->server);
     if (client->udp_stack_port == 0) {
@@ -658,12 +818,21 @@ static int client_start_udp_associate(socks5_client *client,
     }
     client->udp_socket = udp_socket;
     client->udp_watch_id = watch_id;
-    client->udp_local_port = ntohs(local_address.sin_port);
+    client->udp_local_port = client->peer_is_v6
+                                 ? bound6_port
+                                 : ntohs(local_address.sin_port);
     client->udp_expected_client_port = request->port;
     client->udp_associated = 1;
     client->phase = CLIENT_UDP_RELAY;
-    if (!queue_socks_reply_ipv4(client, YGG_SOCKS5_REP_SUCCEEDED,
-                                bound_ipv4, client->udp_local_port)) {
+    if (client->peer_is_v6)
+        queued = queue_socks_reply(client, YGG_SOCKS5_REP_SUCCEEDED,
+                                   bound6, client->udp_local_port);
+    else
+        queued = queue_socks_reply_ipv4(client,
+                                        YGG_SOCKS5_REP_SUCCEEDED,
+                                        bound_ipv4,
+                                        client->udp_local_port);
+    if (!queued) {
         client_begin_drain(client, iw_now_ms());
         return 0;
     }
@@ -1399,27 +1568,49 @@ static void server_accept_client(ygg_socks5_server *server,
         client->control_peer.sin_family = AF_INET;
         client->control_peer.sin_addr.s_addr = htonl(0x7f000001u);
     } else {
+        struct sockaddr_storage peer_storage;
 #ifdef _WIN32
-        {
-            int peer_length = (int)sizeof client->control_peer;
-            if (getpeername(socket, (struct sockaddr *)&client->control_peer,
-                            &peer_length) != 0) {
-                server->last_os_error = socket_last_error();
-                client_free(client);
-                return;
-            }
-        }
+        int peer_length = (int)sizeof peer_storage;
 #else
-        {
-            socklen_t peer_length = (socklen_t)sizeof client->control_peer;
-            if (getpeername(socket, (struct sockaddr *)&client->control_peer,
-                            &peer_length) != 0) {
-                server->last_os_error = socket_last_error();
-                client_free(client);
-                return;
-            }
-        }
+        socklen_t peer_length = (socklen_t)sizeof peer_storage;
 #endif
+        memset(&peer_storage, 0, sizeof peer_storage);
+        if (getpeername(socket, (struct sockaddr *)&peer_storage,
+                        &peer_length) != 0) {
+            server->last_os_error = socket_last_error();
+            client_free(client);
+            return;
+        }
+        if (peer_storage.ss_family == AF_INET6) {
+            struct sockaddr_in6 *peer6 =
+                (struct sockaddr_in6 *)&peer_storage;
+            static const uint8_t mapped_prefix[12] = {
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+            uint8_t peer_addr[16];
+            memcpy(peer_addr, &peer6->sin6_addr, 16);
+            if (memcmp(peer_addr, mapped_prefix, 12) == 0) {
+                /* v4-mapped peer on a dual-stack listener: normalize
+                 * to the IPv4 control-peer fields. */
+                memset(&client->control_peer, 0,
+                       sizeof client->control_peer);
+                client->control_peer.sin_family = AF_INET;
+                memcpy(&client->control_peer.sin_addr, peer_addr + 12, 4);
+                client->control_peer.sin_port = peer6->sin6_port;
+            } else {
+                client->peer_is_v6 = 1;
+                client->control_peer6 = *peer6;
+                memset(&client->control_peer, 0,
+                       sizeof client->control_peer);
+                client->control_peer.sin_family = AF_INET;
+                client->control_peer.sin_addr.s_addr =
+                    htonl(0x7f000001u);
+                client->control_peer.sin_port = peer6->sin6_port;
+            }
+        } else {
+            memset(&client->control_peer, 0, sizeof client->control_peer);
+            memcpy(&client->control_peer, &peer_storage,
+                   sizeof client->control_peer);
+        }
     }
     client->protocol = ygg_socks5_session_create();
     if (client->protocol == NULL) {
@@ -1556,7 +1747,14 @@ void ygg_socks5_server_udp_input(ygg_socks5_server *server,
             memcpy(server->udp_host_buffer + 22, udp.payload,
                    udp.payload_length);
         {
-            int sent = socket_sendto(client->udp_socket,
+            int sent;
+            if (client->peer_is_v6)
+                sent = socket_sendto6(client->udp_socket,
+                                      server->udp_host_buffer,
+                                      udp.payload_length + 22u,
+                                      &client->udp_client6);
+            else
+                sent = socket_sendto(client->udp_socket,
                                      server->udp_host_buffer,
                                      udp.payload_length + 22u,
                                      &client->udp_client);
@@ -1568,18 +1766,18 @@ void ygg_socks5_server_udp_input(ygg_socks5_server *server,
 }
 
 static int create_listener(ygg_socks5_server *server,
-                           uint32_t bind_ipv4_host_order, uint16_t port,
                            int *os_error_out)
 {
     socks_socket listener;
-    struct sockaddr_in address;
+    struct sockaddr_storage address;
     int reuse = 1;
+    int family = server->bind_family == AF_INET6 ? AF_INET6 : AF_INET;
 #ifdef _WIN32
-    int address_length = (int)sizeof address;
+    int address_length;
 #else
-    socklen_t address_length = (socklen_t)sizeof address;
+    socklen_t address_length;
 #endif
-    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    listener = socket(family, SOCK_STREAM, IPPROTO_TCP);
     if (listener == SOCKS_INVALID_SOCKET) {
         *os_error_out = socket_last_error();
         return 0;
@@ -1596,10 +1794,24 @@ static int create_listener(ygg_socks5_server *server,
         return 0;
     }
     memset(&address, 0, sizeof address);
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(bind_ipv4_host_order);
-    address.sin_port = htons(port);
-    if (bind(listener, (struct sockaddr *)&address, sizeof address) != 0 ||
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *address6 =
+            (struct sockaddr_in6 *)&address;
+        address6->sin6_family = AF_INET6;
+        memcpy(&address6->sin6_addr, server->bind_ipv6, 16);
+        address6->sin6_port = htons(server->port);
+        address_length = (int)sizeof *address6;
+    } else {
+        struct sockaddr_in *address4 =
+            (struct sockaddr_in *)&address;
+        address4->sin_family = AF_INET;
+        address4->sin_addr.s_addr = htonl(
+            server->bind_ipv4_host_order);
+        address4->sin_port = htons(server->port);
+        address_length = (int)sizeof *address4;
+    }
+    if (bind(listener, (struct sockaddr *)&address,
+             address_length) != 0 ||
         listen(listener, SOCKS_LISTEN_BACKLOG) != 0) {
         *os_error_out = socket_last_error();
         socket_close(listener);
@@ -1612,7 +1824,9 @@ static int create_listener(ygg_socks5_server *server,
         return 0;
     }
     server->listener = listener;
-    server->port = ntohs(address.sin_port);
+    server->port = ntohs(family == AF_INET6
+                             ? ((struct sockaddr_in6 *)&address)->sin6_port
+                             : ((struct sockaddr_in *)&address)->sin_port);
     return 1;
 }
 
@@ -1664,7 +1878,8 @@ static void server_free_unstarted(ygg_socks5_server *server)
 
 ygg_socks5_server_result ygg_socks5_server_create(
     ygg_event_loop *loop, ygg_tcp_stack *stack, ygg_netif *netif,
-    uint32_t bind_ipv4_host_order, uint16_t port,
+    int bind_family, uint32_t bind_ipv4_host_order,
+    const uint8_t bind_ipv6[16], uint16_t port,
     ygg_socks5_server **server_out, int *os_error_out)
 {
     ygg_socks5_server *server;
@@ -1683,7 +1898,12 @@ ygg_socks5_server_result ygg_socks5_server_create(
     if (server == NULL)
         return YGG_SOCKS5_SERVER_ERR_NOMEM;
     server->bind_ipv4_host_order = bind_ipv4_host_order;
-    if (!create_listener(server, bind_ipv4_host_order, port, &os_error)) {
+    server->bind_family = bind_family == AF_INET6 ? AF_INET6 : AF_INET;
+    memset(server->bind_ipv6, 0, sizeof server->bind_ipv6);
+    if (bind_ipv6 != NULL)
+        memcpy(server->bind_ipv6, bind_ipv6, 16);
+    server->port = port;
+    if (!create_listener(server, &os_error)) {
         if (os_error_out != NULL)
             *os_error_out = os_error;
         server_free_unstarted(server);

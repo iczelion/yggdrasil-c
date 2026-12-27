@@ -33,6 +33,11 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
 yggstack_result yggstack_set_socks(yggstack *stack,
                                    uint32_t bind_ipv4_host_order,
                                    uint16_t port);
+/* Same, with an IPv6 bind address (bind_ipv6 may be all-zero for the
+ * wildcard). Go net.Listen accepts both families for -socks. */
+yggstack_result yggstack_set_socks6(yggstack *stack,
+                                    const uint8_t bind_ipv6[16],
+                                    uint16_t port);
 
 /* Optional, before start: YggStack-style TCP forwards.
  * remote-tcp exposes ygg_port on the node address and relays each accepted

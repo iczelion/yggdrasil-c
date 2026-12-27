@@ -35,7 +35,8 @@ typedef enum ygg_socks5_server_result {
  * or netif. */
 ygg_socks5_server_result ygg_socks5_server_create(
     ygg_event_loop *loop, ygg_tcp_stack *stack, ygg_netif *netif,
-    uint32_t bind_ipv4_host_order, uint16_t port,
+    int bind_family, uint32_t bind_ipv4_host_order,
+    const uint8_t bind_ipv6[16], uint16_t port,
     ygg_socks5_server **server_out, int *os_error_out);
 /* Create the server without a TCP listener (for AF_UNIX front ends);
  * clients arrive via ygg_socks5_server_add_unix_client(). The poll timer
