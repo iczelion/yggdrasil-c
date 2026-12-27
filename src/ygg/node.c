@@ -1000,8 +1000,10 @@ static int endpoint_listen(const peer_endpoint *endpoint,
     return iw_tcp_listen(endpoint->ipv4_host_order, endpoint->port, out);
 }
 
+static int uri_parse_ipv4(const char *s, uint8_t out[4]);
+
 static int parse_host_port(const char *text, int allow_zero,
-                           peer_endpoint *endpoint_out)
+                           peer_endpoint *endpoint_out, int resolve_names)
 {
     const char *colon;
     char host[256];
@@ -1075,8 +1077,23 @@ static int parse_host_port(const char *text, int allow_zero,
     host[host_length] = '\0';
     if (!parse_port(colon + 1, allow_zero, &endpoint_out->port))
         return 0;
-    if (!resolve_ipv4(host, &endpoint_out->ipv4_host_order))
-        return 0;
+    if (resolve_names) {
+        if (!resolve_ipv4(host, &endpoint_out->ipv4_host_order))
+            return 0;
+    } else {
+        /* Parse-time: never block on DNS. Go url.Parse/links.add do
+         * not resolve hostnames; resolution happens in the dial
+         * worker. Numeric IPv4 literals are exact here; names stay
+         * family==0 and are resolved at dial time. */
+        uint8_t a4[4];
+        if (uri_parse_ipv4(host, a4)) {
+            endpoint_out->ipv4_host_order = ((uint32_t)a4[0] << 24) |
+                ((uint32_t)a4[1] << 16) | ((uint32_t)a4[2] << 8) | a4[3];
+        } else {
+            endpoint_out->family = 0;
+            return 1; /* name: defer resolution to dial time */
+        }
+    }
     endpoint_out->family = 4;
     return 1;
 }
@@ -1675,7 +1692,7 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
         size_t plen;
         const char *tstart, *tend, *slash;
         if (host[0] != '\0') {
-            if (!parse_host_port(host, 1, endpoint_out)) {
+            if (!parse_host_port(host, 1, endpoint_out, 0)) {
                 /* not resolvable as a literal yet — resolve_ipv4 handles
                  * names; failure here means malformed bracket syntax. */
             }
@@ -1691,10 +1708,13 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
             }
             memcpy(hp, authority_start, hlen);
             hp[hlen] = '\0';
-            if (!parse_host_port(hp, 1, endpoint_out)) {
+            if (!parse_host_port(hp, 1, endpoint_out, 0)) {
                 snprintf(err, errcap, "invalid proxy address in URI");
                 return URI_ERR_PARSE;
             }
+            /* dial worker re-resolves proxy names from ws_host */
+            snprintf(endpoint_out->ws_host,
+                     sizeof endpoint_out->ws_host, "%s", hp);
         }
         tstart = path_start != NULL ? path_start : path_end;
         tend = path_end;
@@ -1749,7 +1769,7 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
         memcpy(hp, authority_start, hlen);
         hp[hlen] = '\0';
         if (hp[0] != '\0') {
-            if (!parse_host_port(hp, 1, endpoint_out)) {
+            if (!parse_host_port(hp, 1, endpoint_out, 0)) {
                 /* hostname that does not resolve is fine at addPeer time
                  * (Go accepts); keep has_endpoint = 0 and let the dial
                  * worker report "missing port"/lookup errors. */
@@ -3255,7 +3275,7 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
             if (resolved.ws_host[0] != '\0') {
                 char hp[300];
                 snprintf(hp, sizeof hp, "%s", resolved.ws_host);
-                if (parse_host_port(hp, 1, &resolved))
+                if (parse_host_port(hp, 1, &resolved, 1))
                     raw = NULL;
             }
             if (resolved.family == 0) {
@@ -3321,7 +3341,7 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
         if (resolved.family == 0 && resolved.ws_host[0] != '\0') {
             char hp[300];
             snprintf(hp, sizeof hp, "%s", resolved.ws_host);
-            (void)parse_host_port(hp, 1, &resolved);
+            (void)parse_host_port(hp, 1, &resolved, 1);
         }
         if (resolved.family == 0 && resolved.port == 0) {
             if (err_out != NULL)
@@ -3384,18 +3404,26 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
         char qerr[192];
         char hostport[80];
         const char *sni = NULL;
+        peer_endpoint resolved = *endpoint;
         link_format_hostport(endpoint, hostport, sizeof hostport);
-        if (endpoint->family == 6) {
-            memcpy(addr16, endpoint->ipv6_addr, 16);
+        if (resolved.family == 0 && resolved.ws_host[0] != '\0' &&
+            resolved.port != 0) {
+            char hp[300];
+            snprintf(hp, sizeof hp, "%s:%u", resolved.ws_host,
+                     (unsigned)resolved.port);
+            (void)parse_host_port(hp, 1, &resolved, 1);
+        }
+        if (resolved.family == 6) {
+            memcpy(addr16, resolved.ipv6_addr, 16);
             is_v6 = 1;
-        } else if (endpoint->family == 4) {
+        } else if (resolved.family == 4) {
             memset(addr16, 0, 10);
             addr16[10] = 0xff;
             addr16[11] = 0xff;
-            addr16[12] = (uint8_t)(endpoint->ipv4_host_order >> 24);
-            addr16[13] = (uint8_t)(endpoint->ipv4_host_order >> 16);
-            addr16[14] = (uint8_t)(endpoint->ipv4_host_order >> 8);
-            addr16[15] = (uint8_t)endpoint->ipv4_host_order;
+            addr16[12] = (uint8_t)(resolved.ipv4_host_order >> 24);
+            addr16[13] = (uint8_t)(resolved.ipv4_host_order >> 16);
+            addr16[14] = (uint8_t)(resolved.ipv4_host_order >> 8);
+            addr16[15] = (uint8_t)resolved.ipv4_host_order;
             is_v6 = 0;
         } else {
             if (err_out != NULL)
@@ -3430,8 +3458,16 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
          * KCP stream over one bound UDP socket (udp_link.c). */
         char kerr[192];
         char hostport[80];
+        peer_endpoint resolved = *endpoint;
         link_format_hostport(endpoint, hostport, sizeof hostport);
-        if (endpoint->family != 4 && endpoint->family != 6) {
+        if (resolved.family == 0 && resolved.ws_host[0] != '\0' &&
+            resolved.port != 0) {
+            char hp[300];
+            snprintf(hp, sizeof hp, "%s:%u", resolved.ws_host,
+                     (unsigned)resolved.port);
+            (void)parse_host_port(hp, 1, &resolved, 1);
+        }
+        if (resolved.family != 4 && resolved.family != 6) {
             if (err_out != NULL)
                 snprintf(err_out, errcap,
                          "dial kcp %s: no such host", hostport);
@@ -3444,9 +3480,9 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
             return -1;
         }
         kerr[0] = '\0';
-        if (endpoint->family == 6) {
-            if (ygg_udp_dial6(endpoint->ipv6_addr, endpoint->scope_id,
-                              endpoint->port, &connection, kerr,
+        if (resolved.family == 6) {
+            if (ygg_udp_dial6(resolved.ipv6_addr, resolved.scope_id,
+                              resolved.port, &connection, kerr,
                               sizeof kerr) != 0) {
                 if (err_out != NULL)
                     snprintf(err_out, errcap, "dial kcp %s: %s", hostport,
@@ -3454,7 +3490,7 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
                 return -1;
             }
         } else {
-            if (ygg_udp_dial4(endpoint->ipv4_host_order, endpoint->port,
+            if (ygg_udp_dial4(resolved.ipv4_host_order, resolved.port,
                               &connection, kerr, sizeof kerr) != 0) {
                 if (err_out != NULL)
                     snprintf(err_out, errcap, "dial kcp %s: %s", hostport,
@@ -3469,8 +3505,19 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
         break;
     }
     /* tcp/tls */
-    if (endpoint_connect_bound(endpoint, &owner->stopping, sintf, &connection,
-                               dial_err, sizeof dial_err) != 0) {
+    {
+        peer_endpoint resolved = *endpoint;
+        const peer_endpoint *dial_ep = endpoint;
+        if (resolved.family == 0 && resolved.ws_host[0] != '\0' &&
+            resolved.port != 0) {
+            char hp[300];
+            snprintf(hp, sizeof hp, "%s:%u", resolved.ws_host,
+                     (unsigned)resolved.port);
+            if (parse_host_port(hp, 1, &resolved, 1))
+                dial_ep = &resolved;
+        }
+        if (endpoint_connect_bound(dial_ep, &owner->stopping, sintf, &connection,
+                                   dial_err, sizeof dial_err) != 0) {
         if (err_out != NULL) {
             char hostport[80];
             const char *reason = dial_err[0] != '\0' ? dial_err : "connect failed";
@@ -3483,7 +3530,8 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
             snprintf(err_out, errcap, "dial %s %s: %s",
                      endpoint->use_tls ? "tls" : "tcp", hostport, reason_low);
         }
-        return -1;
+            return -1;
+        }
     }
     if (endpoint->use_tls) {
         struct iw_conn *tls_conn = NULL;
