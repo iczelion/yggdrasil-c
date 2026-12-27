@@ -12,6 +12,7 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 typedef SOCKET socks_socket;
 #define SOCKS_INVALID_SOCKET INVALID_SOCKET
 #define SOCKS_SOCKET_ERROR SOCKET_ERROR
