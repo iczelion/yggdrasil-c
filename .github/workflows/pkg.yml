@@ -1,4 +1,5 @@
-# yggdrasil-c packaging (manual): rebuild everything via the
+# yggdrasil-c packaging (on v* tag push, or manual dispatch):
+# rebuild everything via the
 # reusable CI workflow, add a source tarball, and publish a GitHub
 # Release with all artifacts (Windows MSI x86/x64, static musl
 # tarballs for Linux/OpenWRT, glibc Linux, macOS, FreeBSD/OpenBSD)
@@ -6,6 +7,8 @@
 name: Package
 
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
@@ -126,7 +129,7 @@ jobs:
           else
             set +e
             gh release create "$TAG" \
-              --draft="${INPUT_DRAFT}" \
+              --draft="${INPUT_DRAFT:-false}" \
               --title "yggdrasil-c ${VER}" \
               --generate-notes \
               release-assets/*
@@ -134,7 +137,7 @@ jobs:
             if [ $rc -ne 0 ]; then
               echo "::warning::gh release create --generate-notes failed rc=$rc, retrying without generated notes"
               gh release create "$TAG" \
-                --draft="${INPUT_DRAFT}" \
+                --draft="${INPUT_DRAFT:-false}" \
                 --title "yggdrasil-c ${VER}" \
                 release-assets/*
               rc=$?
