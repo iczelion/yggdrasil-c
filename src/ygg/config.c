@@ -9,7 +9,6 @@
 #include <string.h>
 
 #define CONFIG_FILE_MAX YGG_HJSON_MAX_INPUT_BYTES
-#define PEM_FILE_MAX 65536u
 
 static void error_clear(ygg_config_error *error)
 {
@@ -769,8 +768,10 @@ static int read_file_limited(const char *path, size_t limit,
             return 0;
         }
     }
+    /* limit == 0 means unbounded (Go os.ReadFile). */
     if (fseek(file, 0, SEEK_END) != 0 || (file_size = ftell(file)) < 0 ||
-        (unsigned long)file_size > limit || fseek(file, 0, SEEK_SET) != 0) {
+        (limit != 0 && (unsigned long)file_size > limit) ||
+        fseek(file, 0, SEEK_SET) != 0) {
         fclose(file);
         error_set(error, field, "file is too large or cannot be read");
         return 0;
@@ -834,7 +835,14 @@ static int pem_base64_decode(const uint8_t *text, size_t length,
             continue;
         nonspace++;
     }
-    if (nonspace == 0 || (nonspace & 3u) != 0)
+    if (nonspace == 0) {
+        *out = (uint8_t *)malloc(1);
+        if (*out == NULL)
+            return 0;
+        *out_length = 0;
+        return 1;
+    }
+    if ((nonspace & 3u) != 0)
         return 0;
     compact = (unsigned char *)malloc(nonspace);
     decoded = (uint8_t *)malloc((nonspace / 4u) * 3u);
@@ -909,46 +917,240 @@ static int der_tlv(const uint8_t *data, size_t length, size_t *position,
     return 1;
 }
 
-static int der_private_key_seed(const uint8_t *der, size_t der_length,
-                                uint8_t seed[32])
+/* Format an encoding/asn1 "tags don't match" structure error the way
+ * Go produces it for a simple single-byte tag + short/long length. */
+static void asn1_mismatch_text(char *out, size_t cap, int expected,
+                               const uint8_t *bytes, size_t length)
 {
-    static const uint8_t ed25519_oid[] = {0x2b, 0x65, 0x70};
+    unsigned cls = 0, tag = 0;
+    int compound = 0;
+    size_t hdr = 0, len_value = 0;
+    if (length > 0) {
+        uint8_t first = bytes[0];
+        size_t i;
+        cls = first >> 6;
+        compound = (first >> 5) & 1u;
+        tag = first & 0x1fu;
+        hdr = 1;
+        if (tag == 0x1fu) {
+            tag = 0;
+            while (hdr < length) {
+                uint8_t b = bytes[hdr++];
+                tag = (tag << 7) | (b & 0x7fu);
+                if ((b & 0x80u) == 0)
+                    break;
+            }
+        }
+        if (hdr < length) {
+            uint8_t lb = bytes[hdr++];
+            if ((lb & 0x80u) == 0) {
+                len_value = lb;
+            } else if (lb != 0x80u) {
+                unsigned count = lb & 0x7fu;
+                unsigned k;
+                for (k = 0; k < count && hdr < length; k++)
+                    len_value = (len_value << 8) | bytes[hdr++];
+            }
+        }
+    }
+    (void)snprintf(out, cap,
+        "asn1: structure error: tags don't match "
+        "(%d vs {class:%u tag:%u length:%zu isCompound:%s}) "
+        "{optional:false explicit:false application:false private:false "
+        "defaultValue:<nil> tag:<nil> stringType:0 timeType:0 set:false "
+        "omitEmpty:false}  @%zu",
+        expected, cls, tag, len_value,
+        compound ? "true" : "false", hdr);
+}
+
+static void oid_to_dotted(const uint8_t *oid, size_t length,
+                          char *out, size_t cap)
+{
+    size_t used = 0, i = 0;
+    uint64_t arc = 0;
+    unsigned long first2[2];
+    if (cap == 0)
+        return;
+    out[0] = '\0';
+    if (length == 0)
+        return;
+    if (oid[0] < 40)
+        first2[0] = 0, first2[1] = oid[0];
+    else if (oid[0] < 80)
+        first2[0] = 1, first2[1] = oid[0] - 40;
+    else
+        first2[0] = 2, first2[1] = oid[0] - 80;
+    used += (size_t)snprintf(out + used, cap - used, "%lu.%lu",
+                             first2[0], first2[1]);
+    i = 1;
+    while (i < length && used < cap) {
+        arc = 0;
+        while (i < length) {
+            uint8_t b = oid[i++];
+            arc = (arc << 7) | (b & 0x7fu);
+            if ((b & 0x80u) == 0)
+                break;
+        }
+        used += (size_t)snprintf(out + used, cap - used, ".%llu",
+                                 (unsigned long long)arc);
+    }
+}
+
+/* Parse a PKCS#8 Ed25519 private key, mirroring Go x509 error texts.
+ * Returns 1 on success (seed filled); on failure returns 0 and msg
+ * holds the Go error text UnmarshalPEMPrivateKey would surface. */
+static int der_seq_starts_with_int(const uint8_t *bytes, size_t length)
+{
+    size_t pos = 0;
+    const uint8_t *seq, *inner;
+    size_t seq_length, inner_length;
+    if (!der_tlv(bytes, length, &pos, 0x30, &seq, &seq_length) ||
+        pos != length || seq_length == 0)
+        return 0;
+    pos = 0;
+    return der_tlv(seq, seq_length, &pos, 0x02, &inner, &inner_length);
+}
+
+static int der_private_key_seed(const uint8_t *der, size_t der_length,
+                                uint8_t seed[32], char *msg, size_t msgcap)
+{
+    static const uint8_t oid_ed25519[] = {0x2b, 0x65, 0x70};
+    static const uint8_t oid_x25519[] = {0x2b, 0x65, 0x6e};
+    static const uint8_t oid_rsa[] =
+        {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01};
+    static const uint8_t oid_ec[] =
+        {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
     size_t position = 0, outer_position = 0, algorithm_position = 0;
-    const uint8_t *outer, *version, *algorithm, *oid, *private_octets, *inner;
+    const uint8_t *outer, *version, *algorithm, *oid, *private_octets;
+    const uint8_t *inner;
     size_t outer_length, version_length, algorithm_length, oid_length;
     size_t private_length, inner_length;
-
-    if (!der_tlv(der, der_length, &position, 0x30, &outer, &outer_length) ||
-        position != der_length)
+    int has_params;
+    (void)version;
+    (void)version_length;
+    if (msg != NULL && msgcap > 0)
+        msg[0] = '\0';
+    if (der_length == 0) {
+        (void)snprintf(msg, msgcap,
+            "failed to unmarshal PKCS8 key: asn1: syntax error: "
+            "sequence truncated");
         return 0;
+    }
+    if (der[0] != 0x30) {
+        char detail[512];
+        asn1_mismatch_text(detail, sizeof detail, 16, der, der_length);
+        (void)snprintf(msg, msgcap,
+                       "failed to unmarshal PKCS8 key: %s", detail);
+        return 0;
+    }
+    if (!der_tlv(der, der_length, &position, 0x30, &outer, &outer_length)) {
+        (void)snprintf(msg, msgcap,
+            "failed to unmarshal PKCS8 key: asn1: syntax error: "
+            "data truncated");
+        return 0;
+    }
+    /* Go asn1.Unmarshal into the pkcs8 struct tolerates trailing data
+     * after the outer SEQUENCE and any INTEGER version value. */
     if (!der_tlv(outer, outer_length, &outer_position, 0x02,
                  &version, &version_length) ||
-        version_length != 1 || version[0] != 0)
+        !der_tlv(outer, outer_length, &outer_position, 0x30,
+                 &algorithm, &algorithm_length) ||
+        !der_tlv(algorithm, algorithm_length, &algorithm_position, 0x06,
+                 &oid, &oid_length)) {
+        (void)snprintf(msg, msgcap,
+            "failed to unmarshal PKCS8 key: asn1: syntax error: "
+            "sequence truncated");
         return 0;
-    if (!der_tlv(outer, outer_length, &outer_position, 0x30,
-                 &algorithm, &algorithm_length))
-        return 0;
-    if (!der_tlv(algorithm, algorithm_length, &algorithm_position, 0x06,
-                 &oid, &oid_length) ||
-        oid_length != sizeof ed25519_oid ||
-        memcmp(oid, ed25519_oid, sizeof ed25519_oid) != 0 ||
-        algorithm_position != algorithm_length)
-        return 0;
+    }
+    has_params = algorithm_position != algorithm_length;
     if (!der_tlv(outer, outer_length, &outer_position, 0x04,
-                 &private_octets, &private_length) ||
-        outer_position != outer_length)
+                 &private_octets, &private_length)) {
+        (void)snprintf(msg, msgcap,
+            "failed to unmarshal PKCS8 key: asn1: syntax error: "
+            "sequence truncated");
         return 0;
-    if (private_length == 32) {
-        memcpy(seed, private_octets, 32);
+    }
+    if (oid_length == sizeof oid_ed25519 &&
+        memcmp(oid, oid_ed25519, sizeof oid_ed25519) == 0) {
+        size_t inner_pos = 0;
+        if (has_params) {
+            (void)snprintf(msg, msgcap,
+                "failed to unmarshal PKCS8 key: x509: invalid Ed25519 "
+                "private key parameters");
+            return 0;
+        }
+        if (private_length == 0) {
+            (void)snprintf(msg, msgcap,
+                "failed to unmarshal PKCS8 key: x509: invalid Ed25519 "
+                "private key: asn1: syntax error: sequence truncated");
+            return 0;
+        }
+        if (private_octets[0] != 0x04) {
+            char detail[512];
+            asn1_mismatch_text(detail, sizeof detail, 4,
+                               private_octets, private_length);
+            (void)snprintf(msg, msgcap,
+                "failed to unmarshal PKCS8 key: x509: invalid Ed25519 "
+                "private key: %s", detail);
+            return 0;
+        }
+        if (!der_tlv(private_octets, private_length, &inner_pos, 0x04,
+                     &inner, &inner_length) ||
+            inner_pos != private_length) {
+            (void)snprintf(msg, msgcap,
+                "failed to unmarshal PKCS8 key: x509: invalid Ed25519 "
+                "private key: asn1: syntax error: sequence truncated");
+            return 0;
+        }
+        if (inner_length != 32) {
+            (void)snprintf(msg, msgcap,
+                "failed to unmarshal PKCS8 key: x509: invalid Ed25519 "
+                "private key length: %zu", inner_length);
+            return 0;
+        }
+        memcpy(seed, inner, 32);
         return 1;
     }
-    position = 0;
-    if (!der_tlv(private_octets, private_length, &position, 0x04,
-                 &inner, &inner_length) ||
-        inner_length != 32 || position != private_length)
+    if (oid_length == sizeof oid_x25519 &&
+        memcmp(oid, oid_x25519, sizeof oid_x25519) == 0) {
+        (void)snprintf(msg, msgcap, "private key must be ed25519 key");
         return 0;
-    memcpy(seed, inner, 32);
-    return 1;
+    }
+    if (oid_length == sizeof oid_rsa &&
+        memcmp(oid, oid_rsa, sizeof oid_rsa) == 0) {
+        if (der_seq_starts_with_int(private_octets, private_length)) {
+            (void)snprintf(msg, msgcap,
+                           "private key must be ed25519 key");
+        } else {
+            (void)snprintf(msg, msgcap,
+                "failed to unmarshal PKCS8 key: x509: failed to parse "
+                "RSA private key embedded in PKCS#8: asn1: syntax "
+                "error: sequence truncated");
+        }
+        return 0;
+    }
+    if (oid_length == sizeof oid_ec &&
+        memcmp(oid, oid_ec, sizeof oid_ec) == 0) {
+        if (der_seq_starts_with_int(private_octets, private_length)) {
+            (void)snprintf(msg, msgcap,
+                           "private key must be ed25519 key");
+        } else {
+            (void)snprintf(msg, msgcap,
+                "failed to unmarshal PKCS8 key: x509: failed to parse "
+                "EC private key embedded in PKCS#8: x509: failed to "
+                "parse EC private key: asn1: syntax error: "
+                "sequence truncated");
+        }
+        return 0;
+    }
+    {
+        char dotted[1024];
+        oid_to_dotted(oid, oid_length, dotted, sizeof dotted);
+        (void)snprintf(msg, msgcap,
+            "failed to unmarshal PKCS8 key: x509: PKCS#8 wrapping "
+            "contained private key with unknown algorithm: %s", dotted);
+    }
+    return 0;
 }
 
 static int load_ed25519_pkcs8(const char *path, uint8_t private_key[64],
@@ -964,14 +1166,14 @@ static int load_ed25519_pkcs8(const char *path, uint8_t private_key[64],
     size_t type_length, body_offset;
     uint8_t seed[32];
     iw_crypto crypto;
-    if (!read_file_limited(path, PEM_FILE_MAX, &pem, &pem_length,
+    if (!read_file_limited(path, 0, &pem, &pem_length,
                            "PrivateKeyPath", error))
         return 0;
     begin = find_bytes(pem, pem_length, begin_prefix,
                        sizeof begin_prefix - 1);
     if (begin == NULL) {
         free(pem);
-        error_set(error, "PrivateKeyPath", "PEM block not found");
+        error_set(error, "PrivateKeyPath", "failed to parse PEM file");
         return 0;
     }
     type_start = begin + sizeof begin_prefix - 1;
@@ -980,14 +1182,41 @@ static int load_ed25519_pkcs8(const char *path, uint8_t private_key[64],
                           type_suffix, sizeof type_suffix - 1);
     if (type_end == NULL) {
         free(pem);
-        error_set(error, "PrivateKeyPath", "invalid PEM block header");
+        error_set(error, "PrivateKeyPath", "failed to parse PEM file");
         return 0;
     }
     type_length = (size_t)(type_end - type_start);
     if (type_length != sizeof expected_type - 1 ||
         memcmp(type_start, expected_type, sizeof expected_type - 1) != 0) {
+        /* Go: fmt.Errorf("unexpected PEM type %q", p.Type) */
+        char quoted[512];
+        char message[640];
+        size_t qi = 0, ti;
+        for (ti = 0; ti < type_length && qi + 4 < sizeof quoted; ti++) {
+            unsigned char ch = type_start[ti];
+            if (ch == '"' || ch == '\\') {
+                quoted[qi++] = '\\';
+                quoted[qi++] = (char)ch;
+            } else if (ch == '\n') {
+                quoted[qi++] = '\\'; quoted[qi++] = 'n';
+            } else if (ch == '\r') {
+                quoted[qi++] = '\\'; quoted[qi++] = 'r';
+            } else if (ch == '\t') {
+                quoted[qi++] = '\\'; quoted[qi++] = 't';
+            } else if (ch < 0x20 || ch >= 0x7f) {
+                static const char hexd[] = "0123456789abcdef";
+                quoted[qi++] = '\\'; quoted[qi++] = 'x';
+                quoted[qi++] = hexd[ch >> 4];
+                quoted[qi++] = hexd[ch & 0x0fu];
+            } else {
+                quoted[qi++] = (char)ch;
+            }
+        }
+        quoted[qi] = '\0';
         free(pem);
-        error_set(error, "PrivateKeyPath", "unexpected PEM type (expected PRIVATE KEY)");
+        (void)snprintf(message, sizeof message,
+                       "unexpected PEM type \"%s\"", quoted);
+        error_set(error, "PrivateKeyPath", message);
         return 0;
     }
     body = type_end + sizeof type_suffix - 1;
@@ -996,21 +1225,25 @@ static int load_ed25519_pkcs8(const char *path, uint8_t private_key[64],
                      end_marker, sizeof end_marker - 1);
     if (end == NULL) {
         free(pem);
-        error_set(error, "PrivateKeyPath", "PEM block is unterminated");
+        error_set(error, "PrivateKeyPath", "failed to parse PEM file");
         return 0;
     }
     if (!pem_base64_decode(body, (size_t)(end - body), &der, &der_length)) {
         free(pem);
-        error_set(error, "PrivateKeyPath", "invalid PEM base64 data");
+        error_set(error, "PrivateKeyPath", "failed to parse PEM file");
         return 0;
     }
     free(pem);
     /* encoding/pem.Decode returns the first block and leaves any later bytes
      * unused; match that behavior rather than rejecting trailing file data. */
-    if (!der_private_key_seed(der, der_length, seed)) {
-        free(der);
-        error_set(error, "PrivateKeyPath", "unsupported or invalid Ed25519 PKCS#8 key");
-        return 0;
+    {
+        char key_msg[1200];
+        if (!der_private_key_seed(der, der_length, seed,
+                                  key_msg, sizeof key_msg)) {
+            free(der);
+            error_set(error, "PrivateKeyPath", key_msg);
+            return 0;
+        }
     }
     free(der);
     if (iw_crypto_from_seed(&crypto, seed) != 0) {
@@ -1198,7 +1431,10 @@ static int apply_fields(const ygg_hjson_value *root, ygg_config *config,
         return 0;
     if (inline_private_key) {
         if (iw_crypto_init(&crypto, config->private_key) != 0) {
-            error_set(error, "PrivateKey", "invalid Ed25519 private key");
+            /* Go GenerateSelfSignedCertificate failure text (x509). */
+            error_set(error, "PrivateKey",
+                      "x509: signature returned by signer is invalid: "
+                      "x509: Ed25519 verification failure");
             return 0;
         }
         memcpy(config->private_key, crypto.privateKey.b, 64);
@@ -1213,6 +1449,63 @@ static int apply_fields(const ygg_hjson_value *root, ygg_config *config,
         config->has_private_key = 1;
     }
     return 1;
+}
+
+/* Go config.ReadFrom: a UTF-16LE/BE BOM config is transcoded to UTF-8
+ * before HJSON parsing (x/text unicode.UTF16 with UseBOM). Lone
+ * surrogates decode to U+FFFD here whereas Go's decoder errors; the
+ * decoded text only feeds the HJSON parser either way. */
+static char *config_utf16_to_utf8(const uint8_t *input, size_t length,
+                                  int big_endian, size_t *out_length)
+{
+    char *out;
+    size_t used = 0, i;
+    out = (char *)malloc(length * 3u / 2u + 8u);
+    if (out == NULL)
+        return NULL;
+    for (i = 2; i + 1 < length;) {
+        uint32_t unit = big_endian
+            ? ((uint32_t)input[i] << 8) | input[i + 1]
+            : (uint32_t)input[i] | ((uint32_t)input[i + 1] << 8);
+        uint32_t cp;
+        i += 2;
+        if (unit >= 0xD800u && unit <= 0xDBFFu) {
+            uint32_t low = 0;
+            if (i + 1 < length) {
+                low = big_endian
+                    ? ((uint32_t)input[i] << 8) | input[i + 1]
+                    : (uint32_t)input[i] | ((uint32_t)input[i + 1] << 8);
+            }
+            if (low >= 0xDC00u && low <= 0xDFFFu) {
+                cp = 0x10000u + ((unit - 0xD800u) << 10) +
+                     (low - 0xDC00u);
+                i += 2;
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (unit >= 0xDC00u && unit <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        } else {
+            cp = unit;
+        }
+        if (cp < 0x80u) {
+            out[used++] = (char)cp;
+        } else if (cp < 0x800u) {
+            out[used++] = (char)(0xC0u | (cp >> 6));
+            out[used++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            out[used++] = (char)(0xE0u | (cp >> 12));
+            out[used++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[used++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[used++] = (char)(0xF0u | (cp >> 18));
+            out[used++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[used++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[used++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    *out_length = used;
+    return out;
 }
 
 int ygg_config_parse_text(const char *input, size_t input_length,
@@ -1230,7 +1523,31 @@ int ygg_config_parse_text(const char *input, size_t input_length,
     ygg_config_init(&temp);
     if (!ygg_config_init_defaults(&temp, error))
         return 0;
-    if (!ygg_hjson_parse(input, input_length, &document, &parser_error)) {
+    {
+        int parse_ok;
+        uint8_t *decoded = NULL;
+        size_t decoded_length = 0;
+        const uint8_t *effective = (const uint8_t *)input;
+        size_t effective_length = input_length;
+        if (effective != NULL && input_length >= 2 &&
+            ((effective[0] == 0xFF && effective[1] == 0xFE) ||
+             (effective[0] == 0xFE && effective[1] == 0xFF))) {
+            decoded = (uint8_t *)config_utf16_to_utf8(
+                effective, input_length, effective[0] == 0xFE,
+                &decoded_length);
+            if (decoded == NULL) {
+                error_set(error, "", "out of memory");
+                ygg_config_free(&temp);
+                return 0;
+            }
+            effective = decoded;
+            effective_length = decoded_length;
+        }
+        parse_ok = ygg_hjson_parse((const char *)effective,
+                                   effective_length, &document,
+                                   &parser_error);
+        free(decoded);
+        if (!parse_ok) {
         if (error != NULL) {
             error->line = parser_error.line;
             error->column = parser_error.column;
@@ -1238,8 +1555,9 @@ int ygg_config_parse_text(const char *input, size_t input_length,
             (void)snprintf(error->message, sizeof error->message, "%s",
                            parser_error.message);
         }
-        ygg_config_free(&temp);
-        return 0;
+            ygg_config_free(&temp);
+            return 0;
+        }
     }
     if (document->type == YGG_HJSON_NULL) {
         /* Go: a JSON null root unmarshals into the defaults untouched. */

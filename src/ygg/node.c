@@ -155,7 +155,7 @@ typedef struct link_record {
     iw_conn *conn;
     uint64_t up_since_ms;
     int up;
-    char last_error[192];
+    char last_error[512];
     uint64_t last_error_ms;
     /* Go handler log identity (Connected/Disconnected lines). */
     char peer_addr[48];    /* peer IPv6 address text (AddrForKey) */
@@ -1361,13 +1361,23 @@ static uri_parse_result uri_parse_hostport(const char *text, size_t len,
 static int uri_decode_component(const char *input, size_t input_length,
                                 char *output, size_t output_capacity);
 
-/* Validate percent-escapes in the whole URI like Go url.Parse. */
+/* Validate percent-escapes like Go url.Parse: everywhere
+ * except the query component (between the first '?' and
+ * the '#' fragment delimiter), which url.Parse leaves
+ * unvalidated (url.Query() later drops bad pairs). */
 static uri_parse_result uri_check_escapes(const char *text, char *err,
                                           size_t errcap)
 {
     const char *p;
     int in_brackets = 0;
+    int in_query = 0, in_fragment = 0;
     for (p = text; *p != '\0'; p++) {
+        if (*p == '#' && !in_fragment) {
+            in_fragment = 1;
+            in_query = 0;
+        } else if (*p == '?' && !in_fragment && !in_query) {
+            in_query = 1;
+        }
         if ((unsigned char)*p < 0x20 || (unsigned char)*p == 0x7F) {
             snprintf(err, errcap,
                      "net/url: invalid control character in URL");
@@ -1377,7 +1387,7 @@ static uri_parse_result uri_check_escapes(const char *text, char *err,
             in_brackets = 1;
         else if (*p == ']')
             in_brackets = 0;
-        if (*p == '%') {
+        if (*p == '%' && !in_query) {
             if (!(uri_is_hex_digit(p[1]) && uri_is_hex_digit(p[2]))) {
                 if (in_brackets) {
                     /* Bare %zone inside a bracketed host (pre-fix
@@ -1865,12 +1875,26 @@ have_host:
         /* non-64-hex fragment: accepted and kept, like Go */
     }
 
-    /* --- query options (Go links.add order) --- */
+    /* --- query options (Go links.add order) ---
+     * Go's url.Query() first collects all pairs (a pair with ';'
+     * in the key or a bad %-escape is silently dropped), then
+     * links.add validates in the fixed order key, priority,
+     * password, maxbackoff, sni — error precedence must not
+     * depend on the order options appear in the URI. Get()
+     * returns the first value; every ?key= is a pin attempt. */
     if (query != NULL) {
         const char *qend = fragment != NULL ? fragment : text + strlen(text);
         const char *pair = query + 1;
-        int seen_priority = 0, seen_password = 0, seen_backoff = 0;
-        int seen_sni = 0;
+        char first_priority[512];
+        char first_password[512];
+        char first_backoff[512];
+        char first_sni[512];
+        int have_priority = 0, have_password = 0, have_backoff = 0;
+        int have_sni = 0;
+        first_priority[0] = '\0';
+        first_password[0] = '\0';
+        first_backoff[0] = '\0';
+        first_sni[0] = '\0';
         while (pair < qend) {
             const char *amp = (const char *)memchr(pair, '&',
                                                    (size_t)(qend - pair));
@@ -1880,66 +1904,90 @@ have_host:
             size_t name_length = (size_t)((equals != NULL ? equals : pair_end) - pair);
             size_t value_length = equals != NULL ? (size_t)(pair_end - equals - 1) : 0;
             char name[64], value[512];
-            if (!uri_decode_component(pair, name_length, name, sizeof name) ||
-                !uri_decode_component(equals != NULL ? equals + 1 : pair_end,
-                                      value_length, value, sizeof value)) {
-                snprintf(err, errcap, "invalid URL escape in query");
-                return URI_ERR_PARSE;
-            }
-            if (strcmp(name, "key") == 0) {
-                if (value[0] != '\0' && !add_peer_pin(endpoint_out, value)) {
-                    snprintf(err, errcap, "pinned public key is invalid");
-                    return URI_ERR_LINK;
-                }
-            } else if (strcmp(name, "priority") == 0 && !seen_priority) {
-                if (value[0] != '\0') {
-                    char *end = NULL;
-                    unsigned long number = strtoul(value, &end, 10);
-                    if (end == value || *end != '\0' || number > 255u) {
-                        snprintf(err, errcap, "priority value is invalid");
+            if (memchr(pair, ';', name_length) == NULL &&
+                uri_decode_component(pair, name_length, name, sizeof name) &&
+                uri_decode_component(equals != NULL ? equals + 1 : pair_end,
+                                     value_length, value, sizeof value)) {
+                /* Go links.listen never parses ?key= (pins are
+                 * dial-side only); listener key params are ignored. */
+                if (strcmp(name, "key") == 0) {
+                    if (!for_listen && !add_peer_pin(endpoint_out, value)) {
+                        snprintf(err, errcap, "pinned public key is invalid");
                         return URI_ERR_LINK;
                     }
-                    endpoint_out->priority = (uint8_t)number;
-                }
-                seen_priority = 1;
-            } else if (strcmp(name, "password") == 0 && !seen_password) {
-                size_t length = strlen(value);
-                if (length > YGG_PEER_PASSWORD_MAX) {
-                    snprintf(err, errcap, "invalid password supplied");
-                    return URI_ERR_LINK;
-                }
-                if (length != 0)
-                    memcpy(endpoint_out->password, value, length);
-                endpoint_out->password_length = length;
-                seen_password = 1;
-            } else if (strcmp(name, "sni") == 0 && !seen_sni) {
-                size_t length = strlen(value);
-                if (length >= sizeof endpoint_out->sni) {
-                    snprintf(err, errcap, "SNI value too long");
-                    return URI_ERR_LINK;
-                }
-                memcpy(endpoint_out->sni, value, length);
-                endpoint_out->sni[length] = '\0';
-                seen_sni = 1;
-            } else if (strcmp(name, "maxbackoff") == 0 && !seen_backoff) {
-                if (value[0] != '\0' &&
-                    !parse_max_backoff(value, &endpoint_out->max_backoff_ms)) {
-                    snprintf(err, errcap, "max backoff duration invalid");
-                    return URI_ERR_LINK;
-                }
-                seen_backoff = 1;
-            } else if (strcmp(name, "origin") == 0 && value[0] != '\0') {
-                /* ws listener origin patterns (Go wsAcceptOptions) */
-                if (endpoint_out->ws_origin_count <
-                    sizeof endpoint_out->ws_origins /
-                        sizeof endpoint_out->ws_origins[0]) {
-                    snprintf(endpoint_out->ws_origins
+                } else if (strcmp(name, "priority") == 0 && !have_priority) {
+                    snprintf(first_priority, sizeof first_priority, "%s", value);
+                    have_priority = 1;
+                } else if (strcmp(name, "password") == 0 && !have_password) {
+                    snprintf(first_password, sizeof first_password, "%s", value);
+                    have_password = 1;
+                } else if (strcmp(name, "maxbackoff") == 0 && !have_backoff) {
+                    snprintf(first_backoff, sizeof first_backoff, "%s", value);
+                    have_backoff = 1;
+                } else if (strcmp(name, "sni") == 0 && !have_sni) {
+                    snprintf(first_sni, sizeof first_sni, "%s", value);
+                    have_sni = 1;
+                } else if (strcmp(name, "origin") == 0 && value[0] != '\0') {
+                    /* ws listener origin patterns (Go wsAcceptOptions) */
+                    if (endpoint_out->ws_origin_count <
+                        sizeof endpoint_out->ws_origins /
+                            sizeof endpoint_out->ws_origins[0]) {
+                        snprintf(endpoint_out->ws_origins
                                  [endpoint_out->ws_origin_count],
                              sizeof endpoint_out->ws_origins[0], "%s", value);
-                    endpoint_out->ws_origin_count++;
+                        endpoint_out->ws_origin_count++;
+                    }
                 }
             }
             pair = amp != NULL ? amp + 1 : qend;
+        }
+        if (have_priority && first_priority[0] != '\0') {
+            /* strconv.ParseUint(p, 10, 8) */
+            const char *s = first_priority;
+            unsigned long number = 0;
+            int ok = 1;
+            if (*s == '+')
+                s++;
+            if (*s == '\0')
+                ok = 0;
+            for (; ok && *s != '\0'; s++) {
+                if (*s < '0' || *s > '9')
+                    ok = 0;
+                else {
+                    number = number * 10 + (unsigned long)(*s - '0');
+                    if (number > 255u)
+                        ok = 0;
+                }
+            }
+            if (!ok) {
+                snprintf(err, errcap, "priority value is invalid");
+                return URI_ERR_LINK;
+            }
+            endpoint_out->priority = (uint8_t)number;
+        }
+        if (have_password) {
+            size_t length = strlen(first_password);
+            if (length > YGG_PEER_PASSWORD_MAX) {
+                snprintf(err, errcap, "invalid password supplied");
+                return URI_ERR_LINK;
+            }
+            if (length != 0)
+                memcpy(endpoint_out->password, first_password, length);
+            endpoint_out->password_length = length;
+        }
+        if (have_backoff && first_backoff[0] != '\0' &&
+            !parse_max_backoff(first_backoff, &endpoint_out->max_backoff_ms)) {
+            snprintf(err, errcap, "max backoff duration invalid");
+            return URI_ERR_LINK;
+        }
+        if (have_sni) {
+            size_t length = strlen(first_sni);
+            if (length >= sizeof endpoint_out->sni) {
+                snprintf(err, errcap, "SNI value too long");
+                return URI_ERR_LINK;
+            }
+            memcpy(endpoint_out->sni, first_sni, length);
+            endpoint_out->sni[length] = '\0';
         }
     }
 
@@ -2167,9 +2215,16 @@ static int nodeinfo_build(ygg_node *node)
     if (node->config->node_info != NULL &&
         node->config->node_info->type == YGG_HJSON_OBJECT) {
         const ygg_hjson_value *obj = node->config->node_info;
-        nodeinfo_part parts[64];
+        nodeinfo_part *parts;
         size_t count = 0, i;
-        if (!node->config->node_info_privacy && count + 4 <= 64) {
+        int inject = !node->config->node_info_privacy;
+        parts = (nodeinfo_part *)malloc(
+            (obj->as.object.count + 4) * sizeof *parts);
+        if (parts == NULL) {
+            ygg_json_writer_free(&w);
+            return -1;
+        }
+        if (inject) {
             parts[count].name = "buildarch";
             parts[count].value = NULL;
             parts[count].literal = node_build_arch();
@@ -2187,8 +2242,16 @@ static int nodeinfo_build(ygg_node *node)
             parts[count].literal = "0.5.16";
             count++;
         }
-        for (i = 0; i < obj->as.object.count && count < 64; i++) {
-            parts[count].name = obj->as.object.items[i].key;
+        for (i = 0; i < obj->as.object.count; i++) {
+            const char *key = obj->as.object.items[i].key;
+            /* Go _setNodeInfo: user keys copied, then build* overwritten. */
+            if (inject &&
+                (strcmp(key, "buildarch") == 0 ||
+                 strcmp(key, "buildname") == 0 ||
+                 strcmp(key, "buildplatform") == 0 ||
+                 strcmp(key, "buildversion") == 0))
+                continue;
+            parts[count].name = key;
             parts[count].value = obj->as.object.items[i].value;
             parts[count].literal = NULL;
             count++;
@@ -2203,15 +2266,28 @@ static int nodeinfo_build(ygg_node *node)
                 ygg_json_str(&w, parts[i].literal);
         }
         ygg_json_obj_end(&w);
+        free(parts);
     } else if (node->config->node_info != NULL)
         rc = ygg_hjson_to_json(node->config->node_info, &w);
+    else if (node->config->node_info_privacy)
+        ygg_json_writer_raw(&w, "{}", 2);
     else {
-        ygg_json_writer_raw(&w, "null", 4);
-        rc = 0;
+        /* Go _setNodeInfo with a nil map still injects the build fields. */
+        ygg_json_obj_begin(&w);
+        ygg_json_kv_str(&w, "buildarch", node_build_arch());
+        ygg_json_kv_str(&w, "buildname", "yggdrasil");
+        ygg_json_kv_str(&w, "buildplatform", node_build_platform());
+        ygg_json_kv_str(&w, "buildversion", "0.5.16");
+        ygg_json_obj_end(&w);
     }
     if (rc != 0 || w.err) {
         ygg_json_writer_free(&w);
         return -1;
+    }
+    if (w.len > 16384) {
+        /* Go _setNodeInfo rejects marshalled nodeinfo over 16384 bytes. */
+        ygg_json_writer_free(&w);
+        return -2;
     }
     free(node->nodeinfo_json);
     node->nodeinfo_json = w.buf; /* transfer ownership */
@@ -3254,7 +3330,7 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
 {
     struct iw_conn *raw = NULL;
     iw_conn *connection = NULL;
-    char dial_err[224];
+    char dial_err[512];
     *conn_out = NULL;
     if (err_out != NULL && errcap != 0)
         err_out[0] = '\0';
@@ -3390,12 +3466,32 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
         }
         {
             struct iw_conn *ws_conn = NULL;
-            if (ygg_ws_client(connection, endpoint->ws_host,
-                              endpoint->ws_path[0] != '\0' ? endpoint->ws_path
-                                                            : "/",
-                              &ws_conn) != 0) {
+            char wserr[512];
+            char hosthdr[300];
+            wserr[0] = '\0';
+            /* ws_host is the bare host; Go's Host header and
+             * error URLs carry host:port (bracketed v6). */
+            if (endpoint->port != 0 &&
+                strchr(endpoint->ws_host, ':') != NULL &&
+                endpoint->ws_host[0] != '[')
+                snprintf(hosthdr, sizeof hosthdr, "[%s]:%u",
+                         endpoint->ws_host,
+                         (unsigned)endpoint->port);
+            else if (endpoint->port != 0)
+                snprintf(hosthdr, sizeof hosthdr, "%s:%u",
+                         endpoint->ws_host,
+                         (unsigned)endpoint->port);
+            else
+                snprintf(hosthdr, sizeof hosthdr, "%s",
+                         endpoint->ws_host);
+            if (ygg_ws_client_ex(connection, hosthdr,
+                                 endpoint->ws_path,
+                                 endpoint->scheme == YGG_LINK_WSS,
+                                 &ws_conn, wserr, sizeof wserr) != 0) {
                 if (err_out != NULL)
-                    snprintf(err_out, errcap, "websocket handshake failed");
+                    snprintf(err_out, errcap, "%s",
+                             wserr[0] != '\0' ? wserr
+                                             : "websocket handshake failed");
                 return -1;
             }
             connection = ws_conn;
@@ -3561,7 +3657,7 @@ static void *dial_record_worker(void *argument)
     peer_endpoint endpoint = rec->endpoint;
     uint32_t backoff_ms = 2000u;
     char hostport[64];
-    char message[192];
+    char message[512];
     link_format_hostport(&endpoint, hostport, sizeof hostport);
     while (!owner->stopping && rec->want &&
            !iw_packetconn_is_closed(owner->packetconn)) {
@@ -3585,7 +3681,7 @@ static void *dial_record_worker(void *argument)
             continue;
         }
         {
-            char dial_error[224];
+            char dial_error[512];
             dial_error[0] = '\0';
             if (link_dial_once(owner, &endpoint, rec->sintf, &connection,
                                dial_error, sizeof dial_error) != 0) {
@@ -3608,9 +3704,9 @@ static void *dial_record_worker(void *argument)
                 /* 0.5.16 (c3a16d8): ErrLinkToSelf is permanent — stop
                  * automatic retries for this peer. */
                 self_connect = 1;
+                /* Go: last_error is ErrLinkToSelf's text verbatim. */
                 snprintf(message, sizeof message,
-                         "dial tcp %s: connected to itself, "
-                         "automatic retries stopped", hostport);
+                         "node cannot connect to self");
                 link_set_error(rec, message);
                 close_connection(connection);
             } else {
@@ -4122,11 +4218,8 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
             for (j = 0; j < owner->peers[i].pinned_key_count; j++) {
                 ygg_keystore_result result;
                 const iw_pubkey *key = &owner->peers[i].pinned_keys[j];
-                if (iw_pubkey_equal(key, local_key)) {
-                    set_error(error, "Peers",
-                              "a peer endpoint pins this node's own public key");
-                    goto fail;
-                }
+                /* Go only records ErrLinkToSelf at dial time; a peer pin
+                 * of our own key is not a create-time error. */
                 result = ygg_keystore_add(owner->keystore, key->b);
                 if (result < 0) {
                     set_error(error, "Peers",
@@ -4141,11 +4234,6 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                 ygg_keystore_result result;
                 const iw_pubkey *key =
                     &owner->listeners[i].endpoint.pinned_keys[j];
-                if (iw_pubkey_equal(key, local_key)) {
-                    set_error(error, "Listen",
-                              "a listener pins this node's own public key");
-                    goto fail;
-                }
                 result = ygg_keystore_add(owner->keystore, key->b);
                 if (result < 0) {
                     set_error(error, "Listen",
@@ -4164,7 +4252,8 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
     if (packet_mtu > UINT32_MAX)
         packet_mtu = UINT32_MAX;
     owner->mtu = (uint32_t)packet_mtu;
-    owner->core_mtu = owner->mtu;
+    /* Go Core.MTU(): min(PacketConn.MTU()-1, 65535) */
+    owner->core_mtu = owner->mtu > 65535u ? 65535u : owner->mtu;
     if (config->if_mtu != 0 && config->if_mtu < owner->mtu)
         owner->mtu = (uint32_t)config->if_mtu;
     owner->read_scratch = (uint8_t *)malloc(NODE_PACKET_CAPACITY);
@@ -4177,9 +4266,18 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
         set_error(error, "node", "could not create worker lock");
         goto fail;
     }
-    if (nodeinfo_build(owner) != 0) {
-        set_error(error, "NodeInfo", "could not serialize NodeInfo");
-        goto fail;
+    {
+        int ni_rc = nodeinfo_build(owner);
+        if (ni_rc == -2) {
+            set_error(error, "NodeInfo",
+                      "error setting node info: NodeInfo exceeds max "
+                      "length of 16384 bytes");
+            goto fail;
+        }
+        if (ni_rc != 0) {
+            set_error(error, "NodeInfo", "could not serialize NodeInfo");
+            goto fail;
+        }
     }
     *node_out = owner;
     return YGG_NODE_OK;

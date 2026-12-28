@@ -98,6 +98,29 @@ size_t ygg_multicast_beacon_encode(const ygg_multicast_beacon *beacon,
     return total;
 }
 
+/* Go url.QueryEscape: unreserved bytes kept, space -> '+', else %XX. */
+static void mc_query_escape(char *out, size_t cap,
+                            const uint8_t *src, size_t length)
+{
+    static const char hexd[] = "0123456789ABCDEF";
+    size_t o = 0, i;
+    for (i = 0; i < length && o + 3 < cap; i++) {
+        uint8_t c = src[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+            c == '~') {
+            out[o++] = (char)c;
+        } else if (c == ' ') {
+            out[o++] = '+';
+        } else {
+            out[o++] = '%';
+            out[o++] = hexd[c >> 4];
+            out[o++] = hexd[c & 0x0fu];
+        }
+    }
+    out[o] = '\0';
+}
+
 void ygg_multicast_beacon_hash(uint8_t out[64], const uint8_t public_key[32],
                                const void *password, size_t password_length)
 {
@@ -855,12 +878,15 @@ static void mc_handle_beacon(ygg_multicast *m, const uint8_t *data,
             return;
         }
         *close_bracket = '\0';
-        (void)snprintf(uri, sizeof uri, "tls://%s]:%u?key=%s&priority=%u"
-                                        "&password=%.*s",
-                       host_part, (unsigned)beacon.port, key_hex,
-                       (unsigned)state->priority,
-                       (int)state->password_length,
-                       (const char *)state->password);
+        {
+            char password_esc[MC_PASSWORD_MAX * 3 + 1];
+            mc_query_escape(password_esc, sizeof password_esc,
+                            state->password, state->password_length);
+            (void)snprintf(uri, sizeof uri, "tls://%s]:%u?key=%s&priority=%u"
+                                            "&password=%s",
+                           host_part, (unsigned)beacon.port, key_hex,
+                           (unsigned)state->priority, password_esc);
+        }
     }
     {
         /* Go multicast uses CallPeer (linkTypeEphemeral), not AddPeer:
@@ -935,6 +961,8 @@ ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,
         size_t password_length = 0;
         if (src->password != NULL)
             password_length = strlen(src->password);
+        if (password_length > YGG_BLAKE2B_MAX_KEY_SIZE)
+            continue; /* Go _getAllowedInterfaces skips >64-byte passwords */
         if (password_length > MC_PASSWORD_MAX)
             password_length = MC_PASSWORD_MAX;
         dst->pattern = (char *)malloc((src->regex != NULL ? strlen(src->regex)

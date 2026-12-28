@@ -220,7 +220,7 @@ typedef struct ygg_link_info {
     int up;
     uint64_t up_since_ms;
     const void *conn;
-    char last_error[192];
+    char last_error[512];
     uint64_t last_error_ms; /* 0 = no error */
 } ygg_link_info;
 

@@ -565,8 +565,206 @@ static iw_conn *ws_wrap(iw_conn *raw, int is_client)
  * HTTP upgrade: client side
  * ====================================================================== */
 
-int ygg_ws_client(iw_conn *raw, const char *host_header,
-                  const char *request_target, iw_conn **out)
+/* ------------------------------------------------------------------ */
+/* Go coder/websocket + net/http handshake error texts.               */
+/* ------------------------------------------------------------------ */
+
+/* Format the first len bytes of s as a Go %q quoted string. */
+static void ws_go_quote(char *out, size_t cap, const char *s, size_t len)
+{
+    size_t o = 0;
+    size_t i = 0;
+    if (cap == 0)
+        return;
+    if (o + 1 < cap)
+        out[o++] = '"';
+    while (i < len && o + 1 < cap) {
+        unsigned char c = (unsigned char)s[i];
+        const char *esc = NULL;
+        char tmp[8];
+        size_t adv = 1;
+        switch (c) {
+        case '"': esc = "\\\""; break;
+        case '\\': esc = "\\\\"; break;
+        case '\n': esc = "\\n"; break;
+        case '\r': esc = "\\r"; break;
+        case '\t': esc = "\\t"; break;
+        case '\a': esc = "\\a"; break;
+        case '\b': esc = "\\b"; break;
+        case '\f': esc = "\\f"; break;
+        case '\v': esc = "\\v"; break;
+        default: break;
+        }
+        if (esc != NULL) {
+            size_t el = strlen(esc);
+            if (o + el >= cap)
+                break;
+            memcpy(out + o, esc, el);
+            o += el;
+        } else if (c < 0x20 || c == 0x7f) {
+            snprintf(tmp, sizeof tmp, "\\x%02x", c);
+            if (o + strlen(tmp) >= cap)
+                break;
+            o += (size_t)sprintf(out + o, "%s", tmp);
+        } else if (c < 0x80) {
+            out[o++] = (char)c;
+        } else {
+            /* Keep printable UTF-8 sequences; escape anything else
+             * byte-wise like Go's %q does for invalid runes. */
+            uint32_t cp = 0;
+            size_t need = 0;
+            size_t k;
+            int valid = 1;
+            if ((c & 0xe0) == 0xc0) { need = 2; cp = c & 0x1f; }
+            else if ((c & 0xf0) == 0xe0) { need = 3; cp = c & 0x0f; }
+            else if ((c & 0xf8) == 0xf0) { need = 4; cp = c & 0x07; }
+            if (need == 0 || i + need > len)
+                valid = 0;
+            for (k = 1; valid && k < need; k++) {
+                unsigned char cc = (unsigned char)s[i + k];
+                if ((cc & 0xc0) != 0x80)
+                    valid = 0;
+                else
+                    cp = (cp << 6) | (cc & 0x3f);
+            }
+            if (valid && cp >= 0xa0) {
+                if (o + need >= cap)
+                    break;
+                memcpy(out + o, s + i, need);
+                o += need;
+                adv = need;
+            } else {
+                snprintf(tmp, sizeof tmp, "\\x%02x", c);
+                if (o + strlen(tmp) >= cap)
+                    break;
+                o += (size_t)sprintf(out + o, "%s", tmp);
+            }
+        }
+        i += adv;
+    }
+    if (o + 1 < cap)
+        out[o++] = '"';
+    out[o] = '\0';
+}
+
+/* "failed to WebSocket dial: failed to send handshake request: Get
+ * \"<scheme>://<host><target>\": net/http: HTTP/1.x transport
+ * connection broken: <detail>" — Go's http.Client error wrapping. */
+static void ws_build_quoted_url(char *qurl, size_t cap, int is_tls,
+                                const char *host, const char *target)
+{
+    char url[768];
+    snprintf(url, sizeof url, "%s://%s%s", is_tls ? "https" : "http",
+             host != NULL ? host : "",
+             (target != NULL && strcmp(target, "/") != 0) ? target : "");
+    ws_go_quote(qurl, cap, url, strlen(url));
+}
+
+static void ws_transport_err(char *errbuf, size_t errcap, int is_tls,
+                             const char *host, const char *target,
+                             const char *detail)
+{
+    char qurl[820];
+    if (errbuf == NULL || errcap == 0)
+        return;
+    ws_build_quoted_url(qurl, sizeof qurl, is_tls, host, target);
+    snprintf(errbuf, errcap,
+             "failed to WebSocket dial: failed to send handshake request: "
+             "Get %s: net/http: HTTP/1.x transport connection broken: %s",
+             qurl, detail);
+}
+
+/* Bare form for plain EOF (no bytes read): Go's url.Error
+ * without the transport-broken wrapping. */
+static void ws_bare_err(char *errbuf, size_t errcap, int is_tls,
+                        const char *host, const char *target,
+                        const char *detail)
+{
+    char qurl[820];
+    if (errbuf == NULL || errcap == 0)
+        return;
+    ws_build_quoted_url(qurl, sizeof qurl, is_tls, host, target);
+    snprintf(errbuf, errcap,
+             "failed to WebSocket dial: failed to send handshake request: "
+             "Get %s: %s", qurl, detail);
+}
+
+/* Parse a response status line the way net/http's readStatusLine
+ * does (code checked before version). On success returns 0 and
+ * stores the code; on failure returns -1 and fills detail with the
+ * "malformed HTTP ..." text (without transport prefix). */
+static int ws_parse_status_line(const char *line, size_t len,
+                                int *code_out, char *detail,
+                                size_t detailcap)
+{
+    const char *sp = memchr(line, ' ', len);
+    const char *rest;
+    size_t protolen, restlen, codelen;
+    const char *sp2;
+    char q[384];
+    if (sp == NULL) {
+        ws_go_quote(q, sizeof q, line, len);
+        snprintf(detail, detailcap, "malformed HTTP response %s", q);
+        return -1;
+    }
+    protolen = (size_t)(sp - line);
+    rest = sp + 1;
+    restlen = len - protolen - 1;
+    while (restlen > 0 && *rest == ' ') {
+        rest++;
+        restlen--;
+    }
+    sp2 = memchr(rest, ' ', restlen);
+    codelen = sp2 != NULL ? (size_t)(sp2 - rest) : restlen;
+    if (codelen != 3 ||
+        rest[0] < '0' || rest[0] > '9' ||
+        rest[1] < '0' || rest[1] > '9' ||
+        rest[2] < '0' || rest[2] > '9') {
+        ws_go_quote(q, sizeof q, rest, codelen);
+        snprintf(detail, detailcap, "malformed HTTP status code %s", q);
+        return -1;
+    }
+    if (protolen != 8 || memcmp(line, "HTTP/", 5) != 0 ||
+        line[5] < '0' || line[5] > '9' || line[6] != '.' ||
+        line[7] < '0' || line[7] > '9') {
+        ws_go_quote(q, sizeof q, line, protolen);
+        snprintf(detail, detailcap, "malformed HTTP version %s", q);
+        return -1;
+    }
+    *code_out = (rest[0] - '0') * 100 + (rest[1] - '0') * 10 +
+                (rest[2] - '0');
+    return 0;
+}
+
+/* net/http MIME header parse: every header line must contain a
+ * colon (continuation lines starting with SP/HTAB are exempt). */
+static int ws_mime_missing_colon(const char *headers, char *detail,
+                                 size_t detailcap)
+{
+    const char *p = headers;
+    while (*p != '\0') {
+        const char *eol = strstr(p, "\r\n");
+        size_t linelen = eol != NULL ? (size_t)(eol - p) : strlen(p);
+        if (linelen == 0)
+            break;
+        if (p[0] != ' ' && p[0] != '\t' &&
+            memchr(p, ':', linelen) == NULL) {
+            char q[384];
+            ws_go_quote(q, sizeof q, p, linelen);
+            snprintf(detail, detailcap,
+                     "malformed MIME header: missing colon: %s", q);
+            return 1;
+        }
+        if (eol == NULL)
+            break;
+        p = eol + 2;
+    }
+    return 0;
+}
+
+int ygg_ws_client_ex(iw_conn *raw, const char *host_header,
+                     const char *request_target, int is_tls,
+                     iw_conn **out, char *errbuf, size_t errcap)
 {
     linkproto_init_signals();
     uint8_t nonce[16];
@@ -576,14 +774,18 @@ int ygg_ws_client(iw_conn *raw, const char *host_header,
     uint8_t *response = NULL;
     size_t used = 0, cap = 0;
     char *end;
-    char accept[64];
+    char accept[256];
     char expect[64];
     char combined[128];
     uint8_t digest[20];
-    char proto[128];
-    int ok = -1;
+    char proto[256];
+    int code = 0;
+    char detail[512];
+    const char *target = request_target;
     iw_conn *wrapped = NULL;
 
+    if (errbuf != NULL && errcap != 0)
+        errbuf[0] = '\0';
     if (raw == NULL || out == NULL) {
         if (raw != NULL)
             raw->ops->destroy(raw);
@@ -594,8 +796,8 @@ int ygg_ws_client(iw_conn *raw, const char *host_header,
         raw->ops->destroy(raw);
         return -1;
     }
-    if (request_target == NULL || request_target[0] == '\0')
-        request_target = "/";
+    if (target == NULL || target[0] == '\0')
+        target = "/";
     rlen = snprintf(request, sizeof request,
                     "GET %s HTTP/1.1\r\n"
                     "Host: %s\r\n"
@@ -605,7 +807,7 @@ int ygg_ws_client(iw_conn *raw, const char *host_header,
                     "Sec-WebSocket-Version: 13\r\n"
                     "Sec-WebSocket-Protocol: %s\r\n"
                     "\r\n",
-                    request_target,
+                    target,
                     host_header != NULL ? host_header : "",
                     key_b64, WS_SUBPROTOCOL);
     if (rlen <= 0 || (size_t)rlen >= sizeof request) {
@@ -615,6 +817,8 @@ int ygg_ws_client(iw_conn *raw, const char *host_header,
     if (raw->ops->set_recv_timeout != NULL)
         raw->ops->set_recv_timeout(raw, WS_UPGRADE_TIMEOUT_MS);
     if (raw->ops->write(raw, request, (size_t)rlen) != rlen) {
+        ws_bare_err(errbuf, errcap, is_tls, host_header,
+                    request_target, "EOF");
         raw->ops->destroy(raw);
         return -1;
     }
@@ -645,37 +849,124 @@ int ygg_ws_client(iw_conn *raw, const char *host_header,
     }
     end = strstr((char *)response, "\r\n\r\n");
     if (end == NULL) {
+        /* Incomplete head: net/http transport errors. */
+        if (used == 0) {
+            ws_bare_err(errbuf, errcap, is_tls, host_header,
+                        request_target, "EOF");
+        } else {
+            const char *eol = strstr((char *)response, "\r\n");
+            const char *why = "unexpected EOF";
+            if (eol != NULL &&
+                ws_parse_status_line((char *)response,
+                                     (size_t)(eol - (char *)response),
+                                     &code, detail, sizeof detail) != 0)
+                why = detail;
+            else if (eol != NULL &&
+                     ws_mime_missing_colon(eol + 2, detail,
+                                           sizeof detail))
+                why = detail;
+            ws_transport_err(errbuf, errcap, is_tls, host_header,
+                             request_target, why);
+        }
         free(response);
         raw->ops->destroy(raw);
         return -1;
     }
     *end = '\0';
-    /* Status line must be 101. */
-    if (strncmp((char *)response, "HTTP/1.", 7) != 0 ||
-        strstr((char *)response, " 101") == NULL) {
+    {
+        const char *eol = strstr((char *)response, "\r\n");
+        size_t linelen = eol != NULL ? (size_t)(eol - (char *)response)
+                                     : strlen((char *)response);
+        const char *hdrs = eol != NULL ? eol + 2 : (char *)response + linelen;
+        if (ws_parse_status_line((char *)response, linelen, &code,
+                                 detail, sizeof detail) != 0 ||
+            ws_mime_missing_colon(hdrs, detail, sizeof detail)) {
+            ws_transport_err(errbuf, errcap, is_tls, host_header,
+                             request_target, detail);
+            free(response);
+            raw->ops->destroy(raw);
+            return -1;
+        }
+    }
+    /* coder/websocket verifyServerHandshake, in Go's check order. */
+    if (code != 101) {
+        if (errbuf != NULL && errcap != 0)
+            snprintf(errbuf, errcap,
+                     "failed to WebSocket dial: expected handshake "
+                     "response status code 101 but got %d", code);
         free(response);
         raw->ops->destroy(raw);
         return -1;
+    }
+    {
+        char connection[768];
+        char upgrade[768];
+        char q[820];
+        if (!http_header_find((char *)response, "Connection", connection,
+                              sizeof connection))
+            connection[0] = '\0';
+        if (!token_list_contains(connection, "upgrade")) {
+            if (errbuf != NULL && errcap != 0) {
+                ws_go_quote(q, sizeof q, connection, strlen(connection));
+                snprintf(errbuf, errcap,
+                         "failed to WebSocket dial: WebSocket protocol "
+                         "violation: Connection header %s does not "
+                         "contain Upgrade", q);
+            }
+            free(response);
+            raw->ops->destroy(raw);
+            return -1;
+        }
+        if (!http_header_find((char *)response, "Upgrade", upgrade,
+                              sizeof upgrade))
+            upgrade[0] = '\0';
+        if (!token_list_contains(upgrade, "websocket")) {
+            if (errbuf != NULL && errcap != 0) {
+                ws_go_quote(q, sizeof q, upgrade, strlen(upgrade));
+                snprintf(errbuf, errcap,
+                         "failed to WebSocket dial: WebSocket protocol "
+                         "violation: Upgrade header %s does not "
+                         "contain websocket", q);
+            }
+            free(response);
+            raw->ops->destroy(raw);
+            return -1;
+        }
     }
     if (!http_header_find((char *)response, "Sec-WebSocket-Accept",
-                          accept, sizeof accept)) {
-        free(response);
-        raw->ops->destroy(raw);
-        return -1;
-    }
+                          accept, sizeof accept))
+        accept[0] = '\0';
     snprintf(combined, sizeof combined, "%s%s", key_b64, WS_GUID);
     sha1((const uint8_t *)combined, strlen(combined), digest);
     if (base64_encode(digest, sizeof digest, expect, sizeof expect) == 0 ||
         strcmp(accept, expect) != 0) {
+        if (errbuf != NULL && errcap != 0) {
+            char qa[300];
+            char qk[64];
+            ws_go_quote(qa, sizeof qa, accept, strlen(accept));
+            ws_go_quote(qk, sizeof qk, key_b64, strlen(key_b64));
+            snprintf(errbuf, errcap,
+                     "failed to WebSocket dial: WebSocket protocol "
+                     "violation: invalid Sec-WebSocket-Accept %s, "
+                     "key %s", qa, qk);
+        }
         free(response);
         raw->ops->destroy(raw);
         return -1;
     }
-    /* Go's coder/websocket fails the dial unless the server negotiated
-     * the "ygg-ws" subprotocol. */
-    if (!http_header_find((char *)response, "Sec-WebSocket-Protocol",
-                          proto, sizeof proto) ||
-        !token_list_contains(proto, WS_SUBPROTOCOL)) {
+    /* Go only errors when the server selected a subprotocol we did
+     * not offer (exact match); no header is accepted. */
+    if (http_header_find((char *)response, "Sec-WebSocket-Protocol",
+                         proto, sizeof proto) &&
+        proto[0] != '\0' && strcmp(proto, WS_SUBPROTOCOL) != 0) {
+        if (errbuf != NULL && errcap != 0) {
+            char q[300];
+            ws_go_quote(q, sizeof q, proto, strlen(proto));
+            snprintf(errbuf, errcap,
+                     "failed to WebSocket dial: WebSocket protocol "
+                     "violation: unexpected Sec-WebSocket-Protocol "
+                     "from server: %s", q);
+        }
         free(response);
         raw->ops->destroy(raw);
         return -1;
@@ -687,8 +978,14 @@ int ygg_ws_client(iw_conn *raw, const char *host_header,
     if (wrapped->ops->set_recv_timeout != NULL)
         wrapped->ops->set_recv_timeout(wrapped, 0);
     *out = wrapped;
-    ok = 0;
-    return ok;
+    return 0;
+}
+
+int ygg_ws_client(iw_conn *raw, const char *host_header,
+                  const char *request_target, iw_conn **out)
+{
+    return ygg_ws_client_ex(raw, host_header, request_target, 0, out,
+                            NULL, 0);
 }
 
 int ygg_ws_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],

@@ -27,6 +27,14 @@
 int ygg_ws_client(iw_conn *raw, const char *host_header,
                   const char *request_target, iw_conn **out);
 
+/* ygg_ws_client variant that reports failures with Go
+ * coder/websocket / net/http style error texts ("failed to
+ * WebSocket dial: ...") into errbuf when provided. is_tls
+ * selects https:// in transport-error URLs. */
+int ygg_ws_client_ex(iw_conn *raw, const char *host_header,
+                     const char *request_target, int is_tls,
+                     iw_conn **out, char *errbuf, size_t errcap);
+
 /* Remote address of a connection produced by ygg_ws_client() /
  * ygg_ws_listener_accept() — unwraps to the underlying TCP stream so
  * inbound peer URIs can be built like Go's ws://HOST:PORT. 0 ok. */

@@ -215,22 +215,43 @@ static int cmp_default(const void *a, const void *b)
     return 0;
 }
 
+/* Go sortBy*: int(a.Uptime - b.Uptime) truncates the float64 seconds
+ * difference toward zero before deciding. */
+static int cmp_uptime_trunc(const peer_entry *x, const peer_entry *y)
+{
+    return (int)(((int64_t)x->uptime_ms - (int64_t)y->uptime_ms) / 1000);
+}
+
 static int cmp_uptime(const void *a, const void *b)
 {
     const peer_entry *x = *(const peer_entry *const *)a;
     const peer_entry *y = *(const peer_entry *const *)b;
-    if (x->uptime_ms != y->uptime_ms)
-        return x->uptime_ms < y->uptime_ms ? -1 : 1;
-    return cmp_default(a, b);
+    int d = cmp_uptime_trunc(x, y);
+    if (d != 0)
+        return d;
+    d = strcmp(x->key_hex, y->key_hex);
+    if (d != 0)
+        return d;
+    if (x->priority != y->priority)
+        return x->priority < y->priority ? -1 : 1;
+    if (x->cost != y->cost)
+        return x->cost < y->cost ? -1 : 1;
+    return 0;
 }
 
 static int cmp_cost(const void *a, const void *b)
 {
     const peer_entry *x = *(const peer_entry *const *)a;
     const peer_entry *y = *(const peer_entry *const *)b;
+    int d;
     if (x->cost != y->cost)
         return x->cost < y->cost ? -1 : 1;
-    return cmp_default(a, b);
+    d = strcmp(x->key_hex, y->key_hex);
+    if (d != 0)
+        return d;
+    if (x->priority != y->priority)
+        return x->priority < y->priority ? -1 : 1;
+    return cmp_uptime_trunc(x, y);
 }
 
 /* growable entry list helpers */
@@ -299,6 +320,78 @@ static const char *arg_string(const ygg_json_val *args, const char *name,
     if (!ygg_json_string_decode(&v, out, cap))
         return NULL;
     return out;
+}
+
+/* Go encoding/json kind names for UnmarshalTypeError texts. */
+static const char *json_kind_name(int type)
+{
+    switch (type) {
+    case YGG_JSON_STRING: return "string";
+    case YGG_JSON_NUMBER: return "number";
+    case YGG_JSON_BOOL: return "bool";
+    case YGG_JSON_OBJECT: return "object";
+    case YGG_JSON_ARRAY: return "array";
+    default: return "null";
+    }
+}
+
+/* Reproduce Go handler json.Unmarshal typed-field errors for
+ * string fields: members are examined in document order and the
+ * first mismatch wins (encoding/json saves the first error;
+ * duplicate keys are each examined). Unknown fields and JSON
+ * null are accepted, exactly like Go. Returns -1 with err set. */
+static int args_check_typed(const ygg_json_val *args,
+                            const char *const *names,
+                            const char *const *struct_fields,
+                            size_t count, char *err, size_t errcap)
+{
+    size_t idx = 0, i;
+    ygg_json_member m;
+    if (args == NULL || args->type != YGG_JSON_OBJECT)
+        return 0;
+    while (ygg_json_object_member(args, idx++, &m)) {
+        char keybuf[64];
+        if (!ygg_json_string_decode(&m.key, keybuf, sizeof keybuf))
+            continue;
+        for (i = 0; i < count; i++) {
+            if (strcmp(keybuf, names[i]) == 0 &&
+                m.value.type != YGG_JSON_STRING &&
+                m.value.type != YGG_JSON_NULL) {
+                snprintf(err, errcap,
+                         "json: cannot unmarshal %s into Go struct "
+                         "field %s of type string",
+                         json_kind_name(m.value.type), struct_fields[i]);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Go request struct type per builtin command (for the
+ * 'cannot unmarshal <kind> into Go value of type ...' error when
+ * arguments is not an object). NULL: handler never unmarshals
+ * (list, lookups, C-only extensions). */
+static const char *go_request_type(const char *name)
+{
+    if (strcmp(name, "getself") == 0) return "admin.GetSelfRequest";
+    if (strcmp(name, "getpeers") == 0) return "admin.GetPeersRequest";
+    if (strcmp(name, "gettree") == 0) return "admin.GetTreeRequest";
+    if (strcmp(name, "getpaths") == 0) return "admin.GetPathsRequest";
+    if (strcmp(name, "getsessions") == 0) return "admin.GetSessionsRequest";
+    if (strcmp(name, "addpeer") == 0) return "admin.AddPeerRequest";
+    if (strcmp(name, "removepeer") == 0) return "admin.RemovePeerRequest";
+    if (strcmp(name, "gettun") == 0) return "tun.GetTUNRequest";
+    if (strcmp(name, "getmulticastinterfaces") == 0)
+        return "multicast.GetMulticastInterfacesRequest";
+    if (strcmp(name, "getnodeinfo") == 0) return "core.GetNodeInfoRequest";
+    if (strcmp(name, "debug_remotegetself") == 0)
+        return "core.DebugGetSelfRequest";
+    if (strcmp(name, "debug_remotegetpeers") == 0)
+        return "core.DebugGetPeersRequest";
+    if (strcmp(name, "debug_remotegettree") == 0)
+        return "core.DebugGetTreeRequest";
+    return NULL;
 }
 
 static int cmd_get_self(ygg_admin_server *srv, const ygg_json_val *args,
@@ -382,9 +475,16 @@ static int cmd_get_peers(ygg_admin_server *srv, const ygg_json_val *args,
     size_t i;
     uint64_t now_ms = iw_now_ms();
     int (*cmp)(const void *, const void *) = cmp_default;
-    (void)err;
-    (void)errcap;
+    {
+        static const char *const names[] = {"sort"};
+        static const char *const fields[] = {"GetPeersRequest.sort"};
+        if (args_check_typed(args, names, fields, 1, err, errcap) != 0)
+            return -1;
+    }
     if (arg_string(args, "sort", sort, sizeof sort) != NULL) {
+        char *sp;
+        for (sp = sort; *sp != '\0'; sp++)
+            *sp = (char)tolower((unsigned char)*sp);
         if (strcmp(sort, "uptime") == 0)
             cmp = cmp_uptime;
         else if (strcmp(sort, "cost") == 0)
@@ -628,6 +728,13 @@ static int cmd_add_peer(ygg_admin_server *srv, const ygg_json_val *args,
 {
     char uri[512], sintf[64];
     ygg_node_error nerr;
+    {
+        static const char *const names[] = {"uri", "interface"};
+        static const char *const fields[] = {"AddPeerRequest.uri",
+                                             "AddPeerRequest.interface"};
+        if (args_check_typed(args, names, fields, 2, err, errcap) != 0)
+            return -1;
+    }
     if (arg_string(args, "uri", uri, sizeof uri) == NULL)
         uri[0] = '\0';
     memset(&nerr, 0, sizeof nerr);
@@ -647,6 +754,13 @@ static int cmd_remove_peer(ygg_admin_server *srv, const ygg_json_val *args,
 {
     char uri[512], sintf[64];
     ygg_node_error nerr;
+    {
+        static const char *const names[] = {"uri", "interface"};
+        static const char *const fields[] = {"RemovePeerRequest.uri",
+                                             "RemovePeerRequest.interface"};
+        if (args_check_typed(args, names, fields, 2, err, errcap) != 0)
+            return -1;
+    }
     if (arg_string(args, "uri", uri, sizeof uri) == NULL)
         uri[0] = '\0';
     memset(&nerr, 0, sizeof nerr);
@@ -766,17 +880,50 @@ static int write_nodeinfo_body(ygg_json_writer *res, const char *body,
     return rc;
 }
 
+static int go_hex_decode_key(const char *text, uint8_t key[32], char *err,
+                             size_t errcap);
+
 static int cmd_get_nodeinfo(ygg_admin_server *srv, const ygg_json_val *args,
                             ygg_json_writer *res, char *err, size_t errcap)
 {
-    char keyhex[80];
+    char keyhex[8192];
+    char selfhex[65];
     char body[65536];
     int rc;
-    const char *key_arg = arg_string(args, "key", keyhex, sizeof keyhex);
-    if (key_arg != NULL && keyhex[0] != '\0') {
+    const char *key_arg;
+    const iw_pubkey *self_key = ygg_node_public_key(srv->node);
+    {
+        static const char *const names[] = {"key"};
+        static const char *const fields[] = {"GetNodeInfoRequest.key"};
+        if (args_check_typed(args, names, fields, 1, err, errcap) != 0)
+            return -1;
+    }
+    key_hex(self_key->b, selfhex);
+    key_arg = arg_string(args, "key", keyhex, sizeof keyhex);
+    /* Go core/nodeinfo.go: local iff key is "" or exactly the
+     * node's own lowercase hex (string compare); anything else
+    * goes through hex decoding and a remote request, with the
+    * reply keyed by the lowercase re-encoding of the key. */
+    if (key_arg != NULL && keyhex[0] != '\0' &&
+        strcmp(keyhex, selfhex) != 0) {
         uint8_t key[32];
-        if (!parse_key_hex(keyhex, key)) {
-            snprintf(err, errcap, "key is not valid hex");
+        char hexerr[160];
+        if (go_hex_decode_key(keyhex, key, hexerr, sizeof hexerr) != 0) {
+            if (strncmp(hexerr, "encoding/hex", 12) == 0)
+                snprintf(err, errcap,
+                         "failed to decode public key: %s", hexerr);
+            else
+                snprintf(err, errcap, "%s", hexerr);
+            return -1;
+        }
+        if (memcmp(key, self_key->b, sizeof key) == 0) {
+            /* Go (cold daemon): a wire request to our own
+             * key is never answered; the handler blocks
+             * for the full timeout. The C session layer
+             * loops back locally, so emulate the observed
+             * timeout here. */
+            iw_sleep_ms(ADMIN_NODEINFO_TIMEOUT_MS);
+            snprintf(err, errcap, "timed out waiting for response");
             return -1;
         }
         rc = ygg_node_nodeinfo_request(srv->node, key, body, sizeof body,
@@ -789,9 +936,9 @@ static int cmd_get_nodeinfo(ygg_admin_server *srv, const ygg_json_val *args,
             snprintf(err, errcap, "could not request nodeinfo");
             return -1;
         }
+        key_hex(key, keyhex);
     } else {
-        const iw_pubkey *self_key = ygg_node_public_key(srv->node);
-        key_hex(self_key->b, keyhex);
+        snprintf(keyhex, sizeof keyhex, "%s", selfhex);
         rc = ygg_node_nodeinfo_local(srv->node, body, sizeof body);
         if (rc < 0) {
             snprintf(err, errcap, "could not read nodeinfo");
@@ -850,17 +997,33 @@ static int cmd_debug_remote(ygg_admin_server *srv, const ygg_json_val *args,
                             ygg_json_writer *res, char *err, size_t errcap,
                             int kind)
 {
-    char keyhex[128];
+    char keyhex[8192];
     uint8_t key[32];
     uint8_t body[65536];
     size_t body_len = 0;
     char addr[46];
     int rc;
+    {
+        static const char *const names[] = {"key"};
+        const char *fields[] = {kind == 1 ? "DebugGetSelfRequest.key" :
+                                kind == 2 ? "DebugGetPeersRequest.key" :
+                                            "DebugGetTreeRequest.key"};
+        if (args_check_typed(args, names, fields, 1, err, errcap) != 0)
+            return -1;
+    }
     const char *key_arg = arg_string(args, "key", keyhex, sizeof keyhex);
     keyhex[sizeof keyhex - 1] = '\0';
     if (go_hex_decode_key(key_arg != NULL ? keyhex : "", key, err,
                           errcap) != 0)
         return -1;
+    if (memcmp(key, ygg_node_public_key(srv->node)->b,
+               sizeof key) == 0) {
+        /* Go (cold daemon): wire requests to our own key
+         * time out (see cmd_get_nodeinfo); emulate. */
+        iw_sleep_ms(ADMIN_NODEINFO_TIMEOUT_MS);
+        snprintf(err, errcap, "timeout");
+        return -1;
+    }
     rc = ygg_node_debug_request(srv->node, key, kind, body, sizeof body,
                                 &body_len, ADMIN_NODEINFO_TIMEOUT_MS);
     if (rc == 1) {
@@ -1190,7 +1353,7 @@ static void handle_one_request(ygg_admin_server *srv, const char *text,
     ygg_json_val args_val;
     ygg_json_val args_handler;
     int keepalive = 0;
-    admin_cmd cmd;
+    admin_cmd cmd = {0};
     char cmd_err[256];
     ygg_json_writer result;
     int rc;
@@ -1216,28 +1379,46 @@ static void handle_one_request(ygg_admin_server *srv, const char *text,
         return;
     }
     if (env.type != YGG_JSON_OBJECT) {
-        char msg[256];
-        const char *kind = env.type == YGG_JSON_STRING ? "string" :
-                           env.type == YGG_JSON_NUMBER ? "number" :
-                           env.type == YGG_JSON_BOOL ? "bool" : "array";
-        snprintf(msg, sizeof msg,
-                 "failed to decode request: json: cannot unmarshal %s into "
-                 "Go value of type admin.AdminSocketRequest",
-                 kind);
-        write_envelope(out, "error", msg, 0, NULL, NULL, 0, NULL);
+        /* Go: json.Unmarshal into AdminSocketRequest failed; the
+         * handler reports the bare text (detail discarded). */
+        write_envelope(out, "error", "failed to unmarshal request", 0,
+                       NULL, NULL, 0, NULL);
         return;
     }
     {
-        ygg_json_val v;
+        /* Envelope fields in document order (Go unmarshal: a
+         * mistyped request/keepalive anywhere fails the whole
+         * envelope with 'failed to unmarshal request'; JSON null
+         * is a no-op). Duplicates: last valid value wins. */
+        size_t midx = 0;
+        ygg_json_member m;
+        int bad_env = 0;
         name[0] = '\0';
-        if (ygg_json_object_find(&env, "request", &v) &&
-            v.type == YGG_JSON_STRING)
-            (void)ygg_json_string_decode(&v, name, sizeof name);
-        if (ygg_json_object_find(&env, "arguments", &v))
-            args_val = v; /* raw echo (literal null stays null) */
-        if (ygg_json_object_find(&env, "keepalive", &v) &&
-            v.type == YGG_JSON_BOOL)
-            keepalive = v.boolean;
+        while (ygg_json_object_member(&env, midx++, &m)) {
+            char kbuf[32];
+            if (!ygg_json_string_decode(&m.key, kbuf, sizeof kbuf))
+                continue;
+            if (strcmp(kbuf, "request") == 0) {
+                if (m.value.type == YGG_JSON_STRING) {
+                    name[0] = '\0';
+                    (void)ygg_json_string_decode(&m.value, name,
+                                                 sizeof name);
+                } else if (m.value.type != YGG_JSON_NULL)
+                    bad_env = 1;
+            } else if (strcmp(kbuf, "arguments") == 0) {
+                args_val = m.value; /* raw echo (null stays null) */
+            } else if (strcmp(kbuf, "keepalive") == 0) {
+                if (m.value.type == YGG_JSON_BOOL)
+                    keepalive = m.value.boolean;
+                else if (m.value.type != YGG_JSON_NULL)
+                    bad_env = 1;
+            }
+        }
+        if (bad_env) {
+            write_envelope(out, "error", "failed to unmarshal request",
+                           0, NULL, NULL, 0, NULL);
+            return;
+        }
     }
     if (name[0] == '\0') {
         write_envelope(out, "error", "no request specified", 1, name,
@@ -1265,6 +1446,20 @@ static void handle_one_request(ygg_admin_server *srv, const char *text,
                             sizeof scan_err2);
     } else {
         args_handler = args_val;
+    }
+    /* Go handlers json.Unmarshal(arguments, &req): a non-object
+     * arguments value fails with this text before handler logic. */
+    if (cmd.custom_fn == NULL) {
+        const char *gt = go_request_type(cmd.name);
+        if (gt != NULL && args_handler.type != YGG_JSON_OBJECT) {
+            char msg[256];
+            snprintf(msg, sizeof msg,
+                     "json: cannot unmarshal %s into Go value of type %s",
+                     json_kind_name(args_handler.type), gt);
+            write_envelope(out, "error", msg, 1, name, &args_val,
+                           keepalive, NULL);
+            return;
+        }
     }
     ygg_json_writer_init(&result, 1);
     cmd_err[0] = '\0';
