@@ -6,10 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Go keyStoreTimeout (ipv6rwc): entries expire after 2 idle minutes. */
+#define YGG_KEYSTORE_TIMEOUT_MS 120000u
+
 typedef struct ygg_keystore_entry {
     uint8_t key[32];
     uint8_t address[YGG_ADDR_SIZE];
     uint8_t subnet[YGG_SUBNET_SIZE];
+    uint64_t last_used_ms;
 } ygg_keystore_entry;
 
 struct ygg_keystore {
@@ -18,6 +22,31 @@ struct ygg_keystore {
     size_t count;
     size_t capacity;
 };
+
+/* Caller holds the lock. */
+static void keystore_sweep(ygg_keystore *store, uint64_t now_ms)
+{
+    size_t i, w = 0;
+    for (i = 0; i < store->count; i++) {
+        if (now_ms >= store->entries[i].last_used_ms &&
+            now_ms - store->entries[i].last_used_ms >=
+                YGG_KEYSTORE_TIMEOUT_MS)
+            continue;
+        if (w != i)
+            store->entries[w] = store->entries[i];
+        w++;
+    }
+    store->count = w;
+}
+
+void ygg_keystore_expire(ygg_keystore *store, uint64_t now_ms)
+{
+    if (store == NULL)
+        return;
+    iw_mutex_lock(store->lock);
+    keystore_sweep(store, now_ms);
+    iw_mutex_unlock(store->lock);
+}
 
 ygg_keystore *ygg_keystore_create(void)
 {
@@ -55,8 +84,11 @@ ygg_keystore_result ygg_keystore_add(ygg_keystore *store,
     ygg_subnet_for_key(key, subnet);
 
     iw_mutex_lock(store->lock);
+    keystore_sweep(store, iw_now_ms());
     for (i = 0; i < store->count; i++) {
         if (memcmp(store->entries[i].key, key, 32) == 0) {
+            /* Go update(): refresh the idle timer on re-notification. */
+            store->entries[i].last_used_ms = iw_now_ms();
             iw_mutex_unlock(store->lock);
             return YGG_KEYSTORE_EXISTS;
         }
@@ -84,6 +116,7 @@ ygg_keystore_result ygg_keystore_add(ygg_keystore *store,
     memcpy(store->entries[store->count].key, key, 32);
     memcpy(store->entries[store->count].address, address, YGG_ADDR_SIZE);
     memcpy(store->entries[store->count].subnet, subnet, YGG_SUBNET_SIZE);
+    store->entries[store->count].last_used_ms = iw_now_ms();
     store->count++;
     iw_mutex_unlock(store->lock);
     return YGG_KEYSTORE_OK;
@@ -121,10 +154,12 @@ ygg_keystore_result ygg_keystore_lookup(ygg_keystore *store,
     if (!ygg_addr_is_valid(destination))
         return YGG_KEYSTORE_ERR_NOT_FOUND;
     iw_mutex_lock(store->lock);
+    keystore_sweep(store, iw_now_ms());
     for (i = 0; i < store->count; i++) {
-        const ygg_keystore_entry *entry = &store->entries[i];
+        ygg_keystore_entry *entry = &store->entries[i];
         if (memcmp(entry->address, destination, YGG_ADDR_SIZE) == 0) {
             memcpy(key_out, entry->key, 32);
+            entry->last_used_ms = iw_now_ms();
             iw_mutex_unlock(store->lock);
             return YGG_KEYSTORE_OK;
         }
@@ -145,10 +180,12 @@ ygg_keystore_result ygg_keystore_lookup_subnet(ygg_keystore *store,
     if (!ygg_subnet_is_valid(subnet))
         return YGG_KEYSTORE_ERR_NOT_FOUND;
     iw_mutex_lock(store->lock);
+    keystore_sweep(store, iw_now_ms());
     for (i = 0; i < store->count; i++) {
         if (memcmp(store->entries[i].subnet, subnet,
                    YGG_SUBNET_SIZE) == 0) {
             memcpy(key_out, store->entries[i].key, 32);
+            store->entries[i].last_used_ms = iw_now_ms();
             found = 1; /* Go subnetToInfo: last update wins */
         }
     }
@@ -162,6 +199,7 @@ size_t ygg_keystore_count(ygg_keystore *store)
     if (store == NULL)
         return 0;
     iw_mutex_lock(store->lock);
+    keystore_sweep(store, iw_now_ms());
     count = store->count;
     iw_mutex_unlock(store->lock);
     return count;

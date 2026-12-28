@@ -189,6 +189,21 @@ static void test_keystore(void)
           memcmp(out, key_a, 32) == 0, "route callback adapter");
     CHECK(ygg_keystore_route(store, other, out) == 0,
           "route adapter leaves non-exact host address unresolved");
+    /* Go keyStoreTimeout parity: entries expire after 2 idle minutes;
+     * lookups refresh the timer. */
+    {
+        uint64_t t0 = iw_now_ms();
+        CHECK(ygg_keystore_lookup(store, addr_a, out) == YGG_KEYSTORE_OK,
+              "pre-expiry lookup refreshes entry");
+        ygg_keystore_expire(store, t0 + 119999u);
+        CHECK(ygg_keystore_count(store) == 1,
+              "entry survives just under the idle timeout");
+        ygg_keystore_expire(store, t0 + 120000u);
+        CHECK(ygg_keystore_count(store) == 0,
+              "entry expires at the idle timeout");
+        CHECK(ygg_keystore_lookup(store, addr_a, out) == YGG_KEYSTORE_ERR_NOT_FOUND,
+              "expired entry no longer resolves");
+    }
     ygg_keystore_destroy(store);
 }
 

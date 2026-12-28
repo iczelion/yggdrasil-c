@@ -41,6 +41,12 @@ ygg_keystore_result ygg_keystore_lookup_subnet(ygg_keystore *store,
                                                uint8_t key_out[32]);
 size_t ygg_keystore_count(ygg_keystore *store);
 
+/* Drop entries idle for at least the Go keyStoreTimeout (2 minutes).
+ * Lookups refresh the idle timer, as Go's resetTimeout does on
+ * update/send hits; expiry is swept opportunistically on every
+ * keystore operation (Go uses per-entry timers). */
+void ygg_keystore_expire(ygg_keystore *store, uint64_t now_ms);
+
 /* ygg_netif route-callback adapter: 1 found, 0 no route, -1 ambiguous,
  * -2 bad arguments/other error. */
 int ygg_keystore_route(void *store, const uint8_t destination[16],
