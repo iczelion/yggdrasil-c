@@ -134,3 +134,11 @@ int iw_conn_pipe(iw_conn **a_out, iw_conn **b_out)
     *b_out = &eb->conn;
     return 0;
 }
+
+void iw_conn_counters(iw_conn *c, uint64_t *rx_out, uint64_t *tx_out)
+{
+    if (rx_out != NULL)
+        *rx_out = c != NULL ? c->rx_bytes : 0;
+    if (tx_out != NULL)
+        *tx_out = c != NULL ? c->tx_bytes : 0;
+}

@@ -38,8 +38,10 @@ static int sock_read(iw_conn *c, void *buf, size_t len)
     do {
         n = read(sc->s, buf, len);
     } while (n < 0 && errno == EINTR);
-    if (n > 0)
+    if (n > 0) {
+        iw_conn_add_rx(c, (uint64_t)n);
         return (int)n;
+    }
     if (n == 0)
         return 0;              /* graceful EOF */
     return -1;                 /* error (incl. SO_RCVTIMEO timeout) */
@@ -59,6 +61,7 @@ static int sock_write(iw_conn *c, const void *buf, size_t len)
             return -1;
         sent += (size_t)n;
     }
+    iw_conn_add_tx(c, (uint64_t)len);
     return (int)len;
 }
 

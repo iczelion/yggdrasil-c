@@ -1732,8 +1732,24 @@ static void tls_set_recv_timeout(iw_conn *c, uint64_t ms)
         t->raw->ops->set_recv_timeout(t->raw, ms);
 }
 
+static int tls_read_counted(iw_conn *c, void *buf, size_t len)
+{
+    int n = tls_read(c, buf, len);
+    if (n > 0)
+        iw_conn_add_rx(c, (uint64_t)n);
+    return n;
+}
+
+static int tls_write_counted(iw_conn *c, const void *buf, size_t len)
+{
+    int n = tls_write(c, buf, len);
+    if (n > 0)
+        iw_conn_add_tx(c, (uint64_t)n);
+    return n;
+}
+
 static const iw_conn_ops tls_ops = {
-    tls_read, tls_write, tls_close, tls_destroy, tls_set_recv_timeout
+    tls_read_counted, tls_write_counted, tls_close, tls_destroy, tls_set_recv_timeout
 };
 
 /* ---------------- public API ---------------- */

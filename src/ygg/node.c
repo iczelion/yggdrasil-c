@@ -115,11 +115,14 @@ typedef struct worker_record {
     worker_kind kind;
 } worker_record;
 
+typedef struct link_record link_record;
+
 typedef struct peer_worker_context {
     ygg_node *owner;
     iw_conn *connection;
     iw_conn *raw;
     peer_endpoint endpoint;
+    link_record *rec;           /* pre-registered inbound link record */
 } peer_worker_context;
 
 typedef struct dial_worker_context {
@@ -2261,8 +2264,10 @@ static void link_set_up(link_record *rec, iw_conn *connection)
     iw_mutex_lock(rec->owner->links_lock);
     rec->conn = connection;
     rec->up = 1;
-    rec->up_since_ms = iw_now_ms();
-    rec->up_since_ns = iw_now_ns();
+    if (rec->up_since_ns == 0) {
+        rec->up_since_ms = iw_now_ms();
+        rec->up_since_ns = iw_now_ns();
+    }
     rec->last_error[0] = '\0';
     rec->last_error_ms = 0;
     iw_mutex_unlock(rec->owner->links_lock);
@@ -2274,6 +2279,8 @@ static void link_set_down(link_record *rec)
     iw_mutex_lock(rec->owner->links_lock);
     rec->conn = NULL;
     rec->up = 0;
+    rec->up_since_ms = 0;
+    rec->up_since_ns = 0;
     iw_mutex_unlock(rec->owner->links_lock);
 }
 
@@ -2288,8 +2295,10 @@ static int link_try_set_up(link_record *rec, iw_conn *connection)
     if (ok) {
         rec->conn = connection;
         rec->up = 1;
-        rec->up_since_ms = iw_now_ms();
-        rec->up_since_ns = iw_now_ns();
+        if (rec->up_since_ns == 0) {
+            rec->up_since_ms = iw_now_ms();
+            rec->up_since_ns = iw_now_ns();
+        }
         rec->last_error[0] = '\0';
         rec->last_error_ms = 0;
     }
@@ -3278,6 +3287,70 @@ static void format_addr6_bracketed(const uint8_t addr[16], uint32_t scope,
     (void)snprintf(out, cap, "[%s]", host);
 }
 
+
+/* Build the inbound link URI (<scheme>://<remote-addr>) used as the
+ * getPeers "remote" value and duplicate-suppression key, mirroring
+ * Go's links.listen accept loop (linkInfo{uri: scheme://remote}). */
+static int inbound_link_uri_build(const peer_endpoint *endpoint,
+                                  iw_conn *conn, char *uri, size_t cap)
+{
+    const char *scheme = "tcp";
+    int is_v6 = 0;
+    uint8_t addr[16];
+    uint32_t scope = 0;
+    uint16_t port = 0;
+    int got_addr = 0;
+    if (cap == 0)
+        return 0;
+    uri[0] = '\0';
+    switch (endpoint->scheme) {
+    case YGG_LINK_TLS:  scheme = "tls"; break;
+    case YGG_LINK_WS:   scheme = "ws"; break;
+    case YGG_LINK_WSS:  scheme = "wss"; break;
+    case YGG_LINK_UNIX: scheme = "unix"; break;
+    case YGG_LINK_QUIC: scheme = "quic"; break;
+    case YGG_LINK_KCP:  scheme = "kcp"; break;
+    default:            scheme = endpoint->use_tls ? "tls" : "tcp"; break;
+    }
+    if (endpoint->scheme == YGG_LINK_UNIX) {
+        /* Go: pu.Host = conn.RemoteAddr() ("@"+listener path for
+         * unnamed clients) -> "unix://%40<path>". */
+        snprintf(uri, cap, "unix://%%40%s", endpoint->unix_path);
+        return 1;
+    }
+    if (endpoint->scheme == YGG_LINK_WS || endpoint->scheme == YGG_LINK_WSS)
+        got_addr = ygg_ws_conn_peer_addr6(conn, &is_v6, addr, &scope, &port) == 0;
+    else if (endpoint->scheme == YGG_LINK_QUIC)
+        got_addr = ygg_quic_conn_peer_addr6(conn, &is_v6, addr, &scope, &port) == 0;
+    else if (endpoint->scheme == YGG_LINK_KCP)
+        got_addr = ygg_udp_conn_peer_addr6(conn, &is_v6, addr, &scope, &port) == 0;
+    else
+        got_addr = iw_tcp_conn_peer_addr6(conn, &is_v6, addr, &scope, &port) == 0;
+    if (!got_addr) {
+        /* Fallbacks (mirrors the old peer_worker chain): helpers are
+         * ops-checked, so trying the rest is safe. */
+        got_addr = ygg_tls_conn_peer_addr6(conn, &is_v6, addr, &scope, &port) == 0;
+        if (!got_addr)
+            got_addr = ygg_ws_conn_peer_addr6(conn, &is_v6, addr, &scope, &port) == 0;
+        if (!got_addr)
+            got_addr = ygg_quic_conn_peer_addr6(conn, &is_v6, addr, &scope, &port) == 0;
+        if (!got_addr)
+            got_addr = ygg_udp_conn_peer_addr6(conn, &is_v6, addr, &scope, &port) == 0;
+    }
+    if (!got_addr)
+        return 0;
+    if (is_v6) {
+        char host[80];
+        format_addr6_bracketed(addr, scope, host, sizeof host);
+        snprintf(uri, cap, "%s://%s:%u", scheme, host, (unsigned)port);
+    } else {
+        snprintf(uri, cap, "%s://%u.%u.%u.%u:%u", scheme,
+                 (unsigned)addr[0], (unsigned)addr[1],
+                 (unsigned)addr[2], (unsigned)addr[3], (unsigned)port);
+    }
+    return uri[0] != '\0';
+}
+
 static void *peer_worker(void *argument)
 {
     peer_worker_context *context = (peer_worker_context *)argument;
@@ -3289,109 +3362,29 @@ static void *peer_worker(void *argument)
     uint8_t priority = 0;
     int result;
     link_record *rec;
+    rec = context->rec;
     free(context);
     if (complete_peer_handshake(owner, connection, &endpoint, 1,
                                 &peer_key, &priority, NULL, 0) != 1) {
+        if (rec != NULL)
+            link_forget(owner, rec);
         close_connection(connection);
         return NULL;
     }
-    /* Register the accepted link (uri = <scheme>://<remote-addr>, like Go). */
-    {
+    if (rec != NULL) {
+        node_fill_link_names(rec, connection, &endpoint, &peer_key);
+        link_set_up(rec, connection);
+    } else {
+        /* Fallback: pre-registration URI build failed in
+         * start_peer_connection; register now (no dup check). */
         char uri[256];
-        const char *scheme = "tcp";
-        int is_v6 = 0;
-        uint8_t addr[16];
-        uint32_t scope = 0;
-        uint16_t port = 0;
-        uri[0] = '\0';
-        switch (endpoint.scheme) {
-        case YGG_LINK_TLS:  scheme = "tls"; break;
-        case YGG_LINK_WS:   scheme = "ws"; break;
-        case YGG_LINK_WSS:  scheme = "wss"; break;
-        case YGG_LINK_UNIX: scheme = "unix"; break;
-        case YGG_LINK_QUIC: scheme = "quic"; break;
-        case YGG_LINK_KCP:  scheme = "kcp"; break;
-        default:            scheme = endpoint.use_tls ? "tls" : "tcp"; break;
-        }
-        if (endpoint.scheme == YGG_LINK_UNIX) {
-            /* Go reports incoming unix links as "unix://". */
-            snprintf(uri, sizeof uri, "unix://");
-        } else {
-            iw_conn *addr_source = raw != NULL ? raw : connection;
-            int got_addr = 0;
-            if (endpoint.scheme == YGG_LINK_WS ||
-                endpoint.scheme == YGG_LINK_WSS)
-                got_addr = ygg_ws_conn_peer_addr6(addr_source, &is_v6, addr,
-                                                  &scope, &port) == 0;
-            else if (endpoint.scheme == YGG_LINK_QUIC)
-                got_addr = ygg_quic_conn_peer_addr6(addr_source, &is_v6, addr,
-                                                    &scope, &port) == 0;
-            else if (endpoint.scheme == YGG_LINK_KCP)
-                got_addr = ygg_udp_conn_peer_addr6(addr_source, &is_v6, addr,
-                                                   &scope, &port) == 0;
-            else
-                got_addr = iw_tcp_conn_peer_addr6(addr_source, &is_v6, addr,
-                                                  &scope, &port) == 0;
-            if (!got_addr) {
-                /* Fallback chain (mirrors node_conn_name): TLS accepts
-                 * reach peer_worker with raw==NULL (the TCP conn was
-                 * consumed by the TLS wrap in start_peer_connection),
-                 * so the plain TCP helper's ops check fails and every
-                 * TLS inbound row got an empty URI. All helpers are
-                 * ops-checked, so trying the rest is safe. */
-                got_addr = ygg_tls_conn_peer_addr6(addr_source, &is_v6,
-                                                   addr, &scope, &port) == 0;
-                if (!got_addr)
-                    got_addr = ygg_ws_conn_peer_addr6(addr_source, &is_v6,
-                                                      addr, &scope,
-                                                      &port) == 0;
-                if (!got_addr)
-                    got_addr = ygg_quic_conn_peer_addr6(addr_source, &is_v6,
-                                                        addr, &scope,
-                                                        &port) == 0;
-                if (!got_addr)
-                    got_addr = ygg_udp_conn_peer_addr6(addr_source, &is_v6,
-                                                       addr, &scope,
-                                                       &port) == 0;
+        if (inbound_link_uri_build(&endpoint, raw != NULL ? raw : connection,
+                                   uri, sizeof uri)) {
+            rec = link_add(owner, uri, NULL, 1, 0, 0);
+            if (rec != NULL) {
+                node_fill_link_names(rec, connection, &endpoint, &peer_key);
+                link_set_up(rec, connection);
             }
-            if (got_addr) {
-                if (is_v6) {
-                    char host[80];
-                    format_addr6_bracketed(addr, scope, host, sizeof host);
-                    snprintf(uri, sizeof uri, "%s://%s:%u", scheme, host,
-                             (unsigned)port);
-                } else {
-                    snprintf(uri, sizeof uri, "%s://%u.%u.%u.%u:%u", scheme,
-                             (unsigned)addr[0], (unsigned)addr[1],
-                             (unsigned)addr[2], (unsigned)addr[3],
-                             (unsigned)port);
-                }
-            }
-        }
-        /* 0.5.16: duplicate incoming connections to the same endpoint are
-         * dropped instead of creating a second link entry. */
-        {
-            link_record *dup;
-            int duplicate = 0;
-            iw_mutex_lock(owner->links_lock);
-            for (dup = owner->links; dup != NULL && uri[0] != '\0';
-                 dup = dup->next) {
-                if (dup->inbound && !dup->removed &&
-                    strcmp(dup->uri, uri) == 0) {
-                    duplicate = 1;
-                    break;
-                }
-            }
-            iw_mutex_unlock(owner->links_lock);
-            if (duplicate) {
-                close_connection(connection);
-                return NULL;
-            }
-        }
-        rec = link_add(owner, uri, NULL, 1, 0, 0);
-        if (rec != NULL) {
-            node_fill_link_names(rec, connection, &endpoint, &peer_key);
-            link_set_up(rec, connection);
         }
     }
     node_peers_count_add(owner, 1);
@@ -3416,20 +3409,81 @@ static int start_peer_connection(ygg_node *owner, iw_conn *connection,
 {
     peer_worker_context *context;
     iw_conn *raw = connection;
+    link_record *rec = NULL;
     if (connection == NULL || endpoint == NULL || owner->stopping) {
         if (connection != NULL)
             close_connection(connection);
         return 0;
     }
+    /* Go links.listen accept loop: compute the linkInfo URI, drop
+     * duplicate incoming connections to the same endpoint and
+     * register the link state BEFORE the handshake (and here before
+     * the TLS wrap). peer_worker adopts the record on success. */
+    {
+        char uri[256];
+        if (inbound_link_uri_build(endpoint, connection, uri, sizeof uri) &&
+            uri[0] != '\0') {
+            link_record *dup;
+            int duplicate = 0;
+            iw_mutex_lock(owner->links_lock);
+            for (dup = owner->links; dup != NULL; dup = dup->next) {
+                if (dup->inbound && !dup->removed &&
+                    strcmp(dup->uri, uri) == 0) {
+                    duplicate = 1;
+                    break;
+                }
+            }
+            iw_mutex_unlock(owner->links_lock);
+            if (duplicate) {
+                close_connection(connection);
+                return 0;
+            }
+            rec = link_add(owner, uri, NULL, 1, 0, 0);
+            if (rec != NULL) {
+                link_record *it;
+                int reached = 0, after = 0;
+                iw_mutex_lock(owner->links_lock);
+                for (it = owner->links; it != NULL; it = it->next) {
+                    if (it == rec) {
+                        reached = 1;
+                        continue;
+                    }
+                    if (it->inbound && !it->removed &&
+                        strcmp(it->uri, uri) == 0) {
+                        if (reached)
+                            after = 1;
+                    }
+                }
+                iw_mutex_unlock(owner->links_lock);
+                if (after) {
+                    /* registered later than the existing identical
+                     * inbound link: we are the duplicate */
+                    link_forget(owner, rec);
+                    close_connection(connection);
+                    return 0;
+                }
+                rec->up_since_ms = iw_now_ms();
+                rec->up_since_ns = iw_now_ns();
+                rec->conn = connection;
+            }
+        }
+    }
     if (endpoint->use_tls) {
         /* connection_start_tls() consumes the raw connection on every
          * path (wrapped or destroyed), so the caller must not close it. */
-        if (!connection_start_tls(owner, connection, 0, endpoint, &connection))
+        if (!connection_start_tls(owner, connection, 0, endpoint, &connection)) {
+            if (rec != NULL)
+                link_forget(owner, rec);
             return 0;
+        }
         raw = NULL;
+        if (rec != NULL)
+            rec->conn = connection;
     }
     context = (peer_worker_context *)calloc(1, sizeof *context);
     if (context == NULL) {
+        if (rec != NULL)
+            link_forget(owner, rec);
         close_connection(connection);
         return 0;
     }
@@ -3437,8 +3491,11 @@ static int start_peer_connection(ygg_node *owner, iw_conn *connection,
     context->connection = connection;
     context->raw = raw;
     context->endpoint = *endpoint;
+    context->rec = rec;
     if (!start_worker(owner, peer_worker, context, WORKER_PEER)) {
         free(context);
+        if (rec != NULL)
+            link_forget(owner, rec);
         return 0;
     }
     return 1;

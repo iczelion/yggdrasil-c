@@ -546,6 +546,7 @@ static int ws_op_read(iw_conn *c, void *buf, size_t len)
     take = avail < len ? avail : len;
     memcpy(buf, ws->inbuf + ws->inpos, take);
     ws->inpos += take;
+    iw_conn_add_rx(c, (uint64_t)take);
     return (int)take;
 }
 
@@ -558,6 +559,7 @@ static int ws_op_write(iw_conn *c, const void *buf, size_t len)
         return 0;
     if (ws_send_frame(ws, 0x2u, (const uint8_t *)buf, len) != 0)
         return -1;
+    iw_conn_add_tx(c, (uint64_t)len);
     return (int)len;
 }
 

@@ -843,7 +843,7 @@ static void test_unix_loopback(void)
     }
     {
         /* remote is "unix:///path" — match the prefix without the closing
-         * quote (the listener side is exactly "unix://") */
+         * quote (the listener side is "unix://%40/path", Go shape) */
         unsigned waited = 0;
         int seen = 0;
         while (waited <= 6000 && !seen) {
@@ -864,9 +864,12 @@ static void test_unix_loopback(void)
     {
         char *resp = admin_query(a.admin_port,
                                  "{\"request\":\"getPeers\",\"arguments\":{}}\n");
-        int seen = resp != NULL &&
-                   strstr(resp, "\"remote\": \"unix://\"") != NULL &&
-                   strstr(resp, "\"up\": true") != NULL;
+        char expect[160];
+        int seen;
+        snprintf(expect, sizeof expect, "\"remote\": \"unix://%%40%s\"", sock);
+        seen = resp != NULL &&
+               strstr(resp, expect) != NULL &&
+               strstr(resp, "\"up\": true") != NULL;
         free(resp);
         ok(seen, "unix:// loopback: listener getPeers shows inbound unix:// link");
     }

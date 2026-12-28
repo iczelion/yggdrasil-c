@@ -2764,6 +2764,7 @@ static int stream_read(iw_conn *ic, void *buf, size_t len)
                 st->rx_base = st->rx_app_off;
             }
             quic_mutex_unlock(&c->lock);
+            iw_conn_add_rx(ic, (uint64_t)avail);
             return (int)avail;
         }
         if (c->eof_to_app || c->closed || c->app_closed) {
@@ -2819,6 +2820,7 @@ static int stream_write(iw_conn *ic, const void *buf, size_t len)
                 memcpy(st->tx + st->tx_len, buf, len);
                 st->tx_len += len;
                 quic_flush(c);
+                iw_conn_add_tx(ic, (uint64_t)len);
                 quic_mutex_unlock(&c->lock);
                 return (int)len;
             }

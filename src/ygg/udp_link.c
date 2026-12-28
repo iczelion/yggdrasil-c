@@ -370,6 +370,7 @@ static int udp_conn_read(iw_conn *c, void *buf, size_t len)
             s->cur = NULL;
             s->cur_off = 0;
         }
+        iw_conn_add_rx(c, (uint64_t)n);
         return (int)n;
     }
 }
@@ -391,6 +392,8 @@ static int udp_conn_write(iw_conn *c, const void *buf, size_t len)
     if (r >= 0)
         ikcp_update(s->kcp, udp_now32());
     iw_mutex_unlock(s->mutex);
+    if (r >= 0)
+        iw_conn_add_tx(c, (uint64_t)len);
     return r >= 0 ? (int)len : -1;
 }
 

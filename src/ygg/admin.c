@@ -445,19 +445,34 @@ static void write_peer_entry(ygg_json_writer *res, const peer_entry *e,
     ygg_json_kv_uint(res, "port", p != NULL ? p->port : 0);
     ygg_json_kv_uint(res, "priority", p != NULL ? p->priority : 0);
     ygg_json_kv_uint(res, "cost", p != NULL ? p->cost : 0);
-    if (e->link.up) {
-        if (p != NULL) {
-            ygg_json_kv_uint(res, "bytes_recvd", p->rx_bytes);
-            ygg_json_kv_uint(res, "bytes_sent", p->tx_bytes);
-            if (p->rate_rx != 0)
-                ygg_json_kv_uint(res, "rate_recvd", p->rate_rx);
-            if (p->rate_tx != 0)
-                ygg_json_kv_uint(res, "rate_sent", p->rate_tx);
+    if (e->link.up || e->link.conn != NULL) {
+        {
+            /* Go reports linkConn byte counters (all conn bytes incl.
+             * handshake); fall back to session counters when the conn
+             * has none counted. */
+            uint64_t crx = 0, ctx = 0;
+            if (e->link.conn != NULL)
+                iw_conn_counters(e->link.conn, &crx, &ctx);
+            if (crx != 0)
+                ygg_json_kv_uint(res, "bytes_recvd", crx);
+            else if (p != NULL && p->rx_bytes != 0)
+                ygg_json_kv_uint(res, "bytes_recvd", p->rx_bytes);
+            if (ctx != 0)
+                ygg_json_kv_uint(res, "bytes_sent", ctx);
+            else if (p != NULL && p->tx_bytes != 0)
+                ygg_json_kv_uint(res, "bytes_sent", p->tx_bytes);
+            if (p != NULL) {
+                if (p->rate_rx != 0)
+                    ygg_json_kv_uint(res, "rate_recvd", p->rate_rx);
+                if (p->rate_tx != 0)
+                    ygg_json_kv_uint(res, "rate_sent", p->rate_tx);
+            }
         }
-        if (now_ns > e->link.up_since_ns) {
-            ygg_json_key(res, "uptime");
-            ygg_json_secs_ns(res, now_ns - e->link.up_since_ns);
-        }
+    }
+    if ((e->link.up || e->link.inbound) &&
+        now_ns > e->link.up_since_ns) {
+        ygg_json_key(res, "uptime");
+        ygg_json_secs_ns(res, now_ns - e->link.up_since_ns);
     }
     if (p != NULL && p->latency_ns != 0)
         ygg_json_kv_uint(res, "latency", p->latency_ns);
@@ -505,7 +520,7 @@ static int cmd_get_peers(ygg_admin_server *srv, const ygg_json_val *args,
             e->priority = e->peer->priority;
             e->cost = e->peer->cost;
         }
-        if (e->link.up)
+        if (e->link.up || (e->link.inbound && e->link.up_since_ns != 0))
             e->uptime_ns = now_ns - e->link.up_since_ns;
     }
     if (entries.count > 1)

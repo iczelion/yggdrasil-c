@@ -19,7 +19,29 @@ typedef struct iw_conn_ops {
 struct iw_conn {
     const iw_conn_ops *ops;
     void *impl;
+    uint64_t rx_bytes;          /* counted by conn impls (Go linkConn) */
+    uint64_t tx_bytes;
 };
+
+/* Byte counters mirroring Go's linkConn wrapper (all bytes through
+ * the conn, incl. handshake). Incremented by conn implementations. */
+static inline void iw_conn_add_rx(iw_conn *c, uint64_t n)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_add_fetch(&c->rx_bytes, n, __ATOMIC_RELAXED);
+#else
+    c->rx_bytes += n;
+#endif
+}
+static inline void iw_conn_add_tx(iw_conn *c, uint64_t n)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_add_fetch(&c->tx_bytes, n, __ATOMIC_RELAXED);
+#else
+    c->tx_bytes += n;
+#endif
+}
+void iw_conn_counters(iw_conn *c, uint64_t *rx_out, uint64_t *tx_out);
 
 /* In-memory duplex pipe (queue-backed, blocking). Both conns are heap;
  * destroying one keeps buffers alive until the peer destroys too. */
