@@ -156,7 +156,11 @@ static int peer_count(iw_packetconn *pc)
 static void cfg_fast(iw_config *cfg)
 {
     iw_config_defaults(cfg);
-    cfg->peer_timeout_ms = 600;
+    /* Windows timers/scheduling under load (observed on DEV-PC
+     * 2026-12-28: the 600ms window flaked once during a parallel
+     * build) can skip several 100ms maintenance ticks; keep the
+     * keepalive ratio but widen the response window. */
+    cfg->peer_timeout_ms = 900;
     cfg->peer_keepalive_ms = 200;
 }
 
@@ -236,8 +240,8 @@ static void test_idle_survives(void)
         iw_sleep_ms(25);
     CHECK(peer_count(pcA) == 1 && peer_count(pcB) == 1);
 
-    /* idle for 3x peer_timeout: keepalives must keep both sides alive */
-    iw_sleep_ms(2000);
+    /* idle for >3x peer_timeout: keepalives must keep both sides alive */
+    iw_sleep_ms(3000);
     CHECK(peer_count(pcA) == 1);
     CHECK(peer_count(pcB) == 1);
 
