@@ -189,8 +189,10 @@ typedef struct peer_entry {
     const peer_snap *peer;
     char key_hex[65];
     int inbound;
-    uint64_t priority, cost, uptime_ms;
+    uint64_t priority, cost, uptime_ns;
 } peer_entry;
+
+static int cmp_uptime_trunc(const peer_entry *x, const peer_entry *y);
 
 static int cmp_default(const void *a, const void *b)
 {
@@ -210,16 +212,15 @@ static int cmp_default(const void *a, const void *b)
         return x->priority < y->priority ? -1 : 1;
     if (x->cost != y->cost)
         return x->cost < y->cost ? -1 : 1;
-    if (x->uptime_ms != y->uptime_ms)
-        return x->uptime_ms < y->uptime_ms ? -1 : 1;
-    return 0;
+    return cmp_uptime_trunc(x, y);
 }
 
 /* Go sortBy*: int(a.Uptime - b.Uptime) truncates the float64 seconds
  * difference toward zero before deciding. */
 static int cmp_uptime_trunc(const peer_entry *x, const peer_entry *y)
 {
-    return (int)(((int64_t)x->uptime_ms - (int64_t)y->uptime_ms) / 1000);
+    return (int)(((int64_t)x->uptime_ns - (int64_t)y->uptime_ns) /
+                 1000000000ll);
 }
 
 static int cmp_uptime(const void *a, const void *b)
@@ -421,7 +422,7 @@ static int cmd_get_self(ygg_admin_server *srv, const ygg_json_val *args,
 }
 
 static void write_peer_entry(ygg_json_writer *res, const peer_entry *e,
-                             uint64_t now_ms)
+                             uint64_t now_ms, uint64_t now_ns)
 {
     char addr[46];
     const peer_snap *p = e->peer;
@@ -453,8 +454,10 @@ static void write_peer_entry(ygg_json_writer *res, const peer_entry *e,
             if (p->rate_tx != 0)
                 ygg_json_kv_uint(res, "rate_sent", p->rate_tx);
         }
-        ygg_json_key(res, "uptime");
-        ygg_json_secs_ms(res, now_ms - e->link.up_since_ms);
+        if (now_ns > e->link.up_since_ns) {
+            ygg_json_key(res, "uptime");
+            ygg_json_secs_ns(res, now_ns - e->link.up_since_ns);
+        }
     }
     if (p != NULL && p->latency_ns != 0)
         ygg_json_kv_uint(res, "latency", p->latency_ns);
@@ -474,6 +477,7 @@ static int cmd_get_peers(ygg_admin_server *srv, const ygg_json_val *args,
     char sort[32];
     size_t i;
     uint64_t now_ms = iw_now_ms();
+    uint64_t now_ns = iw_now_ns();
     int (*cmp)(const void *, const void *) = cmp_default;
     {
         static const char *const names[] = {"sort"};
@@ -502,7 +506,7 @@ static int cmd_get_peers(ygg_admin_server *srv, const ygg_json_val *args,
             e->cost = e->peer->cost;
         }
         if (e->link.up)
-            e->uptime_ms = now_ms - e->link.up_since_ms;
+            e->uptime_ns = now_ns - e->link.up_since_ns;
     }
     if (entries.count > 1)
         qsort(entries.items, entries.count, sizeof *entries.items, cmp);
@@ -510,7 +514,7 @@ static int cmd_get_peers(ygg_admin_server *srv, const ygg_json_val *args,
     ygg_json_key(res, "peers");
     ygg_json_arr_begin(res);
     for (i = 0; i < entries.count; i++) {
-        write_peer_entry(res, entries.items[i], now_ms);
+        write_peer_entry(res, entries.items[i], now_ms, now_ns);
     }
     ygg_json_arr_end(res);
     ygg_json_obj_end(res);
@@ -662,7 +666,7 @@ static int cmd_get_paths(ygg_admin_server *srv, const ygg_json_val *args,
 typedef struct sess_row {
     char key_hex[65];
     uint8_t key[32];
-    uint64_t rx, tx, uptime_ms;
+    uint64_t rx, tx, uptime_ns;
 } sess_row;
 
 static void sess_collect(void *ctx, const iw_debug_session_ent *ent)
@@ -676,7 +680,7 @@ static void sess_collect(void *ctx, const iw_debug_session_ent *ent)
     key_hex(ent->key.b, row->key_hex);
     row->rx = ent->rx_bytes;
     row->tx = ent->tx_bytes;
-    row->uptime_ms = ent->uptime_ms;
+    row->uptime_ns = ent->uptime_ns;
 }
 
 static int cmd_get_sessions(ygg_admin_server *srv, const ygg_json_val *args,
@@ -703,7 +707,7 @@ static int cmd_get_sessions(ygg_admin_server *srv, const ygg_json_val *args,
         ygg_json_kv_uint(res, "bytes_recvd", row->rx);
         ygg_json_kv_uint(res, "bytes_sent", row->tx);
         ygg_json_key(res, "uptime");
-        ygg_json_secs_ms(res, row->uptime_ms);
+        ygg_json_secs_ns(res, row->uptime_ns);
         ygg_json_obj_end(res);
     }
     ygg_json_arr_end(res);

@@ -53,6 +53,7 @@ size_t iw_queue_len(iw_queue *q);
 
 /* Monotonic-ish milliseconds (Win32: GetTickCount, wrap-safe deltas). */
 uint64_t iw_now_ms(void);
+uint64_t iw_now_ns(void);
 
 /* Blocking sleep (Sleep / nanosleep). */
 void iw_sleep_ms(uint64_t ms);

@@ -42,6 +42,7 @@ typedef struct iw_debug_session_ent {
     uint64_t rx_bytes;      /* plaintext payload bytes received */
     uint64_t tx_bytes;      /* plaintext payload bytes sent */
     uint64_t uptime_ms;
+    uint64_t uptime_ns;
 } iw_debug_session_ent;
 
 typedef void (*iw_debug_peer_fn)(void *ctx, const iw_debug_peer *ent);

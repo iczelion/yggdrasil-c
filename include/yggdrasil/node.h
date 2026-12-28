@@ -219,6 +219,7 @@ typedef struct ygg_link_info {
     int inbound;
     int up;
     uint64_t up_since_ms;
+    uint64_t up_since_ns;
     const void *conn;
     char last_error[512];
     uint64_t last_error_ms; /* 0 = no error */

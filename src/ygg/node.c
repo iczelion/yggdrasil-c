@@ -158,6 +158,7 @@ typedef struct link_record {
     /* guarded by owner->links_lock */
     iw_conn *conn;
     uint64_t up_since_ms;
+    uint64_t up_since_ns;
     int up;
     char last_error[512];
     uint64_t last_error_ms;
@@ -2229,6 +2230,7 @@ static void link_set_up(link_record *rec, iw_conn *connection)
     rec->conn = connection;
     rec->up = 1;
     rec->up_since_ms = iw_now_ms();
+    rec->up_since_ns = iw_now_ns();
     rec->last_error[0] = '\0';
     rec->last_error_ms = 0;
     iw_mutex_unlock(rec->owner->links_lock);
@@ -2255,6 +2257,7 @@ static int link_try_set_up(link_record *rec, iw_conn *connection)
         rec->conn = connection;
         rec->up = 1;
         rec->up_since_ms = iw_now_ms();
+        rec->up_since_ns = iw_now_ns();
         rec->last_error[0] = '\0';
         rec->last_error_ms = 0;
     }
@@ -6132,6 +6135,7 @@ void ygg_node_enum_links(ygg_node *node,
         info.inbound = rec->inbound;
         info.up = rec->up;
         info.up_since_ms = rec->up_since_ms;
+        info.up_since_ns = rec->up_since_ns;
         info.conn = rec->conn;
         snprintf(info.last_error, sizeof info.last_error, "%s",
                  rec->last_error);

@@ -85,6 +85,7 @@ void ygg_json_int(ygg_json_writer *w, int64_t v);
 /* Seconds from milliseconds: 2284 -> "2.284", 2000 -> "2" (Go float64
  * shortest form for whole values has no trailing ".0"). */
 void ygg_json_secs_ms(ygg_json_writer *w, uint64_t ms);
+void ygg_json_secs_ns(ygg_json_writer *w, uint64_t ns);
 void ygg_json_null(ygg_json_writer *w);
 /* key + string value convenience */
 void ygg_json_kv_str(ygg_json_writer *w, const char *key, const char *val);

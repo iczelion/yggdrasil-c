@@ -831,6 +831,30 @@ void ygg_json_secs_ms(ygg_json_writer *w, uint64_t ms)
     w->need_comma = 1;
 }
 
+/* Go float64 seconds (Duration.Seconds()) JSON form: decimal with
+ * up to 9 fractional digits, trailing zeros trimmed (matches
+ * encoding/json shortest-roundtrip output for ns < 2^53). */
+void ygg_json_secs_ns(ygg_json_writer *w, uint64_t ns)
+{
+    char num[40];
+    uint64_t whole = ns / 1000000000ull;
+    uint64_t frac = ns % 1000000000ull;
+    if (frac == 0) {
+        snprintf(num, sizeof num, "%llu", (unsigned long long)whole);
+    } else {
+        char tail[16];
+        size_t tl;
+        snprintf(tail, sizeof tail, "%09llu", (unsigned long long)frac);
+        tl = strlen(tail);
+        while (tl > 1 && tail[tl - 1] == '0')
+            tail[--tl] = '\0';
+        snprintf(num, sizeof num, "%llu.%s", (unsigned long long)whole, tail);
+    }
+    put_item_sep(w);
+    ygg_json_writer_raw(w, num, strlen(num));
+    w->need_comma = 1;
+}
+
 void ygg_json_null(ygg_json_writer *w)
 {
     put_item_sep(w);

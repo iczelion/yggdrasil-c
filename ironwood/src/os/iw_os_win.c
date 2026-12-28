@@ -290,6 +290,11 @@ uint64_t iw_now_ms(void)
                                           when computed in uint32/uint64 */
 }
 
+uint64_t iw_now_ns(void)
+{
+    return (uint64_t)GetTickCount64() * 1000000ull;
+}
+
 #endif /* _WIN32 */
 
 

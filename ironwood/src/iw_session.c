@@ -57,6 +57,7 @@ typedef struct session_info {
     uint64_t next_recv_nonce;
     uint64_t last_active_ms;
     uint64_t created_ms;
+    uint64_t created_ns;
     uint64_t rx_bytes;
     uint64_t tx_bytes;
     uint64_t rotated_ms;
@@ -373,6 +374,7 @@ static session_info *session_info_new(iw_sessionconn *sessions,
     }
     info->last_active_ms = iw_now_ms();
     info->created_ms = info->last_active_ms;
+    info->created_ns = iw_now_ns();
     (void)sessions;
     return info;
 }
@@ -1151,6 +1153,7 @@ void iw_debug_enum_sessions(iw_sessionconn *sessions,
         ent.rx_bytes = info->rx_bytes;
         ent.tx_bytes = info->tx_bytes;
         ent.uptime_ms = iw_now_ms() - info->created_ms;
+        ent.uptime_ns = iw_now_ns() - info->created_ns;
         fn(ctx, &ent);
     }
     iw_mutex_unlock(sessions->state_lock);
