@@ -34,11 +34,11 @@
 /* Default transport parameters (receive side) and Go parity knobs. */
 #define YGG_QUIC_DEFAULT_IDLE_MS        60000u
 #define YGG_QUIC_DEFAULT_KEEPALIVE_MS   20000u
-#define YGG_QUIC_DEFAULT_MAX_DATA       (1024u * 1024u)
+#define YGG_QUIC_DEFAULT_MAX_DATA       (768u * 1024u) /* quic-go: 1.5 * 512KiB */
 #define YGG_QUIC_DEFAULT_MAX_STREAM_DATA (512u * 1024u)
-#define YGG_QUIC_DEFAULT_MAX_STREAMS_BIDI 4u
+#define YGG_QUIC_DEFAULT_MAX_STREAMS_BIDI 1u /* quic-go MaxIncomingStreams in yggdrasil-go */
 #define YGG_QUIC_DEFAULT_MAX_STREAMS_UNI  0u
-#define YGG_QUIC_DEFAULT_MAX_UDP_PAYLOAD  1200u
+#define YGG_QUIC_DEFAULT_MAX_UDP_PAYLOAD  1452u /* quic-go protocol.MaxPacketBufferSize */
 
 /* Test hook: override the transport parameters we advertise. Zero in any
  * field keeps the default. Must be set before dial/listen. */

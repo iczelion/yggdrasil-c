@@ -320,7 +320,7 @@ typedef struct quic_tp {
 static void quic_fill_our_tp(quic_tp *tp, const uint8_t *scid, size_t scid_len);
 
 /* per-direction stream buffer (rx window / tx queue) */
-#define QUIC_STREAM_BUF (256u * 1024u)
+#define QUIC_STREAM_BUF (512u * 1024u) /* quic-go DefaultInitialMaxStreamData */
 static size_t quic_tp_marshal(uint8_t *out, const quic_tp *tp, int is_server,
                               const uint8_t *odcid, size_t odcid_len);
 static int quic_tp_parse(quic_tp *tp, const uint8_t *data, size_t len);
@@ -355,7 +355,7 @@ static size_t quic_tp_marshal(uint8_t *out, const quic_tp *tp, int is_server,
         off += odcid_len;
     }
     PUT_TP(0x01, tp->max_idle_timeout_ms);
-    if (tp->stateless_reset_token_len == 16) {
+    if (is_server && tp->stateless_reset_token_len == 16) {
         quic_tp_put_varint(out, &off, 0x02);
         quic_tp_put_varint(out, &off, 16);
         memcpy(out + off, tp->stateless_reset_token, 16);
@@ -373,16 +373,15 @@ static size_t quic_tp_marshal(uint8_t *out, const quic_tp *tp, int is_server,
         PUT_TP(0x07, tp->initial_max_stream_data_uni);
     if (tp->initial_max_streams_bidi != 0)
         PUT_TP(0x08, tp->initial_max_streams_bidi);
-    if (tp->initial_max_streams_uni != 0)
-        PUT_TP(0x09, tp->initial_max_streams_uni);
-    if (tp->ack_delay_exponent != 0)
-        PUT_TP(0x0a, tp->ack_delay_exponent);
-    if (tp->max_ack_delay_ms != 0)
-        PUT_TP(0x0b, tp->max_ack_delay_ms);
+    PUT_TP(0x09, tp->initial_max_streams_uni); /* quic-go writes it even when 0 */
+    if (tp->ack_delay_exponent != 0 && tp->ack_delay_exponent != 3)
+        PUT_TP(0x0a, tp->ack_delay_exponent); /* omitted at Go default */
+    if (tp->max_ack_delay_ms != 0 && tp->max_ack_delay_ms != 25)
+        PUT_TP(0x0b, tp->max_ack_delay_ms); /* omitted at Go default */
     if (tp->disable_active_migration != 0)
         PUT_TP(0x0c, 1);
-    if (tp->active_connection_id_limit != 0)
-        PUT_TP(0x0e, tp->active_connection_id_limit);
+    if (tp->active_connection_id_limit != 0 && tp->active_connection_id_limit != 2)
+        PUT_TP(0x0e, tp->active_connection_id_limit); /* omitted at Go default */
     /* initial_source_connection_id (mandatory, both sides) */
     quic_tp_put_varint(out, &off, 0x0f);
     quic_tp_put_varint(out, &off, tp->initial_scid_len);
@@ -539,7 +538,9 @@ static void quic_fill_our_tp(quic_tp *tp, const uint8_t *scid, size_t scid_len)
     tp->initial_max_streams_bidi = YGG_QUIC_DEFAULT_MAX_STREAMS_BIDI;
     tp->initial_max_streams_uni = YGG_QUIC_DEFAULT_MAX_STREAMS_UNI;
     tp->ack_delay_exponent = 3;      /* quic-go default */
-    tp->max_ack_delay_ms = 25;       /* quic-go default */
+    tp->max_ack_delay_ms = 26;       /* quic-go: 25ms + TimerGranularity */
+    iw_random_bytes(tp->stateless_reset_token, 16);
+    tp->stateless_reset_token_len = 16; /* server-only on the wire */
     tp->active_connection_id_limit = 2;
     tp->initial_scid_len = scid_len;
     if (scid_len != 0)
