@@ -389,6 +389,20 @@ void yggstack_set_log_callback(yggstack *stack, yggstack_log_fn fn,
         return;
     stack->log_fn = fn;
     stack->log_ctx = context;
+    if (stack->forwards != NULL)
+        ygg_tcp_forward_set_logger(stack->forwards, fn, context);
+    if (stack->udp_forwards != NULL)
+        ygg_udp_forward_set_logger(stack->udp_forwards, fn, context);
+}
+
+/* The SOCKS server logger is debug-gated by construction in Go
+ * (WithLogger only at debug-enabled levels), so shim its callback
+ * into the level-aware stack logger as YGGSTACK_LOG_DEBUG. */
+static void socks_log_shim(void *context, const char *message)
+{
+    yggstack *stack = (yggstack *)context;
+    if (stack != NULL && stack->log_fn != NULL)
+        stack->log_fn(stack->log_ctx, YGGSTACK_LOG_DEBUG, message);
 }
 
 yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out)
@@ -411,8 +425,7 @@ yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out)
         ygg_socks5_server_set_nameserver(stack->socks5,
                                          stack->nameserver_addr,
                                          stack->nameserver_port);
-    ygg_socks5_server_set_logger(stack->socks5, stack->log_fn,
-                                 stack->log_ctx);
+    ygg_socks5_server_set_logger(stack->socks5, socks_log_shim, stack);
     return YGGSTACK_OK;
 }
 
@@ -437,8 +450,7 @@ yggstack_result yggstack_start_socks_unix(yggstack *stack, int *os_error_out)
         ygg_socks5_server_set_nameserver(stack->socks5,
                                          stack->nameserver_addr,
                                          stack->nameserver_port);
-    ygg_socks5_server_set_logger(stack->socks5, stack->log_fn,
-                                 stack->log_ctx);
+    ygg_socks5_server_set_logger(stack->socks5, socks_log_shim, stack);
     return YGGSTACK_OK;
 }
 

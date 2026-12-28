@@ -32,7 +32,13 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
 /* Optional: receive the SOCKS server's things-go-parity debug lines
  * (TODO T21), preformatted. The callback itself decides on gating;
  * yggstack-c mirrors Go by passing one only at debug-enabled levels. */
-typedef void (*yggstack_log_fn)(void *context, const char *message);
+/* level: YGGSTACK_LOG_ERROR for error-class lines (printed at every
+ * level that enables errors, mirroring gologme Errorf) or
+ * YGGSTACK_LOG_DEBUG for debug-class lines. */
+#define YGGSTACK_LOG_ERROR 0
+#define YGGSTACK_LOG_DEBUG 1
+typedef void (*yggstack_log_fn)(void *context, int level,
+                                const char *message);
 void yggstack_set_log_callback(yggstack *stack, yggstack_log_fn fn,
                                void *context);
 

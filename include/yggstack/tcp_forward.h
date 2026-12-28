@@ -12,6 +12,15 @@
 
 typedef struct ygg_tcp_forward_mgr ygg_tcp_forward_mgr;
 
+/* Driver log lines ("Failed to connect...", TODO cycle 10): level is
+ * YGG_TCP_FORWARD_LOG_ERROR or YGG_TCP_FORWARD_LOG_DEBUG. */
+#define YGG_TCP_FORWARD_LOG_ERROR 0
+#define YGG_TCP_FORWARD_LOG_DEBUG 1
+typedef void (*ygg_tcp_forward_log_fn)(void *context, int level,
+                                       const char *message);
+void ygg_tcp_forward_set_logger(ygg_tcp_forward_mgr *mgr,
+                                ygg_tcp_forward_log_fn fn, void *context);
+
 typedef struct ygg_tcp_forward_spec {
     int remote;                      /* 1 = remote-tcp, 0 = local-tcp */
     uint32_t listen_ipv4_host_order; /* local-tcp: host listener address */

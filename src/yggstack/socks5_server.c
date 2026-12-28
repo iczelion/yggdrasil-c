@@ -362,6 +362,13 @@ static void log_resolve_failure(ygg_socks5_server *server,
         (void)snprintf(message, sizeof message,
                        "failed to lookup %s: lookup %s on %s: no such host",
                        quoted, domain, dns_server);
+        /* types.NameResolver also prints the failure to stdout
+         * unconditionally (fmt.Println, any loglevel; TODO T20).
+         * The timeout spelling remains environment-specific. */
+        (void)printf("failed to lookup %s due to error: lookup %s on %s: "
+                     "no such host\n",
+                     domain, domain, dns_server);
+        (void)fflush(stdout);
     }
     socks_logf(server, "server: failed to resolve destination[%s], %s",
                domain, message);

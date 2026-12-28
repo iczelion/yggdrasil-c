@@ -3,7 +3,9 @@
  * ygg_udp_forward_input() from the gateway receive path. */
 #include "yggstack/udp_forward.h"
 #include "ironwood/iw_platform.h"
+#include "yggdrasil/addr.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,12 +45,18 @@ typedef struct udpfwd_flow {
     uint32_t client_ipv4;     /* local: host client */
     uint16_t client_port;
     fwd_socket host;          /* remote: socket connected to target */
+    int read_poisoned;        /* remote: host recv died (Go's reverse
+                                 goroutine exited); the session is
+                                 deleted by the next failed write */
+    int read_error;
     uint64_t last_used_ms;
 } udpfwd_flow;
 
 struct ygg_udp_forward_mgr {
     ygg_event_loop *loop;
     ygg_netif *netif;
+    ygg_udp_forward_log_fn log_fn;
+    void *log_ctx;
     udpfwd_entry entries[YGG_UDP_FORWARD_MAX];
     size_t entry_count;
     udpfwd_flow flows[YGG_UDP_FORWARD_MAX_FLOWS];
@@ -56,6 +64,98 @@ struct ygg_udp_forward_mgr {
     int started;
     uint8_t *packet_buffer; /* one shared scratch: ip6 packet + udp segment */
 };
+
+
+/* ---- Go driver log parity (TODO cycle 10) ---- */
+
+static void udpfwd_logf(ygg_udp_forward_mgr *mgr, int level,
+                        const char *format, ...)
+{
+    char message[512];
+    va_list arguments;
+    if (mgr == NULL || mgr->log_fn == NULL)
+        return;
+    va_start(arguments, format);
+    (void)vsnprintf(message, sizeof message, format, arguments);
+    va_end(arguments);
+    mgr->log_fn(mgr->log_ctx, level, message);
+}
+
+static void format_ipv4_host_order(uint32_t address, char output[16])
+{
+    (void)snprintf(output, 16, "%u.%u.%u.%u", (unsigned)(address >> 24),
+                   (unsigned)((address >> 16) & 0xffu),
+                   (unsigned)((address >> 8) & 0xffu),
+                   (unsigned)(address & 0xffu));
+}
+
+/* Go net.JoinHostPort(ip, port) spelling. */
+static void format_ygg_hostport(const uint8_t address[16], uint16_t port,
+                                char *output, size_t capacity)
+{
+    static const uint8_t mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                              0xff, 0xff};
+    if (memcmp(address, mapped_prefix, sizeof mapped_prefix) == 0) {
+        char dotted[16];
+        (void)snprintf(dotted, sizeof dotted, "%u.%u.%u.%u",
+                       (unsigned)address[12], (unsigned)address[13],
+                       (unsigned)address[14], (unsigned)address[15]);
+        (void)snprintf(output, capacity, "%s:%u", dotted, (unsigned)port);
+        return;
+    }
+    {
+        char ip[46];
+        ygg_addr_format(address, ip);
+        (void)snprintf(output, capacity, "[%s]:%u", ip, (unsigned)port);
+    }
+}
+
+/* Go syscall error spellings for host dial/write failures. */
+static const char *go_errno_text(int error)
+{
+    static char buffer[96];
+#ifdef _WIN32
+    switch (error) {
+    case WSAECONNREFUSED: return "connection refused";
+    case WSAETIMEDOUT: return "connection timed out";
+    case WSAEHOSTUNREACH: return "no route to host";
+    case WSAENETUNREACH: return "network is unreachable";
+    case WSAECONNRESET: return "connection reset by peer";
+    case WSAEACCES: return "permission denied";
+    default: break;
+    }
+    (void)snprintf(buffer, sizeof buffer, "winsock error %d", error);
+    return buffer;
+#else
+    switch (error) {
+    case ECONNREFUSED: return "connection refused";
+    case ETIMEDOUT: return "connection timed out";
+    case EHOSTUNREACH: return "no route to host";
+    case ENETUNREACH: return "network is unreachable";
+    case ECONNRESET: return "connection reset by peer";
+    case EACCES: return "permission denied";
+    default: break;
+    }
+    (void)snprintf(buffer, sizeof buffer, "%s", strerror(error));
+    if (buffer[0] >= 'A' && buffer[0] <= 'Z')
+        buffer[0] = (char)(buffer[0] - 'A' + 'a');
+    return buffer;
+#endif
+}
+
+static void log_udp_connect_failure(ygg_udp_forward_mgr *mgr,
+                                    const ygg_udp_forward_spec *spec,
+                                    int error_code)
+{
+    char dotted[16];
+    char mapped[24];
+    format_ipv4_host_order(spec->host_ipv4_host_order, dotted);
+    (void)snprintf(mapped, sizeof mapped, "%s:%u", dotted,
+                   (unsigned)spec->host_port);
+    udpfwd_logf(mgr, YGG_UDP_FORWARD_LOG_ERROR,
+                "Failed to connect to %s: dial udp %s: connect: %s",
+                mapped, mapped, go_errno_text(error_code));
+}
 
 static int socket_last_error(void)
 {
@@ -140,14 +240,22 @@ static fwd_socket udp_socket_bind(uint32_t ipv4_host_order, uint16_t port,
     return handle;
 }
 
-static fwd_socket udp_socket_connect(uint32_t ipv4_host_order, uint16_t port)
+static fwd_socket udp_socket_connect(uint32_t ipv4_host_order,
+                                     uint16_t port, int *error_out)
 {
     struct sockaddr_in address;
     fwd_socket handle;
+    if (error_out != NULL)
+        *error_out = 0;
     handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (handle == FWD_INVALID_SOCKET)
+    if (handle == FWD_INVALID_SOCKET) {
+        if (error_out != NULL)
+            *error_out = socket_last_error();
         return FWD_INVALID_SOCKET;
+    }
     if (!socket_set_nonblocking(handle)) {
+        if (error_out != NULL)
+            *error_out = socket_last_error();
         socket_close(handle);
         return FWD_INVALID_SOCKET;
     }
@@ -157,6 +265,8 @@ static fwd_socket udp_socket_connect(uint32_t ipv4_host_order, uint16_t port)
     address.sin_addr.s_addr = htonl(ipv4_host_order);
     if (connect(handle, (const struct sockaddr *)&address,
                 sizeof address) != 0) {
+        if (error_out != NULL)
+            *error_out = socket_last_error();
         socket_close(handle);
         return FWD_INVALID_SOCKET;
     }
@@ -282,17 +392,28 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
                     }
                 }
                 if (flow == NULL) {
+                    char dotted[16];
                     flow = flow_alloc(mgr, 0, i, now_ms);
                     if (flow == NULL)
                         break;
                     flow->client_ipv4 = ntohl(client.sin_addr.s_addr);
                     flow->client_port = ntohs(client.sin_port);
                     memcpy(flow->ygg_addr, entry->spec.ygg_target, 16);
+                    format_ipv4_host_order(flow->client_ipv4, dotted);
+                    udpfwd_logf(mgr, YGG_UDP_FORWARD_LOG_DEBUG,
+                                "Creating new session for %s:%u", dotted,
+                                (unsigned)flow->client_port);
                 }
                 flow->last_used_ms = now_ms;
-                (void)send_ygg(mgr, flow->ygg_port, flow->ygg_addr,
-                               entry->spec.ygg_port, scratch,
-                               (size_t)received);
+                if (!send_ygg(mgr, flow->ygg_port, flow->ygg_addr,
+                              entry->spec.ygg_port, scratch,
+                              (size_t)received)) {
+                    /* Go deletes the session when its gonet write fails
+                     * (that write effectively never fails there, so its
+                     * Debugf line is unreachable; mirror the delete). */
+                    memset(flow, 0, sizeof *flow);
+                    flow->host = FWD_INVALID_SOCKET;
+                }
             }
         }
     }
@@ -312,11 +433,12 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
                     (void)send_ygg(mgr, entry->spec.ygg_port, flow->ygg_addr,
                                    flow->ygg_port, scratch, (size_t)received);
             } else if (received < 0 && !socket_would_block(socket_last_error())) {
-                /* Free the flow entirely: keeping it with an invalid socket
-                 * would blackhole the client's datagrams until the idle GC. */
-                socket_close(flow->host);
-                memset(flow, 0, sizeof *flow);
-                flow->host = FWD_INVALID_SOCKET;
+                /* Go's ReverseProxyUDP goroutine exits on the first read
+                 * error (e.g. ICMP port-unreachable) but the session
+                 * stays until the driver write fails; mark poisoned and
+                 * let the write path log + delete (cycle 10). */
+                flow->read_poisoned = 1;
+                flow->read_error = socket_last_error();
             }
         }
     }
@@ -325,6 +447,15 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
     if (mgr->started)
         (void)ygg_event_loop_add_timer(mgr->loop, UDPFWD_POLL_INTERVAL_MS,
                                        tick, mgr, &mgr->timer_id);
+}
+
+void ygg_udp_forward_set_logger(ygg_udp_forward_mgr *mgr,
+                                ygg_udp_forward_log_fn fn, void *context)
+{
+    if (mgr == NULL)
+        return;
+    mgr->log_fn = fn;
+    mgr->log_ctx = context;
 }
 
 ygg_udp_forward_mgr *ygg_udp_forward_create(ygg_event_loop *loop,
@@ -440,31 +571,78 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
             }
         }
         if (flow == NULL) {
+            char peer_text[64];
+            int connect_error = 0;
             flow = flow_alloc(mgr, 1, i, now_ms);
             if (flow == NULL)
                 return 1; /* consumed but dropped: table full */
             memcpy(flow->ygg_addr, packet->source, 16);
             flow->ygg_port = udp->source_port;
+            format_ygg_hostport(flow->ygg_addr, flow->ygg_port, peer_text,
+                                sizeof peer_text);
+            udpfwd_logf(mgr, YGG_UDP_FORWARD_LOG_DEBUG,
+                        "Creating new session for %s", peer_text);
             flow->host = udp_socket_connect(entry->spec.host_ipv4_host_order,
-                                            entry->spec.host_port);
+                                            entry->spec.host_port,
+                                            &connect_error);
             if (flow->host == FWD_INVALID_SOCKET) {
+                log_udp_connect_failure(mgr, &entry->spec, connect_error);
                 flow->used = 0;
                 return 1;
             }
         }
         flow->last_used_ms = now_ms;
         if (flow->host == FWD_INVALID_SOCKET) {
+            int connect_error = 0;
             flow->host = udp_socket_connect(entry->spec.host_ipv4_host_order,
-                                            entry->spec.host_port);
+                                            entry->spec.host_port,
+                                            &connect_error);
             if (flow->host == FWD_INVALID_SOCKET) {
+                log_udp_connect_failure(mgr, &entry->spec, connect_error);
                 memset(flow, 0, sizeof *flow);
                 flow->host = FWD_INVALID_SOCKET;
                 return 1;
             }
         }
-        if (udp->payload_length > 0)
-            (void)send(flow->host, (const char *)udp->payload,
-                       (int)udp->payload_length, 0);
+        int send_error = 0;
+        if (udp->payload_length > 0) {
+            if (flow->read_poisoned)
+                send_error = flow->read_error;
+            else if (send(flow->host, (const char *)udp->payload,
+                          (int)udp->payload_length, 0) < 0)
+                send_error = socket_last_error();
+        }
+        if (send_error != 0) {
+            /* Mirror the Go driver: debug-log, close the session, drop
+             * the datagram (the next one creates a fresh session). */
+            int error = send_error;
+            struct sockaddr_in local_address;
+            socklen_t local_length = (socklen_t)sizeof local_address;
+            char local_text[24];
+            char dotted[16];
+            char mapped[24];
+            (void)snprintf(local_text, sizeof local_text, "127.0.0.1:0");
+            if (getsockname(flow->host,
+                            (struct sockaddr *)&local_address,
+                            &local_length) == 0) {
+                format_ipv4_host_order(ntohl(local_address.sin_addr.s_addr),
+                                       dotted);
+                (void)snprintf(local_text, sizeof local_text, "%s:%u",
+                               dotted,
+                               (unsigned)ntohs(local_address.sin_port));
+            }
+            format_ipv4_host_order(entry->spec.host_ipv4_host_order,
+                                   dotted);
+            (void)snprintf(mapped, sizeof mapped, "%s:%u", dotted,
+                           (unsigned)entry->spec.host_port);
+            udpfwd_logf(mgr, YGG_UDP_FORWARD_LOG_DEBUG,
+                        "Cannot write from yggdrasil to udp listener: "
+                        "\"write udp %s->%s: write: %s\"",
+                        local_text, mapped, go_errno_text(error));
+            socket_close(flow->host);
+            memset(flow, 0, sizeof *flow);
+            flow->host = FWD_INVALID_SOCKET;
+        }
         return 1;
     }
 
