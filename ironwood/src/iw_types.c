@@ -26,9 +26,10 @@ const char *iw_error_str(iw_error e)
     default:                        break;
     }
     /* Go stringer fallback: "Error(<n>)" (sprintf: snprintf is missing from
-     * the XP-era msvcrt.dll exports; the output is bounded by construction). */
+     * the XP-era msvcrt.dll exports; the output is bounded by construction).
+     * IW-12: thread-local buffer (Go returns a fresh string). */
     {
-        static char buf[32];
+        static _Thread_local char buf[32];
         sprintf(buf, "Error(%u)", (unsigned)e);
         return buf;
     }

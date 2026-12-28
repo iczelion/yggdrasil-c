@@ -103,6 +103,7 @@ static int signed_read(iw_signed_packetconn *spc, uint8_t *buf, size_t len,
     uint8_t *scratch = (uint8_t *)malloc(len != 0 ? len : 1);
     uint8_t *verify_buf = NULL;
     size_t verify_cap = 0;
+    uint64_t start_ms = iw_now_ms();
     int result = IW_ERR_UNDEFINED;
     if (scratch == NULL)
         return IW_ERR_UNDEFINED;
@@ -116,11 +117,24 @@ static int signed_read(iw_signed_packetconn *spc, uint8_t *buf, size_t len,
         }
         size_t msg_len, need;
         iw_signature sig;
-        int n = use_timeout ? iw_packetconn_read_from_ex(spc->pc, scratch,
-                                                         len, &from,
-                                                         timeout_ms)
-                            : iw_packetconn_read_from(spc->pc, scratch,
-                                                      len, &from);
+        uint64_t budget_ms = timeout_ms;
+        int n;
+        /* IW-11: timeout_ms is the total budget across bad-packet
+         * retries, not per-attempt (Go: the underlying conn deadline
+         * governs the whole ReadFrom). */
+        if (use_timeout && timeout_ms != 0) {
+            uint64_t elapsed = iw_now_ms() - start_ms;
+            if (elapsed >= timeout_ms) {
+                result = -IW_ERR_TIMEOUT;
+                break;
+            }
+            budget_ms = timeout_ms - elapsed;
+        }
+        n = use_timeout ? iw_packetconn_read_from_ex(spc->pc, scratch,
+                                                     len, &from,
+                                                     budget_ms)
+                        : iw_packetconn_read_from(spc->pc, scratch,
+                                                  len, &from);
         if (n < 0) {
             result = n; /* Go: propagate the underlying error */
             break;

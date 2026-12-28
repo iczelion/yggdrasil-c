@@ -452,6 +452,40 @@ static void test_deadlines_and_privatekey(void)
     iw_packetconn_free(pc);
 }
 
+
+/* IW-14: absurd peerMaxMessageSize wraps identically (Go uint64
+ * subtraction in PacketConn.MTU); the formula must not crash and
+ * must agree with the default-mtu overhead. */
+static void test_peer_max_wrap(void)
+{
+    iw_crypto k;
+    iw_config cfg;
+    iw_packetconn *pc_default, *pc_tiny;
+    uint64_t overhead, tiny_mtu;
+
+    CHECK(iw_crypto_from_seed(&k,
+          (const uint8_t *)"fedcba9876543210fedcba9876543210") == 0);
+    pc_default = iw_packetconn_create(k.privateKey.b);
+    CHECK(pc_default != NULL);
+    iw_config_defaults(&cfg);
+    cfg.peer_max_message_size = 10; /* below any possible overhead */
+    pc_tiny = iw_packetconn_create_with_config(k.privateKey.b, &cfg);
+    CHECK(pc_default != NULL && pc_tiny != NULL);
+    if (pc_default == NULL || pc_tiny == NULL)
+        return;
+    /* default peer_max is 1MiB (config defaults): overhead recovered
+     * from the default conn's MTU, then the tiny conn must wrap to
+     * exactly 10 - overhead in uint64 arithmetic, like Go. */
+    overhead = (uint64_t)(1024 * 1024) - iw_packetconn_mtu(pc_default);
+    tiny_mtu = iw_packetconn_mtu(pc_tiny);
+    CHECK(overhead > 10);
+    CHECK(tiny_mtu == (uint64_t)10 - overhead);
+    iw_packetconn_close(pc_default);
+    iw_packetconn_free(pc_default);
+    iw_packetconn_close(pc_tiny);
+    iw_packetconn_free(pc_tiny);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -460,6 +494,7 @@ int main(void)
     test_random_tree_network();
     test_tcp_two_nodes();
     test_deadlines_and_privatekey();
+    test_peer_max_wrap();
 
     printf("core_checks=%d core_fails=%d\n", g_checks, g_fails);
     if (g_fails == 0)
