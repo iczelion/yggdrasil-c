@@ -83,6 +83,9 @@ typedef struct peer_endpoint {
     char ws_host[256];
     char ws_origins[16][256];   /* ?origin= listener patterns */
     size_t ws_origin_count;
+    /* Go links.listen(local=true) via ListenLocal (multicast only):
+     * inbound handshakes skip the AllowedPublicKeys check (F-05). */
+    int is_local;
 } peer_endpoint;
 
 typedef struct node_listener {
@@ -3104,7 +3107,8 @@ static int complete_peer_handshake(ygg_node *owner, iw_conn *connection,
         }
         return 2; /* 0.5.16: distinct code for ErrLinkToSelf */
     }
-    if (inbound && !inbound_key_allowed(owner, &remote.public_key)) {
+    if (inbound && !endpoint->is_local &&
+        !inbound_key_allowed(owner, &remote.public_key)) {
         char hostport[80];
         iw_pubkey_to_addr(&remote.public_key, &key_address);
         iw_addr_hex(&key_address, key_hex);
@@ -5625,6 +5629,8 @@ int ygg_node_accept_conn(ygg_node *node, struct iw_conn *connection,
         return 0;
     }
     memset(&endpoint, 0, sizeof endpoint);
+    /* Sole caller is the multicast accept path (Go ListenLocal). */
+    endpoint.is_local = 1;
     endpoint.priority = priority;
     endpoint.use_tls = use_tls;
     endpoint.scheme = use_tls ? YGG_LINK_TLS : YGG_LINK_TCP;

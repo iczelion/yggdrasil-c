@@ -287,6 +287,7 @@ typedef struct mc_iface_state {
     char name[64];
     char alt_name[64];
     uint8_t link_local[16];
+    uint8_t bound_addr[16];     /* address the listener is bound to */
     int beacon;
     int listen;
     uint16_t config_port;
@@ -662,6 +663,7 @@ static void mc_ensure_listener(ygg_multicast *m, mc_iface_state *state)
                        &state->listener) != 0) {
         return;
     }
+    memcpy(state->bound_addr, state->link_local, 16);
     state->listener_port = iw_tcp_listener_port(state->listener);
     state->accept_stop = 0;
     state->accept_thread = iw_thread_create(mc_accept_worker, state);
@@ -745,6 +747,15 @@ static void mc_rescan(ygg_multicast *m)
         (void)snprintf(state->name, sizeof state->name, "%s", probes[i].name);
         (void)snprintf(state->alt_name, sizeof state->alt_name, "%s",
                        probes[i].alt_name);
+        /* Go _announce: if the interface link-local address changed,
+         * stop the listener bound to the old address (a new one is
+         * created by mc_ensure_listener later in this announce tick). */
+        if (state->listener != NULL &&
+            memcmp(state->bound_addr, probes[i].link_local, 16) != 0) {
+            mc_stop_listener(state);
+            state->interval_ms = 0;
+            state->last_send_ms = 0;
+        }
         memcpy(state->link_local, probes[i].link_local, 16);
         state->beacon = match->beacon;
         state->listen = match->listen;

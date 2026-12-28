@@ -498,7 +498,29 @@ static int parse_multicast_item(const ygg_hjson_value *value, size_t index,
     char into[256];
     uint64_t number;
     memset(out, 0, sizeof *out);
-    out->regex = duplicate_text("");
+    /* Go ReadFrom unmarshals the file on top of GenerateConfig() and
+     * encoding/json reuses pre-populated slice elements, so fields
+     * absent from entry i inherit the generated default entry i
+     * (zero values beyond the default count). Mirror that here:
+     * assign_* helpers below only overwrite fields that are present. */
+#if defined(__APPLE__)
+    {
+        static const char *const darwin_regexes[] = {"en.*", "bridge.*", "awdl0"};
+        if (index < 3) {
+            out->regex = duplicate_text(darwin_regexes[index]);
+            out->beacon = index < 2 ? 1 : 0;
+            out->listen = index < 2 ? 1 : 0;
+        }
+    }
+#else
+    if (index == 0) {
+        out->regex = duplicate_text(".*");
+        out->beacon = 1;
+        out->listen = 1;
+    }
+#endif
+    if (out->regex == NULL)
+        out->regex = duplicate_text("");
     out->password = duplicate_text("");
     if (out->regex == NULL || out->password == NULL) {
         error_set(error, "MulticastInterfaces", "out of memory");
