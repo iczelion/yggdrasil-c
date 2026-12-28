@@ -14,6 +14,7 @@
 #include "yggdrasil/quic.h"
 #include "yggdrasil/udp_link.h"
 #include "yggdrasil/json.h"
+#include "yggdrasil/goquote.h"
 #include "yggdrasil/session_crypto.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_debug.h"
@@ -855,6 +856,80 @@ static int endpoint_connect(const peer_endpoint *endpoint,
     return endpoint_connect_bound(endpoint, stop_flag, NULL, out, NULL, 0);
 }
 
+
+/* Go link_tcp getControl: bind the socket to the source interface
+ * (SO_BINDTODEVICE on Linux; IP_BOUND_IF/IPV6_BOUND_IF on Darwin) so
+ * traffic egresses the right interface on multi-homed hosts. Runs
+ * after the interface existence/source-address checks, mirroring
+ * Go's dialerFor precedence. Returns 0 ok, -1 with Go error text. */
+static int endpoint_bind_to_device(int fd, const char *sintf, int family,
+                                   char *err, size_t errcap)
+{
+#if defined(__linux__)
+#if !defined(SO_BINDTODEVICE)
+#define SO_BINDTODEVICE 25
+#endif
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, sintf,
+                   (socklen_t)strlen(sintf) + 1) != 0) {
+        char eb[128], q[300];
+        go_errno_text(errno, eb, sizeof eb);
+        ygg_go_quote_into(q, sizeof q, sintf);
+        if (err != NULL && errcap != 0)
+            snprintf(err, errcap, "bind to source interface %s: %s", q, eb);
+        return -1;
+    }
+    return 0;
+#elif defined(__APPLE__)
+    {
+        unsigned int ifindex = if_nametoindex(sintf);
+        int level, option;
+        if (ifindex == 0) {
+            char q[300];
+            ygg_go_quote_into(q, sizeof q, sintf);
+            if (err != NULL && errcap != 0)
+                snprintf(err, errcap,
+                         "look up source interface %s: route ip+net: no such host", q);
+            return -1;
+        }
+#if defined(IP_BOUND_IF) && defined(IPV6_BOUND_IF)
+        if (family == 6) { level = IPPROTO_IPV6; option = IPV6_BOUND_IF; }
+        else { level = IPPROTO_IP; option = IP_BOUND_IF; }
+        if (setsockopt(fd, level, option, &ifindex, (socklen_t)sizeof ifindex) != 0) {
+            char eb[128], q[300];
+            go_errno_text(errno, eb, sizeof eb);
+            ygg_go_quote_into(q, sizeof q, sintf);
+            if (err != NULL && errcap != 0)
+                snprintf(err, errcap, "bind to source interface %s: %s", q, eb);
+            return -1;
+        }
+#endif
+        return 0;
+    }
+#else
+    (void)fd; (void)sintf; (void)family; (void)err; (void)errcap;
+    return 0;
+#endif
+}
+
+
+/* Format a connect() failure: Go's OpError includes the bound local
+ * address when a source address was selected ("dial tcp L->R: ...");
+ * the caller-side wrap recognises the full form and keeps it. */
+static void endpoint_format_connect_error(char *err, size_t errcap,
+                                          const char *srcdisp,
+                                          const peer_endpoint *endpoint,
+                                          const char *eb)
+{
+    if (srcdisp != NULL && srcdisp[0] != '\0') {
+        char dst[80];
+        link_format_hostport(endpoint, dst, sizeof dst);
+        snprintf(err, errcap, "dial tcp %s->%s: connect: %s",
+                 srcdisp, dst, eb);
+    } else {
+        snprintf(err, errcap, "connect: %s", eb);
+    }
+}
+
 static int endpoint_connect_bound(const peer_endpoint *endpoint,
                                   const volatile sig_atomic_t *stop_flag,
                                   const char *sintf, iw_conn **out,
@@ -864,7 +939,9 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
     socklen_t slen;
     uint64_t start_ms;
     int fd, rc;
+    char srcdisp[320];
 
+    srcdisp[0] = '\0';
     if (err != NULL && errcap != 0)
         err[0] = '\0';
     /* Go-style missing-port dial error (live-probed contract). */
@@ -931,6 +1008,11 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
             endpoint_socket_close(fd);
             return -1;
         }
+        if (endpoint_bind_to_device(fd, sintf, endpoint->family, err,
+                                    errcap) != 0) {
+            endpoint_socket_close(fd);
+            return -1;
+        }
         if (endpoint->family == 6) {
             struct sockaddr_in6 b6;
             memset(&b6, 0, sizeof b6);
@@ -958,6 +1040,18 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
                 return -1;
             }
         }
+        /* Go OpError text includes the bound local address. */
+        if (endpoint->family == 6) {
+            char ip[64];
+            ygg_addr_format(src16, ip);
+            if (src_scope != 0)
+                snprintf(srcdisp, sizeof srcdisp, "[%s%%%s]:0", ip, sintf);
+            else
+                snprintf(srcdisp, sizeof srcdisp, "[%s]:0", ip);
+        } else {
+            snprintf(srcdisp, sizeof srcdisp, "%u.%u.%u.%u:0",
+                     src16[12], src16[13], src16[14], src16[15]);
+        }
     }
     if (endpoint_socket_nonblock(fd, 1) != 0) {
         endpoint_socket_close(fd);
@@ -972,7 +1066,8 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
             if (err != NULL && err[0] == '\0') {
                 char eb[128];
                 go_errno_text(wserr, eb, sizeof eb);
-                snprintf(err, errcap, "connect: %s", eb);
+                endpoint_format_connect_error(err, errcap, srcdisp,
+                                              endpoint, eb);
             }
             endpoint_socket_close(fd);
             return -1;
@@ -982,7 +1077,8 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
             if (err != NULL && err[0] == '\0') {
                 char eb[128];
                 go_errno_text(errno, eb, sizeof eb);
-                snprintf(err, errcap, "connect: %s", eb);
+                endpoint_format_connect_error(err, errcap, srcdisp,
+                                              endpoint, eb);
             }
             endpoint_socket_close(fd);
             return -1;
@@ -1013,7 +1109,8 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
                     if (err != NULL && err[0] == '\0') {
                         char eb[128];
                         go_errno_text(so_error, eb, sizeof eb);
-                        snprintf(err, errcap, "connect: %s", eb);
+                        endpoint_format_connect_error(err, errcap, srcdisp,
+                                                      endpoint, eb);
                     }
                     endpoint_socket_close(fd);
                     return -1;
@@ -4124,7 +4221,10 @@ static int link_dial_once_single(ygg_node *owner,
             snprintf(reason_low, sizeof reason_low, "%s", reason);
             if (reason_low[0] >= 'A' && reason_low[0] <= 'Z')
                 reason_low[0] = (char)(reason_low[0] - 'A' + 'a');
-            if (endpoint->port == 0) {
+            if (strncmp(reason_low, "dial tcp ", 9) == 0) {
+                /* Bound-source dial already in full Go OpError form. */
+                snprintf(err_out, errcap, "%s", reason_low);
+            } else if (endpoint->port == 0) {
                 /* Go findSuitableIP SplitHostPort error, bare. */
                 snprintf(err_out, errcap, "%s", reason_low);
             } else {
