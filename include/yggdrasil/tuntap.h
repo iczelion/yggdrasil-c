@@ -51,11 +51,15 @@ int ygg_tuntap_mac(const ygg_tuntap *t, uint8_t mac_out[6]);
 uint16_t ygg_tuntap_mtu(const ygg_tuntap *t);
 const char *ygg_tuntap_os_name(const ygg_tuntap *t);
 
-/* Configure the yggdrasil IPv6 address (prefix 64) on the adapter and add the
- * 200::/7 route plus the node's 300::/64 subnet route via it. Best-effort
- * netsh calls; 0 when the address itself was added successfully. */
+/* Configure the yggdrasil IPv6 address on the adapter and add the
+ * 200::/7 route plus the node's 300::/64 subnet route via it. The Linux
+ * backend mirrors Go's tun_linux.setupAddress (netlink AddrAdd addr/7,
+ * LinkSetMTU, LinkSetUp); on failure errbuf receives the Go-style staged
+ * message (e.g. "failed to add address to link: operation not permitted")
+ * and may be left empty by backends without detail. 0 on success. */
 int ygg_tuntap_configure(ygg_tuntap *t, const uint8_t address[16],
-                         const uint8_t subnet[8]);
+                         const uint8_t subnet[8], char *errbuf,
+                         size_t errcap);
 /* Remove the address and the 200::/7 route again (best effort). */
 void ygg_tuntap_deconfigure(ygg_tuntap *t, const uint8_t address[16]);
 

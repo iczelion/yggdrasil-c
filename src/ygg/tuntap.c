@@ -951,9 +951,12 @@ const char *ygg_tuntap_os_name(const ygg_tuntap *t)
 }
 
 int ygg_tuntap_configure(ygg_tuntap *t, const uint8_t address[16],
-                         const uint8_t subnet[8])
+                         const uint8_t subnet[8], char *errbuf,
+                         size_t errcap)
 {
     char text[46];
+    (void)errbuf;
+    (void)errcap;
     char command[320];
     uint8_t subnet_address[16];
     int rc;
@@ -1029,10 +1032,9 @@ void ygg_tuntap_deconfigure(ygg_tuntap *t, const uint8_t address[16])
  * mirroring the TAP-Windows semantics above (the node core pumps Ethernet
  * frames through this layer on every platform). TUNSETIFF creates the
  * device and closing the descriptor removes it again, so open and create
- * are the same operation here. Address and route configuration is left to
- * the caller: under OpenWrt netifd owns the interface addressing (the proto
- * handler registers the address/prefix), and standalone users configure the
- * address themselves; ygg_tuntap_configure only brings the link up. */
+ * are the same operation here. Address configuration happens in
+ * ygg_tuntap_configure via netlink (Go tun_linux.setupAddress parity:
+ * AddrAdd addr/7, LinkSetMTU, LinkSetUp). */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1053,6 +1055,186 @@ void ygg_tuntap_deconfigure(ygg_tuntap *t, const uint8_t address[16])
 #ifndef IFF_NO_PI
 #define IFF_NO_PI 0x1000
 #endif
+
+/* ---- netlink helpers (Linux address setup, Go setupAddress parity) ---- */
+#include <sys/types.h>
+#include <sys/time.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/if_link.h>
+
+static int nl_send_request(int fd, const struct nlmsghdr *nlh, size_t len)
+{
+    struct sockaddr_nl sa;
+    struct iovec iov;
+    memset(&sa, 0, sizeof sa);
+    sa.nl_family = AF_NETLINK;
+    {
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    }
+    iov.iov_base = (void *)nlh;
+    iov.iov_len = len;
+    return sendmsg(fd, &(struct msghdr){
+                           .msg_name = &sa, .msg_namelen = sizeof sa,
+                           .msg_iov = &iov, .msg_iovlen = 1},
+                   0) < 0
+               ? -1
+               : 0;
+}
+
+static int nl_recv_ack(int fd, unsigned seq)
+{
+    char buf[8192];
+    for (;;) {
+        struct sockaddr_nl sa;
+        struct iovec iov;
+        struct msghdr msg;
+        ssize_t n;
+        memset(&sa, 0, sizeof sa);
+        memset(&msg, 0, sizeof msg);
+        iov.iov_base = buf;
+        iov.iov_len = sizeof buf;
+        msg.msg_name = &sa;
+        msg.msg_namelen = sizeof sa;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        n = recvmsg(fd, &msg, 0);
+        if (n < 0)
+            return -1;
+        for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
+             NLMSG_OK(nlh, (size_t)n); nlh = NLMSG_NEXT(nlh, n)) {
+            if (nlh->nlmsg_seq != seq)
+                continue;
+            if (nlh->nlmsg_type == NLMSG_ERROR) {
+                struct nlerrmsg {
+                    int error;
+                    struct nlmsghdr msg;
+                } *errmsg =
+                    (struct nlerrmsg *)NLMSG_DATA(nlh);
+                return errmsg->error == 0 ? 0 : -errmsg->error;
+            }
+            if (nlh->nlmsg_type == NLMSG_DONE)
+                return 0;
+        }
+    }
+}
+
+static int nl_request(unsigned type, unsigned flags, const void *data,
+                      size_t data_len, unsigned seq)
+{
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    char buf[1024];
+    struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
+    int rc;
+    if (fd < 0)
+        return -1;
+    if (sizeof buf < NLMSG_SPACE(data_len)) {
+        close(fd);
+        return -1;
+    }
+    memset(buf, 0, sizeof buf);
+    nlh->nlmsg_len = NLMSG_LENGTH(data_len);
+    nlh->nlmsg_type = type;
+    nlh->nlmsg_flags = flags;
+    nlh->nlmsg_seq = seq;
+    memcpy(NLMSG_DATA(nlh), data, data_len);
+    rc = nl_send_request(fd, nlh, nlh->nlmsg_len);
+    if (rc == 0)
+        rc = nl_recv_ack(fd, seq);
+    if (rc < 0)
+        rc = errno != 0 ? errno : EIO;
+    close(fd);
+    return rc;
+}
+
+static int nl_addr_add(unsigned ifindex, const uint8_t address[16])
+{
+    struct ifaddrmsg ifa;
+    char buf[512];
+    struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
+    struct rtattr *attr;
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    int rc;
+    if (fd < 0)
+        return -1;
+    memset(buf, 0, sizeof buf);
+    nlh->nlmsg_len = NLMSG_LENGTH(sizeof ifa);
+    nlh->nlmsg_type = RTM_NEWADDR;
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL |
+                       NLM_F_ACK;
+    nlh->nlmsg_seq = 1;
+    memset(&ifa, 0, sizeof ifa);
+    ifa.ifa_family = AF_INET6;
+    ifa.ifa_prefixlen = 7; /* Go: 8*len(GetPrefix())-1 = 8*1-1 */
+    ifa.ifa_index = ifindex;
+    memcpy(NLMSG_DATA(nlh), &ifa, sizeof ifa);
+    /* Go addrHandle sends IFA_LOCAL and IFA_ADDRESS (same IPv6 address,
+     * no peer) — mirror that. */
+    attr = (struct rtattr *)IFA_RTA(NLMSG_DATA(nlh));
+    attr->rta_type = IFA_LOCAL;
+    attr->rta_len = RTA_LENGTH(16);
+    memcpy(RTA_DATA(attr), address, 16);
+    attr = (struct rtattr *)((uint8_t *)attr + RTA_ALIGN(attr->rta_len));
+    attr->rta_type = IFA_ADDRESS;
+    attr->rta_len = RTA_LENGTH(16);
+    memcpy(RTA_DATA(attr), address, 16);
+    nlh->nlmsg_len = (size_t)((uint8_t *)attr - (uint8_t *)buf) + attr->rta_len;
+    rc = nl_send_request(fd, nlh, nlh->nlmsg_len);
+    if (rc == 0)
+        rc = nl_recv_ack(fd, nlh->nlmsg_seq);
+    if (rc < 0)
+        rc = errno != 0 ? errno : EIO;
+    close(fd);
+    return rc;
+}
+
+static int nl_link_set_mtu(unsigned ifindex, uint32_t mtu)
+{
+    struct ifinfomsg ifi;
+    char buf[256];
+    struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
+    struct rtattr *attr;
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    int rc;
+    if (fd < 0)
+        return -1;
+    memset(buf, 0, sizeof buf);
+    nlh->nlmsg_len = NLMSG_LENGTH(sizeof ifi);
+    nlh->nlmsg_type = RTM_SETLINK; /* Go LinkSetMTU uses RTM_SETLINK */
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    nlh->nlmsg_seq = 2;
+    memset(&ifi, 0, sizeof ifi);
+    ifi.ifi_family = AF_UNSPEC;
+    ifi.ifi_index = ifindex;
+    memcpy(NLMSG_DATA(nlh), &ifi, sizeof ifi);
+    attr = (struct rtattr *)IFLA_RTA(NLMSG_DATA(nlh));
+    attr->rta_type = IFLA_MTU;
+    attr->rta_len = RTA_LENGTH(sizeof(uint32_t));
+    memcpy(RTA_DATA(attr), &mtu, sizeof mtu);
+    nlh->nlmsg_len = (size_t)((uint8_t *)attr - (uint8_t *)buf) + attr->rta_len;
+    rc = nl_send_request(fd, nlh, nlh->nlmsg_len);
+    if (rc == 0)
+        rc = nl_recv_ack(fd, nlh->nlmsg_seq);
+    if (rc < 0)
+        rc = errno != 0 ? errno : EIO;
+    close(fd);
+    return rc;
+}
+
+static int nl_link_set_up(unsigned ifindex)
+{
+    struct ifinfomsg ifi;
+    memset(&ifi, 0, sizeof ifi);
+    ifi.ifi_family = AF_UNSPEC;
+    ifi.ifi_index = ifindex;
+    ifi.ifi_flags = IFF_UP;
+    ifi.ifi_change = IFF_UP;
+    return nl_request(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, &ifi,
+                      sizeof ifi, 3);
+}
 
 struct ygg_tuntap {
     int fd;
@@ -1244,29 +1426,65 @@ const char *ygg_tuntap_os_name(const ygg_tuntap *t)
     return t == NULL ? "" : t->os_name;
 }
 
+static void nl_cfg_error(char *errbuf, size_t errcap, const char *stage,
+                         int e)
+{
+    if (errbuf != NULL && errcap > 0) {
+        size_t off;
+        snprintf(errbuf, errcap, "%s: %s", stage,
+                 e != 0 ? strerror(e) : "unknown error");
+        /* Go syscall.Errno texts are lowercase ("operation not
+         * permitted"); glibc strerror capitalises the first letter. */
+        off = strlen(stage) + 2;
+        if (off < errcap && errbuf[off] >= 'A' && errbuf[off] <= 'Z')
+            errbuf[off] = (char)tolower((unsigned char)errbuf[off]);
+    }
+}
+
 int ygg_tuntap_configure(ygg_tuntap *t, const uint8_t address[16],
-                         const uint8_t subnet[8])
+                         const uint8_t subnet[8], char *errbuf,
+                         size_t errcap)
 {
     struct ifreq ifr;
+    unsigned ifindex;
     int sock;
+    int rc;
 
-    (void)address;
     (void)subnet;
-    if (t == NULL || t->closed || t->fd < 0)
+    if (t == NULL || t->closed || t->fd < 0 || address == NULL)
         return -1;
-    /* The IPv6 address and routes are owned by the caller (e.g. OpenWrt
-     * netifd via the proto handler); only bring the link up here. */
+    /* Go setupAddress parity (vishvananda/netlink): LinkByName, then
+     * AddrAdd the node's addr/7, LinkSetMTU, LinkSetUp — in that order,
+     * with each stage's error wrapped Go-style. The socket() below is
+     * only the ifindex lookup (LinkByName equivalent). */
     sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0)
+    if (sock < 0) {
+        nl_cfg_error(errbuf, errcap, "failed to find link by name", errno);
         return -1;
+    }
     memset(&ifr, 0, sizeof ifr);
     snprintf(ifr.ifr_name, IFNAMSIZ, "%s", t->os_name);
-    if (ioctl(sock, SIOCGIFFLAGS, &ifr) < 0) {
+    if (ioctl(sock, SIOCGIFINDEX, &ifr) < 0) {
+        nl_cfg_error(errbuf, errcap, "failed to find link by name", errno);
         close(sock);
         return -1;
     }
-    ifr.ifr_flags |= IFF_UP;
-    if (ioctl(sock, SIOCSIFFLAGS, &ifr) < 0) {
+    ifindex = (unsigned)ifr.ifr_ifindex;
+    rc = nl_addr_add(ifindex, address);
+    if (rc != 0) {
+        nl_cfg_error(errbuf, errcap, "failed to add address to link", rc);
+        close(sock);
+        return -1;
+    }
+    rc = nl_link_set_mtu(ifindex, t->mtu);
+    if (rc != 0) {
+        nl_cfg_error(errbuf, errcap, "failed to set link MTU", rc);
+        close(sock);
+        return -1;
+    }
+    rc = nl_link_set_up(ifindex);
+    if (rc != 0) {
+        nl_cfg_error(errbuf, errcap, "failed to bring link up", rc);
         close(sock);
         return -1;
     }
@@ -1323,9 +1541,10 @@ int ygg_tuntap_mac(const ygg_tuntap *t, uint8_t mac_out[6])
 uint16_t ygg_tuntap_mtu(const ygg_tuntap *t) { (void)t; return 0; }
 const char *ygg_tuntap_os_name(const ygg_tuntap *t) { (void)t; return ""; }
 int ygg_tuntap_configure(ygg_tuntap *t, const uint8_t address[16],
-                         const uint8_t subnet[8])
+                         const uint8_t subnet[8], char *errbuf,
+                         size_t errcap)
 {
-    (void)t; (void)address; (void)subnet;
+    (void)t; (void)address; (void)subnet; (void)errbuf; (void)errcap;
     return -1;
 }
 void ygg_tuntap_deconfigure(ygg_tuntap *t, const uint8_t address[16])

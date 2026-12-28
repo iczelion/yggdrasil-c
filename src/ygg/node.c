@@ -2793,6 +2793,8 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
     const char *backend_env;
     char detail[192];
     detail[0] = '\0';
+    int tun_fail_raw = 0; /* detail already carries the full Go message
+                             * (no "failed to create TUN:" prefix) */
 
     if (node == NULL || node->config == NULL ||
         node->config->if_name == NULL)
@@ -2898,14 +2900,27 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
         node->tun = NULL;
         goto tun_fail;
     }
-    if (ygg_tuntap_configure(node->tun, node->address, node->subnet) != 0) {
-        snprintf(detail, sizeof detail,
-                 "could not configure the IPv6 address");
-        ygg_netif_destroy(node->tun_netif);
-        node->tun_netif = NULL;
-        ygg_tuntap_close(node->tun);
-        node->tun = NULL;
-        goto tun_fail;
+    {
+        char cfgerr[192];
+        cfgerr[0] = '\0';
+        if (ygg_tuntap_configure(node->tun, node->address, node->subnet,
+                                 cfgerr, sizeof cfgerr) != 0) {
+            if (cfgerr[0] != '\0') {
+                /* Go setupAddress errors surface unwrapped (only
+                 * CreateTUN failures get the "failed to create TUN:"
+                 * prefix in tun_linux.setup). */
+                snprintf(detail, sizeof detail, "%s", cfgerr);
+                tun_fail_raw = 1;
+            } else {
+                snprintf(detail, sizeof detail,
+                         "could not configure the IPv6 address");
+            }
+            ygg_netif_destroy(node->tun_netif);
+            node->tun_netif = NULL;
+            ygg_tuntap_close(node->tun);
+            node->tun = NULL;
+            goto tun_fail;
+        }
     }
     node->tun_configured = 1;
     /* Virtual gateway MAC: locally administered, distinct from the adapter
@@ -2921,9 +2936,13 @@ static int node_tun_start(ygg_node *node, char *err, size_t errcap)
     node_tun_mtu_warn(node);
     return 0;
 tun_fail:
-    if (err != NULL && errcap > 0)
-        snprintf(err, errcap, "failed to create TUN: %s",
-                 detail[0] != '\0' ? detail : "unknown error");
+    if (err != NULL && errcap > 0) {
+        if (tun_fail_raw && detail[0] != '\0')
+            snprintf(err, errcap, "%s", detail);
+        else
+            snprintf(err, errcap, "failed to create TUN: %s",
+                     detail[0] != '\0' ? detail : "unknown error");
+    }
     return -1;
 }
 

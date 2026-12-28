@@ -55,6 +55,16 @@ int main(void)
                                    &written) != 0,
           "empty payload rejected");
 
+    {
+        uint8_t addr[16] = {0};
+        char err[64];
+        err[0] = '\0';
+        CHECK(ygg_tuntap_configure(NULL, addr, NULL, err, sizeof err) != 0,
+              "configure with null tuntap rejected");
+        CHECK(ygg_tuntap_configure(NULL, NULL, NULL, NULL, 0) != 0,
+              "configure null args rejected");
+    }
+
     printf("tuntap_checks=%d tuntap_fails=%d\n", checks, fails);
     return fails == 0 ? 0 : 1;
 }
