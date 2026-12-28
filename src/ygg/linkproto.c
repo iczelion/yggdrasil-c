@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -1165,48 +1166,560 @@ int ygg_ws_conn_fail_kind(iw_conn *c, int *errno_out)
 struct ygg_ws_listener {
     int fd;                  /* our own listening socket */
     uint16_t port;
-    char origins[4][128];
+    char origins[16][256];
     size_t origin_count;
     int closed;
 };
 
-/* Check the Origin header against the configured patterns. Absent
- * Origin headers (non-browser peers) are always accepted, like Go's
- * coder/websocket default. */
-static int ws_origin_ok(const ygg_ws_listener *l, const char *origin,
-                        const char *host_header)
+/* ---- Go path.Match port (coder/websocket origin patterns) ---- */
+static int ws_utf8_decode(const char *s, size_t len, uint32_t *r_out)
+{
+    uint8_t c = (uint8_t)s[0];
+    uint32_t r;
+    size_t n;
+    if (len == 0) { *r_out = 0xFFFDu; return 0; }
+    if (c < 0x80u) { *r_out = c; return 1; }
+    if (c >= 0xC2u && c <= 0xDFu) { n = 2; r = c & 0x1Fu; }
+    else if (c >= 0xE0u && c <= 0xEFu) { n = 3; r = c & 0x0Fu; }
+    else if (c >= 0xF0u && c <= 0xF4u) { n = 4; r = c & 0x07u; }
+    else { *r_out = 0xFFFDu; return 1; }
+    if (len < n) { *r_out = 0xFFFDu; return 1; }
+    {
+        size_t i;
+        for (i = 1; i < n; i++) {
+            uint8_t cc = (uint8_t)s[i];
+            if ((cc & 0xC0u) != 0x80u) { *r_out = 0xFFFDu; return 1; }
+            r = (r << 6) | (cc & 0x3Fu);
+        }
+    }
+    if ((n == 2 && r < 0x80u) || (n == 3 && r < 0x800u) ||
+        (n == 4 && r < 0x10000u) || r > 0x10FFFFu ||
+        (r >= 0xD800u && r <= 0xDFFFu)) {
+        *r_out = 0xFFFDu;
+        return 1;
+    }
+    *r_out = r;
+    return (int)n;
+}
+/* Go getEsc: 0 ok, -1 bad pattern. */
+static int ws_pm_getesc(const char **chunk_io, uint32_t *r_out)
+{
+    const char *chunk = *chunk_io;
+    uint32_t r;
+    int n;
+    if (chunk[0] == '\0' || chunk[0] == '-' || chunk[0] == ']')
+        return -1;
+    if (chunk[0] == '\\') {
+        chunk++;
+        if (chunk[0] == '\0') return -1;
+    }
+    n = ws_utf8_decode(chunk, strlen(chunk), &r);
+    if (r == 0xFFFDu && n == 1) return -1;
+    chunk += n;
+    if (chunk[0] == '\0') return -1;
+    *chunk_io = chunk;
+    *r_out = r;
+    return 0;
+}
+/* Go matchChunk: 1 ok (*rest_out set), 0 no match, -1 bad pattern. */
+static int ws_pm_chunk(const char *chunk, const char *s, const char **rest_out)
+{
+    int failed = 0;
+    while (chunk[0] != '\0') {
+        if (!failed && s[0] == '\0')
+            failed = 1;
+        switch (chunk[0]) {
+        case '[': {
+            uint32_t r = 0;
+            int have_r = 0, negated = 0, match = 0, nrange = 0;
+            if (!failed) {
+                int n = ws_utf8_decode(s, strlen(s), &r);
+                s += n;
+                have_r = 1;
+            }
+            chunk++;
+            if (chunk[0] == '^') { negated = 1; chunk++; }
+            for (;;) {
+                uint32_t lo, hi;
+                if (chunk[0] == ']' && nrange > 0) { chunk++; break; }
+                if (ws_pm_getesc(&chunk, &lo) < 0) return -1;
+                hi = lo;
+                if (chunk[0] == '-') {
+                    chunk++;
+                    if (ws_pm_getesc(&chunk, &hi) < 0) return -1;
+                }
+                if (have_r && lo <= r && r <= hi) match = 1;
+                nrange++;
+            }
+            if (match == negated) failed = 1;
+            break;
+        }
+        case '?':
+            if (!failed) {
+                if (s[0] == '/') failed = 1;
+                s += ws_utf8_decode(s, strlen(s), &(uint32_t){0});
+            }
+            chunk++;
+            break;
+        case '\\':
+            chunk++;
+            if (chunk[0] == '\0') return -1;
+            /* fall through */
+        default:
+            if (!failed) {
+                if (chunk[0] != s[0]) failed = 1;
+                s++;
+            }
+            chunk++;
+            break;
+        }
+    }
+    if (failed) return 0;
+    *rest_out = s;
+    return 1;
+}
+/* Go scanChunk: splits pattern into (star, chunk, rest). */
+static void ws_pm_scan(const char *pattern, int *star_out,
+                       char *chunk, size_t chunkcap, const char **rest_out)
+{
+    int star = 0, inrange = 0;
+    size_t i = 0, clen;
+    while (pattern[0] == '*') { pattern++; star = 1; }
+    for (i = 0; pattern[i] != '\0'; i++) {
+        switch (pattern[i]) {
+        case '\\': if (pattern[i + 1] != '\0') i++; break;
+        case '[': inrange = 1; break;
+        case ']': inrange = 0; break;
+        case '*': if (!inrange) goto done; break;
+        }
+    }
+done:
+    clen = i < chunkcap - 1 ? i : chunkcap - 1;
+    memcpy(chunk, pattern, clen);
+    chunk[clen] = '\0';
+    *star_out = star;
+    *rest_out = pattern + i;
+}
+/* Go path.Match: 1 match, 0 no match, -1 bad pattern. */
+static int ws_path_match(const char *pattern, const char *name)
+{
+    char chunk[600];
+    const char *pat = pattern, *nm = name;
+    while (pat[0] != '\0') {
+        int star, r;
+        const char *t;
+        ws_pm_scan(pat, &star, chunk, sizeof chunk, &pat);
+        if (star && chunk[0] == '\0')
+            return strchr(nm, '/') == NULL ? 1 : 0;
+        r = ws_pm_chunk(chunk, nm, &t);
+        if (r > 0 && (t[0] == '\0' || pat[0] != '\0')) {
+            nm = t;
+            continue;
+        }
+        if (r < 0) return -1;
+        if (star) {
+            size_t i;
+            int advanced = 0;
+            for (i = 0; nm[i] != '\0' && nm[i] != '/'; i++) {
+                r = ws_pm_chunk(chunk, nm + i + 1, &t);
+                if (r > 0) {
+                    if (pat[0] == '\0' && t[0] != '\0')
+                        continue;
+                    nm = t;
+                    advanced = 1;
+                    break;
+                }
+                if (r < 0) return -1;
+            }
+            if (advanced) continue;
+        }
+        while (pat[0] != '\0') {
+            const char *t2;
+            ws_pm_scan(pat, &star, chunk, sizeof chunk, &pat);
+            if (ws_pm_chunk(chunk, "", &t2) < 0) return -1;
+        }
+        return 0;
+    }
+    return nm[0] == '\0' ? 1 : 0;
+}
+
+/* ---- Go net/url Parse subset for the Origin header ---- */
+static int ws_url_hexv(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int ws_url_should_escape_host(uint8_t c)
+{
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9'))
+        return 0;
+    switch (c) {
+    case '!': case '$': case '&': case '\'': case '(':
+    case ')': case '*': case '+': case ',': case ';':
+    case '=': case ':': case '[': case ']': case '<':
+    case '>': case '"': case '-': case '_': case '.':
+    case '~':
+        return 0;
+    default:
+        return 1;
+    }
+}
+/* Go strconv.Quote of a single byte (for InvalidHostError text). */
+static void ws_quote_byte(char c, char *out, size_t cap)
+{
+    uint8_t u = (uint8_t)c;
+    if (u == '"') snprintf(out, cap, "\"\\\"\"");
+    else if (u == '\\') snprintf(out, cap, "\"\\\\\"");
+    else if (u >= 0x20u && u < 0x7Fu) snprintf(out, cap, "\"%c\"", u);
+    else snprintf(out, cap, "\"\\x%02x\"", u);
+}
+/* Go unescape() for one URL component. mode: 0 host, 1 zone, 2 generic.
+ * Returns 0 ok (decoded into out when out!=NULL), -1 with Go detail in
+ * err (without the parse "<url>": wrapper). */
+static int ws_url_unescape(const char *s, size_t len, int mode,
+                           char *out, size_t outcap,
+                           char *err, size_t errcap)
+{
+    size_t i = 0, o = 0;
+    while (i < len) {
+        uint8_t c = (uint8_t)s[i];
+        if (c == '%') {
+            char esc[4];
+            size_t elen = len - i < 3 ? len - i : 3;
+            int h1, h2, v;
+            memcpy(esc, s + i, elen);
+            esc[elen] = '\0';
+            if (i + 2 >= len || ws_url_hexv(s[i + 1]) < 0 ||
+                ws_url_hexv(s[i + 2]) < 0) {
+                char q[16];
+                ws_go_quote(q, sizeof q, esc, elen);
+                snprintf(err, errcap, "invalid URL escape %s", q);
+                return -1;
+            }
+            h1 = ws_url_hexv(s[i + 1]);
+            h2 = ws_url_hexv(s[i + 2]);
+            v = (h1 << 4) | h2;
+            if (mode == 0 && h1 < 8 && !(s[i + 1] == '2' && s[i + 2] == '5')) {
+                char q[16];
+                ws_go_quote(q, sizeof q, s + i, 3);
+                snprintf(err, errcap, "invalid URL escape %s", q);
+                return -1;
+            }
+            if (mode == 1 && !(s[i + 1] == '2' && s[i + 2] == '5') &&
+                v != ' ' && ws_url_should_escape_host((uint8_t)v)) {
+                char q[16];
+                ws_go_quote(q, sizeof q, s + i, 3);
+                snprintf(err, errcap, "invalid URL escape %s", q);
+                return -1;
+            }
+            if (out != NULL && o + 1 < outcap)
+                out[o++] = (char)v;
+            i += 3;
+            continue;
+        }
+        if ((mode == 0 || mode == 1) && c < 0x80u &&
+            ws_url_should_escape_host(c)) {
+            char qb[8];
+            ws_quote_byte((char)c, qb, sizeof qb);
+            snprintf(err, errcap, "invalid character %s in host name", qb);
+            return -1;
+        }
+        if (out != NULL && o + 1 < outcap)
+            out[o++] = (char)c;
+        i++;
+    }
+    if (out != NULL && o < outcap)
+        out[o] = '\0';
+    return 0;
+}
+static int ws_url_valid_port(const char *s, size_t len)
 {
     size_t i;
-    const char *host;
-    size_t hostlen;
+    if (len == 0) return 1;
+    if (s[0] != ':') return 0;
+    for (i = 1; i < len; i++)
+        if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+/* Go parseHost: returns 0 ok, -1 with detail. */
+static int ws_parse_host(const char *host, size_t len,
+                         char *out, size_t outcap,
+                         char *err, size_t errcap)
+{
+    char tmp[600];
+    size_t tl = len < sizeof tmp - 1 ? len : sizeof tmp - 1;
+    memcpy(tmp, host, tl);
+    tmp[tl] = '\0';
+    if (tl > 0 && tmp[0] == '[') {
+        /* last ']' */
+        long i;
+        for (i = (long)tl - 1; i >= 0; i--)
+            if (tmp[i] == ']') break;
+        if (i < 0) {
+            snprintf(err, errcap, "missing ']' in host");
+            return -1;
+        }
+        if (!ws_url_valid_port(tmp + i + 1, tl - (size_t)i - 1)) {
+            char q[256];
+            ws_go_quote(q, sizeof q, tmp + i + 1, tl - (size_t)i - 1);
+            snprintf(err, errcap, "invalid port %s after host", q);
+            return -1;
+        }
+        {
+            /* zone split at first "%25" before ']' */
+            size_t z;
+            for (z = 0; z + 2 < (size_t)i; z++) {
+                if (memcmp(tmp + z, "%25", 3) == 0) break;
+            }
+            if (z + 2 < (size_t)i) {
+                char p1[600], p2[600], p3[600];
+                if (ws_url_unescape(tmp, z, 0, p1, sizeof p1, err, errcap) < 0)
+                    return -1;
+                if (ws_url_unescape(tmp + z, (size_t)i - z, 1, p2,
+                                    sizeof p2, err, errcap) < 0)
+                    return -1;
+                if (ws_url_unescape(tmp + i, tl - (size_t)i, 0, p3,
+                                    sizeof p3, err, errcap) < 0)
+                    return -1;
+                snprintf(out, outcap, "%s%s%s", p1, p2, p3);
+                return 0;
+            }
+        }
+        return ws_url_unescape(tmp, tl, 0, out, outcap, err, errcap);
+    }
+    {
+        long i;
+        for (i = (long)tl - 1; i >= 0; i--)
+            if (tmp[i] == ':') break;
+        if (i >= 0 && !ws_url_valid_port(tmp + i, tl - (size_t)i)) {
+            char q[256];
+            ws_go_quote(q, sizeof q, tmp + i, tl - (size_t)i);
+            snprintf(err, errcap, "invalid port %s after host", q);
+            return -1;
+        }
+    }
+    return ws_url_unescape(tmp, tl, 0, out, outcap, err, errcap);
+}
+static int ws_url_valid_userinfo(const char *s, size_t len)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        uint8_t c = (uint8_t)s[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9'))
+            continue;
+        switch (c) {
+        case '-': case '.': case '_': case ':': case '~': case '!':
+        case '$': case '&': case '\'': case '(': case ')': case '*':
+        case '+': case ',': case ';': case '=': case '%': case '@':
+            continue;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+/* Go parseAuthority. */
+static int ws_parse_authority(const char *auth, size_t len,
+                              char *host_out, size_t hostcap,
+                              char *err, size_t errcap)
+{
+    long at = -1;
+    size_t i;
+    for (i = 0; i < len; i++)
+        if (auth[i] == '@') at = (long)i;
+    if (at < 0)
+        return ws_parse_host(auth, len, host_out, hostcap, err, errcap);
+    if (ws_parse_host(auth + at + 1, len - (size_t)at - 1,
+                      host_out, hostcap, err, errcap) < 0)
+        return -1;
+    if (!ws_url_valid_userinfo(auth, (size_t)at)) {
+        snprintf(err, errcap, "net/url: invalid userinfo");
+        return -1;
+    }
+    return ws_url_unescape(auth, (size_t)at, 2, NULL, 0, err, errcap);
+}
+/* Go url.Parse (via Parse's fragment split) reduced to scheme+host.
+ * Returns 0 ok, -1 with Go error detail (no wrapper) in err. */
+static int ws_parse_origin(const char *origin,
+                           char *scheme_out, size_t schemecap,
+                           char *host_out, size_t hostcap,
+                           char *err, size_t errcap)
+{
+    char work[1100];
+    const char *hash, *frag;
+    size_t mainlen, i;
+    char scheme[64];
+    const char *rest;
+    size_t restlen;
+    scheme_out[0] = '\0';
+    host_out[0] = '\0';
+    snprintf(work, sizeof work, "%s", origin);
+    hash = strchr(work, '#');
+    frag = hash != NULL ? hash + 1 : work + strlen(work);
+    mainlen = hash != NULL ? (size_t)(hash - work) : strlen(work);
+    /* control characters in the pre-fragment part */
+    for (i = 0; i < mainlen; i++) {
+        uint8_t c = (uint8_t)work[i];
+        if (c < 0x20u || c == 0x7Fu) {
+            snprintf(err, errcap, "net/url: invalid control character in URL");
+            return -1;
+        }
+    }
+    if (mainlen == 1 && work[0] == '*')
+        return 0;
+    /* getScheme */
+    scheme[0] = '\0';
+    rest = work;
+    restlen = mainlen;
+    {
+        int have_scheme = 0;
+        for (i = 0; i < mainlen; i++) {
+            char c = work[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+                continue;
+            if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+                if (i == 0) break;
+                continue;
+            }
+            if (c == ':') {
+                if (i == 0) {
+                    snprintf(err, errcap, "missing protocol scheme");
+                    return -1;
+                }
+                if (i < sizeof scheme) {
+                    size_t j;
+                    for (j = 0; j < i; j++) {
+                        char lc = work[j];
+                        if (lc >= 'A' && lc <= 'Z') lc = (char)(lc - 'A' + 'a');
+                        scheme[j] = lc;
+                    }
+                    scheme[i] = '\0';
+                }
+                rest = work + i + 1;
+                restlen = mainlen - i - 1;
+                have_scheme = 1;
+                break;
+            }
+            break;
+        }
+        (void)have_scheme;
+    }
+    /* query cut */
+    for (i = 0; i < restlen; i++) {
+        if (rest[i] == '?') { restlen = i; break; }
+    }
+    if (restlen == 0 || rest[0] != '/') {
+        if (scheme[0] != '\0') {
+            /* opaque: Host stays empty; fragment still validated */
+            snprintf(scheme_out, schemecap, "%s", scheme);
+            return ws_url_unescape(frag, strlen(frag), 2, NULL, 0,
+                                   err, errcap);
+        }
+        {
+            size_t seg = 0;
+            while (seg < restlen && rest[seg] != '/') seg++;
+            for (i = 0; i < seg; i++) {
+                if (rest[i] == ':') {
+                    snprintf(err, errcap,
+                             "first path segment in URL cannot contain colon");
+                    return -1;
+                }
+            }
+        }
+    }
+    /* authority */
+    if (restlen >= 2 && rest[0] == '/' && rest[1] == '/' &&
+        !(scheme[0] == '\0' && restlen >= 3 && rest[2] == '/')) {
+        const char *auth = rest + 2;
+        size_t authlen = restlen - 2, j;
+        for (j = 0; j < authlen; j++) {
+            if (auth[j] == '/') { authlen = j; rest += 2 + j; restlen -= 2 + j; break; }
+        }
+        if (j == restlen - 2) { restlen = 0; }
+        if (ws_parse_authority(auth, authlen, host_out, hostcap,
+                               err, errcap) < 0)
+            return -1;
+    }
+    /* path escape validation */
+    if (ws_url_unescape(rest, restlen, 2, NULL, 0, err, errcap) < 0)
+        return -1;
+    if (ws_url_unescape(frag, strlen(frag), 2, NULL, 0, err, errcap) < 0)
+        return -1;
+    snprintf(scheme_out, schemecap, "%s", scheme);
+    return 0;
+}
+
+/* Check the Origin header against the configured patterns with
+ * coder/websocket authenticateOrigin semantics. Absent Origin headers
+ * (non-browser peers) are always accepted. Returns 1 allow, 0 deny
+ * (denybuf holds the http.Error message), 2 deny bad pattern (Go
+ * sends the bare "Forbidden" text in that case). */
+static int ws_origin_check(const ygg_ws_listener *l, const char *origin,
+                           const char *host_header,
+                           char *denybuf, size_t denycap)
+{
+    char scheme[64], uhost[600], detail[256];
+    char q1[600], q2[600];
+    size_t i;
+    const char *rhost = host_header != NULL ? host_header : "";
     if (origin == NULL || origin[0] == '\0')
         return 1;
-    /* strip scheme:// from the origin for comparison with Host */
-    host = strstr(origin, "://");
-    host = host != NULL ? host + 3 : origin;
-    hostlen = strlen(host);
-    /* strip any path in the origin (rare) */
-    {
-        const char *slash = strchr(host, '/');
-        if (slash != NULL)
-            hostlen = (size_t)(slash - host);
+    /* Go wsAcceptOptions: a "*" origin value sets InsecureSkipVerify,
+     * which skips authenticateOrigin entirely (no Origin parse). */
+    for (i = 0; i < l->origin_count; i++)
+        if (strcmp(l->origins[i], "*") == 0)
+            return 1;
+    detail[0] = '\0';
+    if (ws_parse_origin(origin, scheme, sizeof scheme, uhost,
+                        sizeof uhost, detail, sizeof detail) < 0) {
+        char qo[600], qo2[600];
+        ws_go_quote(qo, sizeof qo, origin, strlen(origin));
+        ws_go_quote(qo2, sizeof qo2, origin, strlen(origin));
+        snprintf(denybuf, denycap,
+                 "failed to parse Origin header %s: parse %s: %s",
+                 qo, qo2, detail);
+        return 0;
     }
-    if (host_header != NULL && strlen(host_header) == hostlen &&
-        ascii_strncasecmp(host, host_header, hostlen) == 0)
+    if (strlen(rhost) == strlen(uhost) &&
+        ascii_strncasecmp(rhost, uhost, strlen(uhost)) == 0)
         return 1;
     for (i = 0; i < l->origin_count; i++) {
         const char *pat = l->origins[i];
-        size_t plen;
-        if (strcmp(pat, "*") == 0)
-            return 1;
-        /* allow patterns with a scheme prefix or a bare host */
-        {
-            const char *ph = strstr(pat, "://");
-            ph = ph != NULL ? ph + 3 : pat;
-            plen = strlen(ph);
-            if (plen == hostlen && ascii_strncasecmp(host, ph, plen) == 0)
-                return 1;
+        char target[700], lpat[300], ltgt[700];
+        size_t j;
+        if (strstr(pat, "://") != NULL)
+            snprintf(target, sizeof target, "%s://%s", scheme, uhost);
+        else
+            snprintf(target, sizeof target, "%s", uhost);
+        for (j = 0; pat[j] != '\0' && j < sizeof lpat - 1; j++) {
+            char c = pat[j];
+            lpat[j] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
         }
+        lpat[j] = '\0';
+        for (j = 0; target[j] != '\0' && j < sizeof ltgt - 1; j++) {
+            char c = target[j];
+            ltgt[j] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        }
+        ltgt[j] = '\0';
+        {
+            int m = ws_path_match(lpat, ltgt);
+            if (m < 0) return 2;
+            if (m > 0) return 1;
+        }
+    }
+    if (uhost[0] == '\0') {
+        ws_go_quote(q1, sizeof q1, origin, strlen(origin));
+        snprintf(denybuf, denycap,
+                 "request Origin %s is not a valid URL with a host", q1);
+    } else {
+        ws_go_quote(q1, sizeof q1, uhost, strlen(uhost));
+        ws_go_quote(q2, sizeof q2, rhost, strlen(rhost));
+        snprintf(denybuf, denycap,
+                 "request Origin %s is not authorized for Host %s", q1, q2);
     }
     return 0;
 }
@@ -1221,7 +1734,7 @@ static iw_conn *ws_serve_conn(ygg_ws_listener *l, iw_conn *raw)
     char method[8], path[512];
     char host_header[256], upgrade[128], connection[256];
     char ws_key[128], ws_version[32], ws_proto[256], origin[256];
-    char response[512];
+    char response[2048];
     iw_conn *wrapped;
     const char *sp;
 
@@ -1352,14 +1865,29 @@ static iw_conn *ws_serve_conn(ygg_ws_listener *l, iw_conn *raw)
         raw->ops->destroy(raw);
         return NULL;
     }
-    if (http_header_find(request, "Origin", origin, sizeof origin) &&
-        !ws_origin_ok(l, origin, host_header)) {
-        snprintf(response, sizeof response,
-                 "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n"
-                 "Content-Length: 0\r\n\r\n");
-        (void)raw->ops->write(raw, response, strlen(response));
-        raw->ops->destroy(raw);
-        return NULL;
+    if (http_header_find(request, "Origin", origin, sizeof origin)) {
+        char deny[1024];
+        int oc = ws_origin_check(l, origin, host_header, deny, sizeof deny);
+        if (oc != 1) {
+            const char *msg = oc == 2 ? "Forbidden" : deny;
+            char datebuf[64];
+            time_t now = time(NULL);
+            struct tm *gt = gmtime(&now);
+            /* Go net/http http.Error wire shape (Date included). */
+            datebuf[0] = '\0';
+            if (gt != NULL)
+                strftime(datebuf, sizeof datebuf, "%a, %d %b %Y %H:%M:%S GMT", gt);
+            snprintf(response, sizeof response,
+                     "HTTP/1.1 403 Forbidden\r\n"
+                     "Content-Type: text/plain; charset=utf-8\r\n"
+                     "Date: %s\r\n"
+                     "X-Content-Type-Options: nosniff\r\n"
+                     "Content-Length: %u\r\n\r\n%s\n",
+                     datebuf, (unsigned)strlen(msg) + 1u, msg);
+            (void)raw->ops->write(raw, response, strlen(response));
+            raw->ops->destroy(raw);
+            return NULL;
+        }
     }
     /* Sec-WebSocket-Accept = base64(sha1(key + GUID)) */
     {
@@ -1404,7 +1932,7 @@ static int ws_listener_common(int fd, uint16_t port,
         return -1;
     l->fd = fd;
     l->port = port;
-    l->origin_count = origin_count > 4 ? 4 : origin_count;
+    l->origin_count = origin_count > 16 ? 16 : origin_count;
     for (i = 0; i < l->origin_count; i++)
         snprintf(l->origins[i], sizeof l->origins[i], "%s",
                  origins[i] != NULL ? origins[i] : "");

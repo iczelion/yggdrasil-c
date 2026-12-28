@@ -81,7 +81,7 @@ typedef struct peer_endpoint {
     /* ws:// request target and Host header */
     char ws_path[320];          /* "path[?query]", "/" default */
     char ws_host[256];
-    char ws_origins[4][128];    /* ?origin= listener patterns */
+    char ws_origins[16][256];   /* ?origin= listener patterns */
     size_t ws_origin_count;
 } peer_endpoint;
 
@@ -4978,9 +4978,9 @@ ygg_node_result ygg_node_start(ygg_node *node, ygg_node_error *error)
         if (listener->kind == 1) {
             /* ws:// listener */
             int lrc;
-            const char *origin_ptrs[4];
+            const char *origin_ptrs[16];
             size_t oi;
-            for (oi = 0; oi < listener->endpoint.ws_origin_count && oi < 4;
+            for (oi = 0; oi < listener->endpoint.ws_origin_count && oi < 16;
                  oi++)
                 origin_ptrs[oi] = listener->endpoint.ws_origins[oi];
             if (listener_precheck_failed(node, listener, "tcp"))
