@@ -66,6 +66,7 @@ endif
   YGG_STACK_APP := yggstack-c
   YGG_CTL_APP := yggdrasilctl-c.exe
   YGG_CTL_APP := yggdrasilctl-c.exe
+  YGG_GENKEYS_APP := yggdrasil-genkeys-c.exe
 else
   CFLAGS  += -D_DEFAULT_SOURCE
   LIBS    += -lpthread
@@ -103,6 +104,7 @@ else
   YGG_APP := yggdrasil-c
   YGG_STACK_APP := yggstack-c
   YGG_CTL_APP := yggdrasilctl-c
+  YGG_GENKEYS_APP := yggdrasil-genkeys-c
 endif
 
 # release: size-optimized stripped binaries in dist/ (the dev ironwood
@@ -117,7 +119,7 @@ release:
 	$(MAKE) -C ironwood clean all
 	@echo "release binaries in dist/: $(YGG_APP) $(YGG_STACK_APP) - dev ironwood restored"
 
-all: ironwood-build ygg-test-bin $(YGG_APP) $(YGG_STACK_APP) $(YGG_CTL_APP)
+all: ironwood-build ygg-test-bin $(YGG_APP) $(YGG_STACK_APP) $(YGG_CTL_APP) $(YGG_GENKEYS_APP)
 
 ironwood-build:
 	$(MAKE) -C ironwood all
@@ -212,6 +214,14 @@ $(YGG_CTL_APP): $(YGG_CTL_SRC) src/ygg/json.c src/ygg/hjson.c src/ygg/gocli.c \
                 include/yggdrasil/ctlcore.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(YGG_CTL_SRC) src/ygg/json.c \
 	    src/ygg/hjson.c src/ygg/gocli.c $(LIBS)
+
+# Key grinder (cmd/genkeys port): links addr + ironwood crypto/platform.
+$(YGG_GENKEYS_APP): src/genkeys/main.c src/ygg/addr.c \
+                     include/yggdrasil/addr.h ironwood/libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/genkeys/main.c src/ygg/addr.c \
+	    ironwood/libironwood.a $(LIBS)
+
+genkeys: $(YGG_GENKEYS_APP)
 
 yggdrasilctl: $(YGG_CTL_APP)
 
