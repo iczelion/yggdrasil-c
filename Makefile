@@ -138,6 +138,7 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TE
               $(YGG_PUNCH_TEST) $(YGG_CTL_TEST)
 
 $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c src/ygg/gocli.c \
+            src/ygg/pprof.c \
             src/ygg/json.c src/ygg/admin.c \
             src/ygg/addr.c src/ygg/ip6.c src/ygg/icmp6.c src/ygg/keystore.c \
             src/ygg/netif.c \
@@ -164,6 +165,7 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c src/ygg/g
             ironwood/include/ironwood/iw_session.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.c src/ygg/node.c \
 	    src/ygg/config.c src/ygg/hjson.c src/ygg/gocli.c src/ygg/json.c src/ygg/admin.c \
+	    src/ygg/pprof.c \
 	    src/ygg/addr.c src/ygg/ip6.c src/ygg/icmp6.c \
 	    src/ygg/keystore.c src/ygg/netif.c src/ygg/hostudp.c \
 	    src/ygg/multicast.c src/ygg/blake2b.c src/ygg/tuntap.c \
@@ -175,6 +177,7 @@ $(YGG_APP): src/main.c src/ygg/node.c src/ygg/config.c src/ygg/hjson.c src/ygg/g
 	    ironwood/libironwood.a $(LIBS)
 
 YGG_CORE_SRC = src/ygg/node.c src/ygg/config.c src/ygg/hjson.c src/ygg/gocli.c \
+               src/ygg/pprof.c \
                src/ygg/json.c src/ygg/admin.c \
                src/ygg/addr.c src/ygg/ip6.c src/ygg/icmp6.c \
                src/ygg/keystore.c \
@@ -210,10 +213,11 @@ $(YGG_STACK_APP): src/yggstack/main.c $(YGG_STACK_SRC) $(YGG_CORE_SRC) \
 YGG_CTL_SRC = src/yggdrasilctl/main.c src/yggdrasilctl/ctlcore.c
 
 $(YGG_CTL_APP): $(YGG_CTL_SRC) src/ygg/json.c src/ygg/hjson.c src/ygg/gocli.c \
+                src/ygg/pprof.c \
                 include/yggdrasil/json.h include/yggdrasil/hjson.h \
-                include/yggdrasil/ctlcore.h
+                include/yggdrasil/ctlcore.h include/yggdrasil/pprof.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(YGG_CTL_SRC) src/ygg/json.c \
-	    src/ygg/hjson.c src/ygg/gocli.c $(LIBS)
+	    src/ygg/hjson.c src/ygg/gocli.c src/ygg/pprof.c $(LIBS)
 
 # Key grinder (cmd/genkeys port): links addr + ironwood crypto/platform.
 $(YGG_GENKEYS_APP): src/genkeys/main.c src/ygg/addr.c \

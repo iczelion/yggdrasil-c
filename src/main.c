@@ -10,6 +10,7 @@
 #include "yggdrasil/goquote.h"
 #include "yggdrasil/multicast.h"
 #include "yggdrasil/hostudp.h"
+#include "yggdrasil/pprof.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -853,6 +854,8 @@ static void daemon_usage(ygg_flags *fs)
 
 int main(int argc, char **argv)
 {
+    /* Go core init(): PPROFLISTEN pprof server starts before main. */
+    ygg_pprof_maybe_start(argc, argv);
     ygg_config config;
     ygg_config_error config_error;
     ygg_flags fs;
