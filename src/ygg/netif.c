@@ -274,8 +274,46 @@ ygg_netif_result ygg_netif_input(ygg_netif *netif,
 
     if (netif == NULL || from_key == NULL || packet == NULL)
         return YGG_NETIF_ERR_ARGUMENT;
-    if (length > netif->mtu)
+    if (length > netif->mtu) {
+        /* Go readPC: answer oversize packets with an ICMPv6 Packet
+         * Too Big (MTU + first 512 bytes of the offending packet),
+         * sent back via writePC. The PTB's source is the offending
+         * packet's destination, so it only survives writePC's source
+         * check when that destination is us; transmit straight to
+         * the authenticated sender key in that case. */
+        if (length >= YGG_IP6_HEADER_SIZE &&
+            (packet[0] & 0xf0u) == 0x60u &&
+            (memcmp(packet + 24, netif->address, YGG_ADDR_SIZE) == 0 ||
+             is_own_subnet(packet + 24, netif->address)) &&
+            (packet[8] == 0x02u || packet[8] == 0x03u)) {
+            uint8_t ptb[YGG_IP6_HEADER_SIZE + 8 + 512];
+            size_t data_len = length < 512 ? length : 512;
+            size_t payload_len = 8 + data_len;
+            uint16_t csum;
+            memset(ptb, 0, sizeof ptb);
+            ptb[0] = 0x60;
+            ptb[4] = (uint8_t)(payload_len >> 8);
+            ptb[5] = (uint8_t)payload_len;
+            ptb[6] = 58; /* ICMPv6 */
+            ptb[7] = 255;
+            memcpy(ptb + 8, packet + 24, 16);
+            memcpy(ptb + 24, packet + 8, 16);
+            ptb[40] = 2; /* Packet Too Big */
+            ptb[41] = 0;
+            ptb[44] = (uint8_t)(netif->mtu >> 24);
+            ptb[45] = (uint8_t)(netif->mtu >> 16);
+            ptb[46] = (uint8_t)(netif->mtu >> 8);
+            ptb[47] = (uint8_t)netif->mtu;
+            memcpy(ptb + 48, packet, data_len);
+            csum = ygg_ip6_transport_checksum(ptb + 8, ptb + 24, 58,
+                                              ptb + 40, payload_len);
+            ptb[42] = (uint8_t)(csum >> 8);
+            ptb[43] = (uint8_t)csum;
+            (void)netif->transmit(netif->context, from_key, ptb,
+                                  YGG_IP6_HEADER_SIZE + payload_len);
+        }
         return YGG_NETIF_ERR_MTU;
+    }
     parsed = ygg_ip6_parse(packet, length, &view);
     if (parsed != YGG_IP6_OK)
         return YGG_NETIF_ERR_PACKET;

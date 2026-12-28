@@ -365,6 +365,16 @@ static void test_netif_delivery(void)
           "outgoing packet over MTU rejected");
     CHECK(ygg_netif_input(net_b, key_a, large_packet, large_len) == YGG_NETIF_ERR_MTU,
           "incoming packet over MTU rejected");
+    /* Go readPC parity: the oversize packet above elicited an ICMPv6
+     * Packet Too Big (type 2, MTU 1280, 512 bytes of the offending
+     * packet) delivered back at A. */
+    CHECK(a.last_next_header == 58 && a.last_payload_length == 520 &&
+          a.last_payload[0] == 2 && a.last_payload[1] == 0 &&
+          a.last_payload[4] == 0 && a.last_payload[5] == 0 &&
+          a.last_payload[6] == 0x05 && a.last_payload[7] == 0x00 &&
+          memcmp(a.last_destination, addr_a, 16) == 0 &&
+          memcmp(a.last_source, addr_b, 16) == 0,
+          "Packet Too Big returned to sender");
 
     memset(packet, 0, sizeof packet);
     CHECK(ygg_netif_send(net_a, packet, 40) == YGG_NETIF_ERR_PACKET,
