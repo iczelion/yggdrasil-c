@@ -303,8 +303,19 @@ static void node_format_sockaddr(char *buf, size_t cap, int is_v6,
         return;
     }
     {
+        /* Go IP.String() unmaps ::ffff:a.b.c.d */
+        static const uint8_t mapped_prefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF
+        };
         struct sockaddr_in6 sa;
         char host[80];
+        if (memcmp(addr, mapped_prefix,
+                   sizeof mapped_prefix) == 0) {
+            snprintf(buf, cap, "%u.%u.%u.%u:%u", addr[12],
+                     addr[13], addr[14], addr[15],
+                     (unsigned)port);
+            return;
+        }
         memset(&sa, 0, sizeof sa);
         sa.sin6_family = AF_INET6;
         sa.sin6_scope_id = scope;
@@ -493,6 +504,21 @@ static void go_errno_text(int e, char *buf, size_t cap)
     case ENFILE: s = "too many open files in system"; break;
     case EAFNOSUPPORT: s = "address family not supported by protocol"; break;
     case EBADF: s = "bad file descriptor"; break;
+    case ECONNREFUSED: s = "connection refused"; break;
+    case ECONNRESET: s = "connection reset by peer"; break;
+    case ECONNABORTED: s = "software caused connection abort"; break;
+    case ENETUNREACH: s = "network is unreachable"; break;
+    case EHOSTUNREACH: s = "no route to host"; break;
+    case ETIMEDOUT: s = "connection timed out"; break;
+    case EPIPE: s = "broken pipe"; break;
+    case EAGAIN: s = "resource temporarily unavailable"; break;
+    case ENOMEM: s = "cannot allocate memory"; break;
+    case EALREADY: s = "operation already in progress"; break;
+    case EINPROGRESS: s = "operation now in progress"; break;
+    case ENETDOWN: s = "network is down"; break;
+#ifdef EHOSTDOWN
+    case EHOSTDOWN: s = "host is down"; break;
+#endif
     default: break;
     }
     if (s == NULL) {
@@ -814,6 +840,7 @@ static int endpoint_socket_nonblock(int fd, int enable)
 #endif
 }
 
+static void go_addr_display(const char *host, char *out, size_t cap);
 static int endpoint_connect_bound(const peer_endpoint *endpoint,
                                   const volatile sig_atomic_t *stop_flag,
                                   const char *sintf, iw_conn **out,
@@ -840,8 +867,12 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
     /* Go-style missing-port dial error (live-probed contract). */
     if (endpoint->port == 0 && endpoint->scheme != YGG_LINK_UNIX) {
         if (err != NULL)
+{
+            char disp[300];
+            go_addr_display(endpoint->ws_host, disp, sizeof disp);
             snprintf(err, errcap, "address %s: missing port in address",
-                     endpoint->ws_host);
+                     disp);
+        }
         return -1;
     }
     memset(&ss, 0, sizeof ss);
@@ -935,15 +966,21 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
 #ifdef _WIN32
         int wserr = WSAGetLastError();
         if (wserr != WSAEWOULDBLOCK && wserr != WSAEINPROGRESS) {
-            if (err != NULL && err[0] == '\0')
-                snprintf(err, errcap, "connect failed (error %d)", wserr);
+            if (err != NULL && err[0] == '\0') {
+                char eb[128];
+                go_errno_text(wserr, eb, sizeof eb);
+                snprintf(err, errcap, "connect: %s", eb);
+            }
             endpoint_socket_close(fd);
             return -1;
         }
 #else
         if (errno != EINPROGRESS) {
-            if (err != NULL && err[0] == '\0')
-                snprintf(err, errcap, "connect: %s", strerror(errno));
+            if (err != NULL && err[0] == '\0') {
+                char eb[128];
+                go_errno_text(errno, eb, sizeof eb);
+                snprintf(err, errcap, "connect: %s", eb);
+            }
             endpoint_socket_close(fd);
             return -1;
         }
@@ -970,6 +1007,11 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
                 if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_error,
                                &sl) != 0 ||
                     so_error != 0) {
+                    if (err != NULL && err[0] == '\0') {
+                        char eb[128];
+                        go_errno_text(so_error, eb, sizeof eb);
+                        snprintf(err, errcap, "connect: %s", eb);
+                    }
                     endpoint_socket_close(fd);
                     return -1;
                 }
@@ -1009,6 +1051,16 @@ static int endpoint_listen(const peer_endpoint *endpoint,
 
 static int uri_parse_ipv4(const char *s, uint8_t out[4]);
 
+static void go_addr_display(const char *host, char *out, size_t cap)
+{
+    /* Go net.SplitHostPort error embeds the raw address, brackets
+     * included for IPv6 literals. */
+    if (host != NULL && strchr(host, ':') != NULL &&
+        host[0] != '[')
+        snprintf(out, cap, "[%s]", host);
+    else
+        snprintf(out, cap, "%s", host != NULL ? host : "");
+}
 static int parse_host_port(const char *text, int allow_zero,
                            peer_endpoint *endpoint_out, int resolve_names)
 {
@@ -1725,7 +1777,10 @@ static uri_parse_result parse_peer_uri_ex(const char *text, int for_listen,
             }
             memcpy(hp, authority_start, hlen);
             hp[hlen] = '\0';
-            if (!parse_host_port(hp, 1, endpoint_out, 0)) {
+            if (!has_port)
+                endpoint_out->port = 0;
+            if (!parse_host_port(hp, 1, endpoint_out, 0) &&
+                has_port) {
                 snprintf(err, errcap, "invalid proxy address in URI");
                 return URI_ERR_PARSE;
             }
@@ -3279,6 +3334,19 @@ static void link_format_hostport(const peer_endpoint *endpoint, char *out,
                                  size_t cap)
 {
     if (endpoint->family == 6) {
+        /* Go net.IP.String renders v4-mapped addresses dotted. */
+        static const unsigned char map_pfx[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (memcmp(endpoint->ipv6_addr, map_pfx, 12) == 0 &&
+            endpoint->scope_id == 0) {
+            snprintf(out, cap, "%u.%u.%u.%u:%u",
+                     (unsigned)endpoint->ipv6_addr[12],
+                     (unsigned)endpoint->ipv6_addr[13],
+                     (unsigned)endpoint->ipv6_addr[14],
+                     (unsigned)endpoint->ipv6_addr[15],
+                     (unsigned)endpoint->port);
+            return;
+        }
         struct sockaddr_in6 sa;
         char host[80];
         char service[16];
@@ -3324,9 +3392,195 @@ static int link_wrap_tls_client(ygg_node *owner, iw_conn *connection,
 /* Dial one outbound connection according to the endpoint scheme. On
  * success fills *conn_out (TLS/WS/SOCKS layers already applied) and
  * returns 0; on failure fills err_out with a Go-style message. */
-static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
-                          const char *sintf, iw_conn **conn_out,
-                          char *err_out, size_t errcap)
+/* ---- Go links.findSuitableIP suitability + resolution ---- */
+
+/* Go net.IP predicates (IsUnspecified/IsMulticast) plus the
+ * 200::/7 PeerFilter installed by cmd/yggdrasil's main.
+ * IPv4-mapped IPv6 follows the IPv4 rules (Go To4 handling). */
+static int dial_ip_suitable(int family, const uint32_t *ipv4_ho,
+                            const uint8_t ipv6[16])
+{
+    if (family == 4) {
+        uint32_t a = ipv4_ho != NULL ? *ipv4_ho : 0;
+        if (a == 0)
+            return 0;
+        if ((a & 0xF0000000u) == 0xE0000000u)
+            return 0;
+        return 1;
+    }
+    if (family == 6) {
+        static const uint8_t mapped_prefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF
+        };
+        int allzero = 1;
+        int i;
+        uint32_t a4;
+        if (ipv6 == NULL)
+            return 0;
+        if (memcmp(ipv6, mapped_prefix, sizeof mapped_prefix) == 0) {
+            a4 = ((uint32_t)ipv6[12] << 24) | ((uint32_t)ipv6[13] << 16) |
+                 ((uint32_t)ipv6[14] << 8) | (uint32_t)ipv6[15];
+            return dial_ip_suitable(4, &a4, NULL);
+        }
+        for (i = 0; i < 16; i++) {
+            if (ipv6[i] != 0) {
+                allzero = 0;
+                break;
+            }
+        }
+        if (allzero)
+            return 0;
+        if (ipv6[0] == 0xFF)
+            return 0;
+        if ((ipv6[0] & 0xFE) == 0x02)
+            return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int dial_is_linklocal6(const uint8_t ipv6[16])
+{
+    return ipv6 != NULL && ipv6[0] == 0xFE && (ipv6[1] & 0xC0) == 0x80;
+}
+
+/* Go pure-resolver DNSError text ("lookup <host> on <ns>:53:
+ * <msg>"); the server is the first nameserver in resolv.conf. */
+static void dns_error_text(const char *host, int gai, char *err,
+                           size_t errcap)
+{
+    const char *msg = "no such host";
+    char server[160];
+    server[0] = '\0';
+    if (gai == EAI_FAIL || gai == EAI_AGAIN)
+        msg = "server misbehaving";
+    {
+        FILE *f = fopen("/etc/resolv.conf", "r");
+        if (f != NULL) {
+            char line[256];
+            while (fgets(line, sizeof line, f) != NULL) {
+                char *p = line;
+                char *w;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                if (strncmp(p, "nameserver", 10) != 0)
+                    continue;
+                p += 10;
+                if (*p != ' ' && *p != '\t')
+                    continue;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                w = server;
+                while (*p != '\0' && *p != ' ' && *p != '\t' &&
+                       *p != '\r' && *p != '\n' && *p != '#' &&
+                       *p != ';' && (size_t)(w - server) < sizeof server - 1)
+                    *w++ = *p++;
+                *w = '\0';
+                break;
+            }
+            fclose(f);
+        }
+    }
+    if (err == NULL || errcap == 0)
+        return;
+    if (server[0] != '\0' && strchr(server, ':') != NULL &&
+        server[0] != '[')
+        snprintf(err, errcap, "lookup %s on [%s]:53: %s", host, server,
+                 msg);
+    else if (server[0] != '\0')
+        snprintf(err, errcap, "lookup %s on %s:53: %s", host, server, msg);
+    else
+        snprintf(err, errcap, "lookup %s: %s", host, msg);
+}
+
+/* Resolve endpoint->ws_host into up to maxc suitable dial
+ * candidates (copies of *endpoint with family/address filled).
+ * Returns the count, or -1 with err set (DNS error text, or
+ * "peer has no suitable addresses"). */
+static int build_dial_candidates(const peer_endpoint *endpoint,
+                                 peer_endpoint *cands, int maxc,
+                                 char *err, size_t errcap)
+{
+    struct addrinfo hints;
+    struct addrinfo *results = NULL;
+    struct addrinfo *item;
+    int gai, n = 0;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    gai = getaddrinfo(endpoint->ws_host, NULL, &hints, &results);
+    if (gai != 0) {
+        dns_error_text(endpoint->ws_host, gai, err, errcap);
+        return -1;
+    }
+    for (item = results; item != NULL && n < maxc; item = item->ai_next) {
+        peer_endpoint cand = *endpoint;
+        int dup = 0;
+        int i;
+        if (item->ai_family == AF_INET && item->ai_addr != NULL) {
+            const struct sockaddr_in *sa =
+                (const struct sockaddr_in *)item->ai_addr;
+            cand.family = 4;
+            cand.ipv4_host_order = ntohl(sa->sin_addr.s_addr);
+            cand.scope_id = 0;
+            memset(cand.ipv6_addr, 0, sizeof cand.ipv6_addr);
+            if (!dial_ip_suitable(4, &cand.ipv4_host_order, NULL))
+                continue;
+        } else if (item->ai_family == AF_INET6 && item->ai_addr != NULL) {
+            const struct sockaddr_in6 *sa6 =
+                (const struct sockaddr_in6 *)item->ai_addr;
+            static const uint8_t mapped_prefix[12] = {
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF
+            };
+            uint8_t a16[16];
+            memcpy(a16, &sa6->sin6_addr, sizeof a16);
+            if (memcmp(a16, mapped_prefix, sizeof mapped_prefix) == 0) {
+                cand.family = 4;
+                cand.scope_id = 0;
+                cand.ipv4_host_order =
+                    ((uint32_t)a16[12] << 24) | ((uint32_t)a16[13] << 16) |
+                    ((uint32_t)a16[14] << 8) | (uint32_t)a16[15];
+                memset(cand.ipv6_addr, 0, sizeof cand.ipv6_addr);
+                if (!dial_ip_suitable(4, &cand.ipv4_host_order, NULL))
+                    continue;
+            } else {
+                cand.family = 6;
+                cand.scope_id = sa6->sin6_scope_id;
+                memcpy(cand.ipv6_addr, a16, sizeof a16);
+                if (!dial_ip_suitable(6, NULL, cand.ipv6_addr))
+                    continue;
+            }
+        } else {
+            continue;
+        }
+        for (i = 0; i < n; i++) {
+            if (cands[i].family == cand.family &&
+                cands[i].scope_id == cand.scope_id &&
+                (cand.family == 4
+                     ? cands[i].ipv4_host_order == cand.ipv4_host_order
+                     : memcmp(cands[i].ipv6_addr, cand.ipv6_addr,
+                              sizeof cand.ipv6_addr) == 0)) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup)
+            cands[n++] = cand;
+    }
+    freeaddrinfo(results);
+    if (n == 0) {
+        if (err != NULL && errcap != 0)
+            snprintf(err, errcap, "peer has no suitable addresses");
+        return -1;
+    }
+    return n;
+}
+
+static int link_dial_once_single(ygg_node *owner,
+                                 const peer_endpoint *endpoint,
+                                 const char *sintf,
+                                 iw_conn **conn_out,
+                                 char *err_out, size_t errcap)
 {
     struct iw_conn *raw = NULL;
     iw_conn *connection = NULL;
@@ -3352,6 +3606,15 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
     case YGG_LINK_SOCKSTLS: {
         char target[300];
         char serr[192];
+        if (endpoint->port == 0) {
+            if (err_out != NULL) {
+                char disp[300];
+                go_addr_display(endpoint->ws_host, disp, sizeof disp);
+                snprintf(err_out, errcap,
+                         "address %s: missing port in address", disp);
+            }
+            return -1;
+        }
         if (endpoint->family == 0) {
             /* try resolving the proxy host:port recorded in ws_host */
             peer_endpoint resolved = *endpoint;
@@ -3362,24 +3625,51 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
                     raw = NULL;
             }
             if (resolved.family == 0) {
-                if (err_out != NULL)
-                    snprintf(err_out, errcap, "no such host");
+                if (err_out != NULL) {
+                    if (endpoint->port == 0) {
+                        char disp[300];
+                        go_addr_display(endpoint->ws_host, disp,
+                                        sizeof disp);
+                        snprintf(err_out, errcap,
+                                 "address %s: missing port in address",
+                                 disp);
+                    } else
+                        snprintf(err_out, errcap, "no such host");
+                }
                 return -1;
             }
             if (endpoint_connect_bound(&resolved, &owner->stopping, sintf,
                                        &connection, dial_err,
                                        sizeof dial_err) != 0) {
-                if (err_out != NULL)
-                    snprintf(err_out, errcap, "%s",
-                             dial_err[0] != '\0' ? dial_err : "dial failed");
+                if (err_out != NULL) {
+                    if (dial_err[0] != '\0' && endpoint->port != 0) {
+                        char hostport[80];
+                        link_format_hostport(&resolved, hostport,
+                                             sizeof hostport);
+                        snprintf(err_out, errcap, "socks connect tcp: dial tcp %s: %s",
+                             hostport, dial_err);
+                    } else
+                        snprintf(err_out, errcap, "%s",
+                                 dial_err[0] != '\0' ? dial_err
+                                                    : "dial failed");
+                }
                 return -1;
             }
         } else if (endpoint_connect_bound(endpoint, &owner->stopping, sintf,
                                           &connection, dial_err,
                                           sizeof dial_err) != 0) {
-            if (err_out != NULL)
-                snprintf(err_out, errcap, "%s",
-                         dial_err[0] != '\0' ? dial_err : "dial failed");
+            if (err_out != NULL) {
+                if (dial_err[0] != '\0' && endpoint->port != 0) {
+                    char hostport[80];
+                    link_format_hostport(endpoint, hostport,
+                                         sizeof hostport);
+                    snprintf(err_out, errcap, "socks connect tcp: dial tcp %s: %s",
+                             hostport, dial_err);
+                } else
+                    snprintf(err_out, errcap, "%s",
+                             dial_err[0] != '\0' ? dial_err
+                                                : "dial failed");
+            }
             return -1;
         }
         (void)raw;
@@ -3426,11 +3716,16 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
             snprintf(hp, sizeof hp, "%s", resolved.ws_host);
             (void)parse_host_port(hp, 1, &resolved, 1);
         }
-        if (resolved.family == 0 && resolved.port == 0) {
+        if (endpoint->port == 0 || resolved.port == 0) {
             if (err_out != NULL)
-                snprintf(err_out, errcap,
-                         "address %s: missing port in address",
-                         endpoint->ws_host);
+{
+                    char disp[300];
+                    go_addr_display(endpoint->ws_host, disp,
+                                    sizeof disp);
+                    snprintf(err_out, errcap,
+                             "address %s: missing port in address",
+                             disp);
+                }
             return -1;
         }
         if (resolved.family == 0) {
@@ -3441,9 +3736,34 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
         if (endpoint_connect_bound(&resolved, &owner->stopping, sintf,
                                    &connection, dial_err,
                                    sizeof dial_err) != 0) {
-            if (err_out != NULL)
-                snprintf(err_out, errcap, "%s",
-                         dial_err[0] != '\0' ? dial_err : "dial failed");
+            if (err_out != NULL) {
+                if (endpoint->port == 0) {
+                    /* Go findSuitableIP SplitHostPort error
+                     * (bare, before any dial). */
+                    snprintf(err_out, errcap, "%s",
+                             dial_err[0] != '\0' ? dial_err
+                                             : "dial failed");
+                } else if (dial_err[0] != '\0') {
+                    /* Go coder/websocket: the TCP dial error
+                     * surfaces inside the net/http Get error,
+                     * addressed by candidate IP:port. */
+                    char hostport[80];
+                    link_format_hostport(&resolved, hostport,
+                                         sizeof hostport);
+                    snprintf(err_out, errcap,
+                             "failed to WebSocket dial: failed to "
+                             "send handshake request: Get "
+                             "\"%s://%s%s\": dial tcp %s: %s",
+                             endpoint->scheme == YGG_LINK_WSS
+                                 ? "https" : "http",
+                             hostport,
+                             (endpoint->ws_path[0] != '\0' &&
+                              strcmp(endpoint->ws_path, "/") != 0)
+                                 ? endpoint->ws_path : "",
+                             hostport, dial_err);
+                } else
+                    snprintf(err_out, errcap, "dial failed");
+            }
             return -1;
         }
         if (endpoint->scheme == YGG_LINK_WSS) {
@@ -3528,7 +3848,7 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
             addr16[14] = (uint8_t)(resolved.ipv4_host_order >> 8);
             addr16[15] = (uint8_t)resolved.ipv4_host_order;
             is_v6 = 0;
-        } else {
+        } else if (endpoint->port != 0) {
             if (err_out != NULL)
                 snprintf(err_out, errcap,
                          "dial quic %s: no such host", hostport);
@@ -3536,8 +3856,14 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
         }
         if (endpoint->port == 0) {
             if (err_out != NULL)
-                snprintf(err_out, errcap,
-                         "dial quic %s: missing port in address", hostport);
+{
+                    char disp[300];
+                    go_addr_display(endpoint->ws_host, disp,
+                                    sizeof disp);
+                    snprintf(err_out, errcap,
+                             "address %s: missing port in address",
+                             disp);
+                }
             return -1;
         }
         if (endpoint->sni[0] != '\0')
@@ -3625,13 +3951,21 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
             char hostport[80];
             const char *reason = dial_err[0] != '\0' ? dial_err : "connect failed";
             char reason_low[192];
-            /* Go: dial tcp 127.0.0.1:1: connect: connection refused */
             snprintf(reason_low, sizeof reason_low, "%s", reason);
             if (reason_low[0] >= 'A' && reason_low[0] <= 'Z')
                 reason_low[0] = (char)(reason_low[0] - 'A' + 'a');
-            link_format_hostport(endpoint, hostport, sizeof hostport);
-            snprintf(err_out, errcap, "dial %s %s: %s",
-                     endpoint->use_tls ? "tls" : "tcp", hostport, reason_low);
+            if (endpoint->port == 0) {
+                /* Go findSuitableIP SplitHostPort error, bare. */
+                snprintf(err_out, errcap, "%s", reason_low);
+            } else {
+                /* Go: dial tcp 127.0.0.1:1: connect: connection
+                 * refused (also for tls:// — the TCP dialer
+                 * errors, TLS wraps afterwards). */
+                link_format_hostport(endpoint, hostport,
+                                     sizeof hostport);
+                snprintf(err_out, errcap, "dial tcp %s: %s",
+                         hostport, reason_low);
+            }
         }
             return -1;
         }
@@ -3648,6 +3982,95 @@ static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
     }
     *conn_out = connection;
     return 0;
+}
+
+/* Go links.findSuitableIP contract: resolve the peer host
+ * (literal or DNS name), drop unsuitable addresses
+ * (unspecified, multicast, the 200::/7 PeerFilter range), then
+ * try each remaining address in order; the last error wins.
+ * DNS failures and "no suitable addresses" are bare errors.
+ * UNIX/KCP endpoints and missing-port URIs keep the legacy
+ * single-attempt path (and its per-scheme error texts). */
+static int link_dial_once(ygg_node *owner, const peer_endpoint *endpoint,
+                          const char *sintf, iw_conn **conn_out,
+                          char *err_out, size_t errcap)
+{
+    peer_endpoint cands[64];
+    int ncand, i;
+    char last_err[512];
+    if (err_out != NULL && errcap != 0)
+        err_out[0] = '\0';
+    if (endpoint->scheme == YGG_LINK_UNIX ||
+        endpoint->scheme == YGG_LINK_KCP || endpoint->port == 0)
+        return link_dial_once_single(owner, endpoint, sintf, conn_out,
+                                     err_out, errcap);
+    if (endpoint->family == 4 || endpoint->family == 6) {
+        if (!dial_ip_suitable(endpoint->family,
+                              &endpoint->ipv4_host_order,
+                              endpoint->ipv6_addr)) {
+            if (err_out != NULL)
+                snprintf(err_out, errcap,
+                         "peer has no suitable addresses");
+            return -1;
+        }
+        if (endpoint->family == 6 &&
+            dial_is_linklocal6(endpoint->ipv6_addr)) {
+            /* Go dialerFor: the zone comes from sintf only;
+             * a URI %zone is dropped by LookupIP. */
+            if (sintf == NULL || sintf[0] == '\0') {
+                if (err_out != NULL)
+                    snprintf(err_out, errcap,
+                             "link-local address requires a zone");
+                return -1;
+            }
+            {
+                peer_endpoint cand = *endpoint;
+                uint32_t scope = 0;
+                if (resolve_scope(sintf, &scope))
+                    cand.scope_id = scope;
+                return link_dial_once_single(owner, &cand, sintf,
+                                             conn_out, err_out,
+                                             errcap);
+            }
+        }
+        return link_dial_once_single(owner, endpoint, sintf, conn_out,
+                                     err_out, errcap);
+    }
+    if (endpoint->family != 0 || endpoint->ws_host[0] == '\0')
+        return link_dial_once_single(owner, endpoint, sintf, conn_out,
+                                     err_out, errcap);
+    ncand = build_dial_candidates(endpoint, cands, 64, err_out, errcap);
+    if (ncand < 0)
+        return -1;
+    last_err[0] = '\0';
+    for (i = 0; i < ncand; i++) {
+        char attempt_err[512];
+        int rc;
+        attempt_err[0] = '\0';
+        if (cands[i].family == 6 &&
+            dial_is_linklocal6(cands[i].ipv6_addr)) {
+            if (sintf == NULL || sintf[0] == '\0') {
+                snprintf(last_err, sizeof last_err,
+                         "link-local address requires a zone");
+                continue;
+            }
+            {
+                uint32_t scope = 0;
+                if (resolve_scope(sintf, &scope))
+                    cands[i].scope_id = scope;
+            }
+        }
+        rc = link_dial_once_single(owner, &cands[i], sintf, conn_out,
+                                   attempt_err, sizeof attempt_err);
+        if (rc == 0)
+            return 0;
+        snprintf(last_err, sizeof last_err, "%s",
+                 attempt_err[0] != '\0' ? attempt_err : "dial failed");
+    }
+    if (err_out != NULL)
+        snprintf(err_out, errcap, "%s",
+                 last_err[0] != '\0' ? last_err : "dial failed");
+    return -1;
 }
 
 static void *dial_record_worker(void *argument)
