@@ -113,3 +113,34 @@ void iw_debug_enum_paths(iw_core *c, iw_debug_path_fn fn, void *ctx)
     }
     iw_mutex_unlock(c->lock);
 }
+
+void iw_debug_enum_blooms(iw_core *c, iw_debug_bloom_fn fn, void *ctx)
+{
+    size_t it = 0;
+    iw_pubkey key;
+    void *val;
+    if (c == NULL || fn == NULL || c->router == NULL)
+        return;
+    iw_mutex_lock(c->lock);
+    while ((val = iw_pkey_map_next(c->router->blooms, &it, &key)) != NULL) {
+        iw_bloominfo *binfo = (iw_bloominfo *)val;
+        iw_debug_bloom_ent ent;
+        ent.key = key;
+        memcpy(ent.send, binfo->send.w, sizeof ent.send);
+        memcpy(ent.recv, binfo->recv.w, sizeof ent.recv);
+        fn(ctx, &ent);
+    }
+    iw_mutex_unlock(c->lock);
+}
+
+void iw_debug_set_lookup_logger(iw_core *c, iw_debug_lookup_log_fn fn,
+                                void *context)
+{
+    if (c == NULL || c->router == NULL)
+        return;
+    if (c->lock != NULL)
+        iw_mutex_lock(c->lock);
+    iw_router_set_lookup_logger(c->router, fn, context);
+    if (c->lock != NULL)
+        iw_mutex_unlock(c->lock);
+}

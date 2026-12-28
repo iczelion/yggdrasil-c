@@ -432,7 +432,8 @@ size_t iw_traffic_encode(const iw_traffic *m, uint8_t *out)
     memcpy(out + n, m->source, IW_PUBKEY_SIZE); n += IW_PUBKEY_SIZE;
     memcpy(out + n, m->dest, IW_PUBKEY_SIZE);   n += IW_PUBKEY_SIZE;
     n += iw_uvarint_encode(m->watermark, out + n);
-    memcpy(out + n, m->payload, m->payload_len);
+    if (m->payload_len > 0)
+        memcpy(out + n, m->payload, m->payload_len);
     n += m->payload_len;
     return n;
 }

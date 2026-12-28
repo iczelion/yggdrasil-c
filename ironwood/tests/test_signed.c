@@ -181,6 +181,17 @@ int main(void)
         return 1;
     CHECK(iw_signed_packetconn_underlying(spcB) == pcB_raw);
 
+    /* IW-03/IW-04: deadlines + PrivateKey() (cleared right away so the
+     * rest of main is unaffected). */
+    CHECK(iw_signed_packetconn_private_key(spcA) != NULL);
+    CHECK(memcmp(iw_signed_packetconn_private_key(spcA)->b,
+                 kA.privateKey.b, 64) == 0);
+    CHECK(iw_signed_packetconn_set_write_deadline(spcA, 99) == 0);
+    CHECK(iw_signed_packetconn_set_read_deadline(spcA, 1) == 0);
+    n = iw_signed_packetconn_read_from(spcA, buf, sizeof buf, &from);
+    CHECK(n == -IW_ERR_TIMEOUT);
+    CHECK(iw_signed_packetconn_set_deadline(spcA, 0) == 0);
+
     valve_pair(&vA, &vB);
     memset(&hA, 0, sizeof hA);
     memset(&hB, 0, sizeof hB);

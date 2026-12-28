@@ -94,6 +94,8 @@ struct iw_sessionconn {
     iw_queue *rx_queue;
     uint64_t rx_bytes;
     int closed;
+    int read_error;   /* first fatal underlying read error (IW-05) */
+    uint64_t read_deadline_ms; /* IW-03: absolute, 0 = none */
     iw_thread *reader;
     uint8_t *raw_buffer;
     size_t raw_buffer_size;
@@ -628,6 +630,21 @@ static int session_enqueue_rx(iw_sessionconn *sessions,
         return 0;
     }
     iw_mutex_lock(sessions->rx_lock);
+    /* IW-05: backpressure instead of the previous drop-oldest. Go
+     * blocks its reader on readCh (cap 1 packet) until the consumer
+     * takes the queued packet; this port keeps its documented
+     * 128KiB byte bound but waits for the consumer to drain below
+     * it rather than discarding packets. The wait polls on rx_lock
+     * (the platform has no condition variables) and aborts on close.
+     * Note: the pump thread performs this wait while handling
+     * traffic, so session expiry is also deferred during a stall --
+     * in Go the expiry timers are independent (IW-10). */
+    while (!sessions->closed &&
+           sessions->rx_bytes > SESSION_RECV_QUEUE_LIMIT) {
+        iw_mutex_unlock(sessions->rx_lock);
+        iw_sleep_ms(10u);
+        iw_mutex_lock(sessions->rx_lock);
+    }
     if (sessions->closed) {
         iw_mutex_unlock(sessions->rx_lock);
         iw_msg_free(message);
@@ -635,16 +652,6 @@ static int session_enqueue_rx(iw_sessionconn *sessions,
     }
     iw_queue_push(sessions->rx_queue, message);
     sessions->rx_bytes += data_len;
-    while (sessions->rx_bytes > SESSION_RECV_QUEUE_LIMIT) {
-        iw_msg *old = iw_queue_try_pop(sessions->rx_queue);
-        if (old == NULL)
-            break;
-        if (sessions->rx_bytes >= old->len)
-            sessions->rx_bytes -= old->len;
-        else
-            sessions->rx_bytes = 0;
-        iw_msg_free(old);
-    }
     iw_mutex_unlock(sessions->rx_lock);
     return 1;
 }
@@ -854,9 +861,15 @@ static void *session_reader(void *arg)
         } else if (n == -IW_ERR_CLOSED) {
             iw_sessionconn_close(sessions);
             break;
-        } else if (n != -IW_ERR_TIMEOUT &&
-                   iw_packetconn_is_closed(sessions->network)) {
-            iw_sessionconn_close(sessions);
+        } else if (n != -IW_ERR_TIMEOUT) {
+            /* IW-05: Go stops its read loop on any underlying error
+             * and delivers that error to the consumer (netManager.read).
+             * Record the first one and stop instead of swallowing it
+             * into a silent retry loop. */
+            iw_mutex_lock(sessions->rx_lock);
+            if (sessions->read_error == 0)
+                sessions->read_error = n;
+            iw_mutex_unlock(sessions->rx_lock);
             break;
         }
         if (now - last_expire >= 1000u) {
@@ -995,6 +1008,8 @@ int iw_sessionconn_read_from_ex(iw_sessionconn *sessions, uint8_t *buf,
     for (;;) {
         iw_msg *message;
         int closed;
+        int read_error;
+        uint64_t deadline;
         iw_mutex_lock(sessions->rx_lock);
         message = iw_queue_try_pop(sessions->rx_queue);
         if (message != NULL) {
@@ -1004,6 +1019,8 @@ int iw_sessionconn_read_from_ex(iw_sessionconn *sessions, uint8_t *buf,
                 sessions->rx_bytes = 0;
         }
         closed = sessions->closed;
+        read_error = sessions->read_error;
+        deadline = sessions->read_deadline_ms;
         iw_mutex_unlock(sessions->rx_lock);
         if (message != NULL) {
             session_rx_packet *packet = (session_rx_packet *)message->data;
@@ -1017,10 +1034,41 @@ int iw_sessionconn_read_from_ex(iw_sessionconn *sessions, uint8_t *buf,
         }
         if (closed)
             return -IW_ERR_CLOSED;
+        if (read_error != 0)
+            return read_error;
+        if (deadline != 0 && iw_now_ms() >= deadline)
+            return -IW_ERR_TIMEOUT;
         if (timeout_ms != 0 && iw_now_ms() - start >= timeout_ms)
             return -IW_ERR_TIMEOUT;
         iw_sleep_ms(10u);
     }
+}
+
+int iw_sessionconn_set_deadline(iw_sessionconn *sessions, uint64_t abs_ms)
+{
+    return iw_sessionconn_set_read_deadline(sessions, abs_ms);
+}
+
+int iw_sessionconn_set_read_deadline(iw_sessionconn *sessions, uint64_t abs_ms)
+{
+    if (sessions == NULL || sessions->rx_lock == NULL)
+        return 0; /* Go: always nil */
+    iw_mutex_lock(sessions->rx_lock);
+    sessions->read_deadline_ms = abs_ms;
+    iw_mutex_unlock(sessions->rx_lock);
+    return 0;
+}
+
+int iw_sessionconn_set_write_deadline(iw_sessionconn *sessions, uint64_t abs_ms)
+{
+    (void)sessions;
+    (void)abs_ms;
+    return 0; /* Go: no-op */
+}
+
+const iw_privkey *iw_sessionconn_private_key(const iw_sessionconn *sessions)
+{
+    return sessions != NULL ? &sessions->identity.privateKey : NULL;
 }
 
 int iw_sessionconn_read_from(iw_sessionconn *sessions, uint8_t *buf,

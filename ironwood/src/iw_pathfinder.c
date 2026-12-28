@@ -182,6 +182,14 @@ static void send_lookup(iw_router *r, const iw_pubkey *dest)
 void iw_pf_handle_lookup(iw_router *r, const iw_pubkey *from,
                          const iw_path_lookup *lk)
 {
+    if (r->lookup_log != NULL) {
+        iw_pubkey log_key, log_target;
+        memcpy(log_key.b, lk->source, 32);
+        memcpy(log_target.b, lk->dest, 32);
+        r->lookup_log(r->lookup_log_ctx, &log_key, lk->from.ports,
+                      lk->from.len, &log_target);
+    }
+
     {
         size_t n = iw_lookup_size(lk);
         uint8_t *body = (uint8_t *)malloc(n);

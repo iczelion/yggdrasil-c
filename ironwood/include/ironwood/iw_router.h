@@ -17,6 +17,14 @@
 #include "ironwood/iw_map.h"
 
 typedef struct iw_router iw_router;
+
+/* Debug lookup logger (network/debug.go SetDebugLookupLogger):
+ * called from iw_pf_handle_lookup with source key, from-path ports
+ * (borrowed) and target key, mirroring Go DebugLookupInfo. */
+typedef void (*iw_lookup_log_fn)(void *context, const iw_pubkey *key,
+                                 const uint64_t *path, size_t path_len,
+                                 const iw_pubkey *target);
+
 typedef struct iw_peer iw_peer;
 
 /* ---- peer transport (port of (*peer).send* methods) ---- */
@@ -99,6 +107,8 @@ int iw_router_get_info(iw_router *r, const iw_pubkey *key, iw_pubkey *parent_out
 
 /* Test/diagnostic: copy out the stored path info for a destination key.
  * Any out pointer may be NULL. Returns 1 if an entry exists. */
+void iw_router_set_lookup_logger(iw_router *r, iw_lookup_log_fn fn,
+                               void *context);
 int iw_router_get_path(iw_router *r, const iw_pubkey *key, iw_path *path_out,
                        uint64_t *seq_out, int *broken_out);
 
@@ -193,7 +203,9 @@ struct iw_router {
     iw_notify_info pf_info;
 
     /* blooms */
-    iw_pkey_map *blooms;            /* key -> iw_bloominfo* */
+    iw_pkey_map *blooms;
+    iw_lookup_log_fn lookup_log;      /* pathfinder debug (IW-02) */
+    void *lookup_log_ctx;            /* key -> iw_bloominfo* */
 
     const iw_pconn_ops *pconn_ops;
     void *pconn_impl;

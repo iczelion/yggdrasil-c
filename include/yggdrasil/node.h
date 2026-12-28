@@ -61,6 +61,23 @@ int ygg_node_stopping(const ygg_node *node);
 ygg_node_result ygg_node_stop(ygg_node *node); /* idempotent */
 void ygg_node_destroy(ygg_node *node);
 
+/* LogLookups (Go admin/options.go logLookups): last path lookup per
+ * source key, recorded via the Ironwood debug lookup logger. */
+typedef struct ygg_lookup_info {
+    uint8_t key[32];
+    uint64_t path[16];
+    size_t path_len;
+    int64_t time_unix;
+} ygg_lookup_info;
+
+int ygg_node_log_lookups(const ygg_node *node);
+/* Snapshot recorded lookups into out[0..cap); returns the number
+ * copied, or the stored total when out is NULL. Records older than
+ * 24h are pruned from storage but still included in this snapshot
+ * (Go handler parity). */
+size_t ygg_node_lookup_infos(ygg_node *node, ygg_lookup_info *out,
+                             size_t cap);
+
 const iw_pubkey *ygg_node_public_key(const ygg_node *node);
 const uint8_t *ygg_node_address(const ygg_node *node);
 const uint8_t *ygg_node_subnet(const ygg_node *node);

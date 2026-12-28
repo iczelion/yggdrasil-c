@@ -9,6 +9,7 @@
 #include "ironwood/iw_types.h"
 #include "ironwood/iw_core.h"
 #include "ironwood/iw_session.h"
+#include "ironwood/iw_bloom.h"
 
 typedef struct iw_debug_peer {
     const struct iw_conn *conn;  /* link conn identity for node-level merge */
@@ -59,5 +60,25 @@ void iw_debug_enum_paths(iw_core *c, iw_debug_path_fn fn, void *ctx);
 /* Session layer (locked with the session state lock). */
 void iw_debug_enum_sessions(iw_sessionconn *sessions,
                             iw_debug_session_fn fn, void *ctx);
+
+
+/* DebugBloomInfo (network/debug.go GetBlooms): per-peer send/recv
+ * bloom bitsets as raw uint64 words (Go copies BitSet bytes). */
+typedef struct iw_debug_bloom_ent {
+    iw_pubkey key;
+    uint64_t send[IW_BLOOM_U];
+    uint64_t recv[IW_BLOOM_U];
+} iw_debug_bloom_ent;
+typedef void (*iw_debug_bloom_fn)(void *ctx, const iw_debug_bloom_ent *ent);
+void iw_debug_enum_blooms(iw_core *c, iw_debug_bloom_fn fn, void *ctx);
+
+/* SetDebugLookupLogger (network/debug.go): records path lookups seen
+ * by the pathfinder (admin "lookups" in yggdrasil-go). */
+typedef void (*iw_debug_lookup_log_fn)(void *context, const iw_pubkey *key,
+                                       const uint64_t *path,
+                                       size_t path_len,
+                                       const iw_pubkey *target);
+void iw_debug_set_lookup_logger(iw_core *c, iw_debug_lookup_log_fn fn,
+                                void *context);
 
 #endif /* IRONWOOD_IW_DEBUG_H */

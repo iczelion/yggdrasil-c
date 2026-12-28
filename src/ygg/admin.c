@@ -974,6 +974,57 @@ static int cmd_get_multicast(ygg_admin_server *srv, const ygg_json_val *args,
 static int cmd_list(ygg_admin_server *srv, const ygg_json_val *args,
                     ygg_json_writer *res, char *err, size_t errcap);
 
+/* lookups (Go admin/options.go logLookups; registered only when
+ * Node.LogLookups is set -- see ygg_admin_server_start_ex). */
+static int cmd_lookups(ygg_admin_server *srv, const ygg_json_val *args,
+                       ygg_json_writer *res, char *err, size_t errcap)
+{
+    ygg_lookup_info *infos = NULL;
+    size_t count = 0, i;
+    (void)args;
+    (void)err;
+    (void)errcap;
+    count = ygg_node_lookup_infos(srv->node, NULL, 0);
+    if (count > 0)
+        infos = (ygg_lookup_info *)malloc(count * sizeof *infos);
+    if (infos != NULL)
+        count = ygg_node_lookup_infos(srv->node, infos, count);
+    else
+        count = 0;
+    ygg_json_obj_begin(res);
+    ygg_json_key(res, "infos");
+    ygg_json_arr_begin(res);
+    for (i = 0; i < count; i++) {
+        char addr[46], keyhex[65];
+        size_t j;
+        addr_text(infos[i].key, addr);
+        key_hex(infos[i].key, keyhex);
+        ygg_json_obj_begin(res);
+        ygg_json_kv_str(res, "addr", addr);
+        ygg_json_kv_str(res, "key", keyhex);
+        ygg_json_key(res, "path");
+        ygg_json_arr_begin(res);
+        for (j = 0; j < infos[i].path_len; j++)
+            ygg_json_uint(res, infos[i].path[j]);
+        ygg_json_arr_end(res);
+        ygg_json_key(res, "time");
+        ygg_json_int(res, infos[i].time_unix);
+        ygg_json_obj_end(res);
+    }
+    ygg_json_arr_end(res);
+    ygg_json_obj_end(res);
+    free(infos);
+    return 0;
+}
+
+static int cmd_lookups_ext(void *ctx, ygg_admin_server *srv,
+                           const ygg_json_val *args,
+                           ygg_json_writer *res, char *err, size_t errcap)
+{
+    (void)ctx;
+    return cmd_lookups(srv, args, res, err, errcap);
+}
+
 /* Builtin handlers, seeded into every server's registry at start
  * (Go: admin.New + SetupAdminHandlers + core.SetAdmin). Sorted by
  * name, like Go's list output. */
@@ -1970,6 +2021,14 @@ int ygg_admin_server_start_ex(ygg_node *node, const char *admin_listen,
         iw_mutex_destroy(srv->lock);
         free(srv);
         return -1;
+    }
+    if (ygg_node_log_lookups(node)) {
+        /* Go: AddHandler error ignored in logLookups(). */
+        char reg_err[64];
+        (void)ygg_admin_server_add_handler(
+            srv, "lookups",
+            "Dump a record of lookups received in the past hour",
+            NULL, cmd_lookups_ext, NULL, reg_err, sizeof reg_err);
     }
     /* Go: url.Parse; on error Listen("tcp", whole string). */
     scheme[0] = '\0';

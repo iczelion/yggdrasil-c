@@ -5,6 +5,7 @@
  * (from the underlying conn's authenticated source address) over
  * (ownKey || msg) and drops packets that fail, exactly like Go. */
 #include "ironwood/iw_signed.h"
+#include "ironwood/iw_platform.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@ struct iw_signed_packetconn {
     iw_packetconn *pc; /* owned underlying network PacketConn */
     iw_privkey secret; /* Go: secret ed25519.PrivateKey */
     iw_pubkey public;  /* Go: public ed25519.PublicKey */
+    uint64_t read_deadline_ms; /* IW-03: absolute, 0 = none */
 };
 
 static iw_signed_packetconn *wrap_common(iw_packetconn *pc,
@@ -107,6 +109,11 @@ static int signed_read(iw_signed_packetconn *spc, uint8_t *buf, size_t len,
     for (;;) {
         iw_pubkey from;
         const uint8_t *msg;
+        if (spc->read_deadline_ms != 0 &&
+            iw_now_ms() >= spc->read_deadline_ms) {
+            result = -IW_ERR_TIMEOUT;
+            break;
+        }
         size_t msg_len, need;
         iw_signature sig;
         int n = use_timeout ? iw_packetconn_read_from_ex(spc->pc, scratch,
@@ -163,6 +170,30 @@ int iw_signed_packetconn_read_from_ex(iw_signed_packetconn *spc, uint8_t *buf,
     if (spc == NULL || buf == NULL)
         return IW_ERR_BAD_ADDRESS;
     return signed_read(spc, buf, len, from_out, timeout_ms, 1);
+}
+
+int iw_signed_packetconn_set_deadline(iw_signed_packetconn *spc, uint64_t abs_ms)
+{
+    return iw_signed_packetconn_set_read_deadline(spc, abs_ms);
+}
+
+int iw_signed_packetconn_set_read_deadline(iw_signed_packetconn *spc, uint64_t abs_ms)
+{
+    if (spc != NULL)
+        spc->read_deadline_ms = abs_ms;
+    return 0; /* Go: always nil */
+}
+
+int iw_signed_packetconn_set_write_deadline(iw_signed_packetconn *spc, uint64_t abs_ms)
+{
+    (void)spc;
+    (void)abs_ms;
+    return 0; /* Go: no-op */
+}
+
+const iw_privkey *iw_signed_packetconn_private_key(const iw_signed_packetconn *spc)
+{
+    return spc != NULL ? &spc->secret : NULL;
 }
 
 int iw_signed_packetconn_close(iw_signed_packetconn *spc)

@@ -35,6 +35,12 @@ void iw_signed_packetconn_free(iw_signed_packetconn *spc);
  * and its length returned (IW_ERR_* on failure). */
 int iw_signed_packetconn_read_from(iw_signed_packetconn *spc, uint8_t *buf,
                                    size_t len, iw_pubkey *from_out);
+/* Persistent deadlines + PrivateKey (IW-03/04; see iw_packetconn.h). */
+int iw_signed_packetconn_set_deadline(iw_signed_packetconn *spc, uint64_t abs_ms);
+int iw_signed_packetconn_set_read_deadline(iw_signed_packetconn *spc, uint64_t abs_ms);
+int iw_signed_packetconn_set_write_deadline(iw_signed_packetconn *spc, uint64_t abs_ms);
+const iw_privkey *iw_signed_packetconn_private_key(const iw_signed_packetconn *spc);
+
 int iw_signed_packetconn_read_from_ex(iw_signed_packetconn *spc, uint8_t *buf,
                                       size_t len, iw_pubkey *from_out,
                                       uint64_t timeout_ms);

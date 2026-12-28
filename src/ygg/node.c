@@ -238,6 +238,11 @@ struct ygg_node {
     int tun_deferred;       /* 1 = TUN started via ygg_node_start_tun */
     ygg_node_log_fn log_fn;
     void *log_context;
+    /* LogLookups records (Go admin/options.go): last lookup per key. */
+    ygg_lookup_info *lookups;
+    size_t lookups_count;
+    size_t lookups_cap;
+    iw_mutex *lookups_lock;
 };
 
 static void set_error(ygg_node_error *error, const char *field,
@@ -3776,6 +3781,83 @@ static void node_ignore_sigpipe(void)
 #endif
 }
 
+/* LogLookups logger (Go admin/options.go logLookups): record the
+ * latest lookup per source key. Called from the pathfinder under the
+ * core lock; takes only lookups_lock, so no lock inversion. */
+static void node_lookup_log(void *ctx, const iw_pubkey *key,
+                            const uint64_t *path, size_t path_len,
+                            const iw_pubkey *target)
+{
+    ygg_node *node = (ygg_node *)ctx;
+    size_t i, n;
+    (void)target; /* Go's admin logger ignores Target */
+    if (node == NULL || node->lookups_lock == NULL || key == NULL)
+        return;
+    iw_mutex_lock(node->lookups_lock);
+    for (i = 0; i < node->lookups_count; i++) {
+        if (memcmp(node->lookups[i].key, key->b, 32) == 0)
+            break;
+    }
+    if (i == node->lookups_count) {
+        if (node->lookups_count == node->lookups_cap) {
+            size_t ncap = node->lookups_cap != 0 ?
+                          node->lookups_cap * 2 : 16;
+            ygg_lookup_info *nl = (ygg_lookup_info *)realloc(
+                node->lookups, ncap * sizeof *nl);
+            if (nl == NULL) {
+                iw_mutex_unlock(node->lookups_lock);
+                return;
+            }
+            node->lookups = nl;
+            node->lookups_cap = ncap;
+        }
+        node->lookups_count++;
+    }
+    memset(&node->lookups[i], 0, sizeof node->lookups[i]);
+    memcpy(node->lookups[i].key, key->b, 32);
+    n = path_len < 16 ? path_len : 16;
+    if (path != NULL && n > 0)
+        memcpy(node->lookups[i].path, path, n * sizeof(uint64_t));
+    node->lookups[i].path_len = n;
+    node->lookups[i].time_unix = (int64_t)(iw_now_ms() / 1000u);
+    iw_mutex_unlock(node->lookups_lock);
+}
+
+int ygg_node_log_lookups(const ygg_node *node)
+{
+    return node != NULL && node->lookups_lock != NULL;
+}
+
+size_t ygg_node_lookup_infos(ygg_node *node, ygg_lookup_info *out,
+                             size_t cap)
+{
+    size_t i, w, n, copied;
+    int64_t now;
+    if (node == NULL || node->lookups_lock == NULL)
+        return 0;
+    now = (int64_t)(iw_now_ms() / 1000u);
+    iw_mutex_lock(node->lookups_lock);
+    n = node->lookups_count;
+    copied = 0;
+    if (out != NULL) {
+        copied = n < cap ? n : cap;
+        if (copied > 0)
+            memcpy(out, node->lookups, copied * sizeof *out);
+        /* Go: entries older than 24h are deleted during the read
+         * but still included in this response. */
+        w = 0;
+        for (i = 0; i < n; i++) {
+            if (now - node->lookups[i].time_unix <= 24 * 3600)
+                node->lookups[w++] = node->lookups[i];
+        }
+        node->lookups_count = w;
+        iw_mutex_unlock(node->lookups_lock);
+        return copied;
+    }
+    iw_mutex_unlock(node->lookups_lock);
+    return n;
+}
+
 ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
                                 ygg_node_error *error)
 {
@@ -3993,6 +4075,16 @@ ygg_node_result ygg_node_create(const ygg_config *config, ygg_node **node_out,
         set_error(error, "packetconn",
                   "could not create raw Ironwood PacketConn");
         goto fail;
+    }
+    if (config->log_lookups) {
+        owner->lookups_lock = iw_mutex_create();
+        if (owner->lookups_lock == NULL) {
+            set_error(error, "LogLookups",
+                      "could not create lookup log lock");
+            goto fail;
+        }
+        iw_debug_set_lookup_logger((iw_core *)owner->packetconn,
+                                   node_lookup_log, owner);
     }
     {
         ygg_session_group_auth auth;
@@ -4549,6 +4641,9 @@ void ygg_node_destroy(ygg_node *node)
     ygg_tls_config_free(node->tls_cfg);
     node->tls_cfg = NULL;
     free(node->read_scratch);
+    free(node->lookups);
+    if (node->lookups_lock != NULL)
+        iw_mutex_destroy(node->lookups_lock);
     free(node);
 }
 

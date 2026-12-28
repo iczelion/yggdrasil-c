@@ -16,6 +16,7 @@ struct iw_packetconn {
     uint64_t recv_bytes;
     iw_mutex *close_lock;      /* serializes close() */
     int closed;
+    uint64_t read_deadline_ms; /* IW-03: absolute, 0 = none */
     iw_thread *maint;          /* router tick + keepalives */
 };
 
@@ -212,9 +213,11 @@ int iw_packetconn_read_from_ex(iw_packetconn *pc, uint8_t *buf, size_t len,
     for (;;) {
         iw_msg *m;
         int closed;
+        uint64_t deadline;
 
         iw_mutex_lock(pc->recv_lock);
         closed = pc->closed;
+        deadline = pc->read_deadline_ms;
         m = iw_queue_try_pop(pc->recv_q);
         if (m)
             pc->recv_bytes -= m->len;
@@ -231,10 +234,42 @@ int iw_packetconn_read_from_ex(iw_packetconn *pc, uint8_t *buf, size_t len,
         }
         if (closed)
             return -IW_ERR_CLOSED;
-        if (timeout_ms && iw_now_ms() - start >= timeout_ms)
-            return -IW_ERR_TIMEOUT;
+        {
+            uint64_t now = iw_now_ms();
+            if (deadline != 0 && now >= deadline)
+                return -IW_ERR_TIMEOUT;
+            if (timeout_ms && now - start >= timeout_ms)
+                return -IW_ERR_TIMEOUT;
+        }
         iw_sleep_ms(20);
     }
+}
+
+int iw_packetconn_set_deadline(iw_packetconn *pc, uint64_t abs_ms)
+{
+    return iw_packetconn_set_read_deadline(pc, abs_ms);
+}
+
+int iw_packetconn_set_read_deadline(iw_packetconn *pc, uint64_t abs_ms)
+{
+    if (pc == NULL)
+        return 0; /* Go: always nil */
+    iw_mutex_lock(pc->recv_lock);
+    pc->read_deadline_ms = abs_ms;
+    iw_mutex_unlock(pc->recv_lock);
+    return 0;
+}
+
+int iw_packetconn_set_write_deadline(iw_packetconn *pc, uint64_t abs_ms)
+{
+    (void)pc;
+    (void)abs_ms;
+    return 0; /* Go: no-op */
+}
+
+const iw_privkey *iw_packetconn_private_key(const iw_packetconn *pc)
+{
+    return pc != NULL ? &pc->core.crypto.privateKey : NULL;
 }
 
 int iw_packetconn_read_from(iw_packetconn *pc, uint8_t *buf, size_t len,

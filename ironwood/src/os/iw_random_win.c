@@ -6,22 +6,23 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <stddef.h>
+#include <stdlib.h>
 
-/* Signature must match TweetNaCl's extern declaration. */
+/* Signature must match TweetNaCl's extern declaration.
+ * IW-01 (DIFF-MAP): fail-stop on CSPRNG failure (see POSIX backend);
+ * never emit zero-filled key material. */
 void randombytes(unsigned char *x, unsigned long long n)
 {
     HCRYPTPROV h = 0;
 
     if (!CryptAcquireContextA(&h, NULL, NULL, PROV_RSA_FULL,
-                              CRYPT_VERIFYCONTEXT)) {
-        ZeroMemory(x, (SIZE_T)n);   /* fail closed, never leak stack */
-        return;
-    }
+                              CRYPT_VERIFYCONTEXT))
+        abort();
     while (n > 0) {
         DWORD chunk = (n > 0x40000000u) ? 0x40000000u : (DWORD)n;
         if (!CryptGenRandom(h, chunk, x)) {
-            ZeroMemory(x, (SIZE_T)n);
-            break;
+            CryptReleaseContext(h, 0);
+            abort();
         }
         x += chunk;
         n -= chunk;

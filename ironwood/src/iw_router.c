@@ -1343,3 +1343,12 @@ int iw_router_get_path(iw_router *r, const iw_pubkey *key, iw_path *path_out,
 
 iw_rnode *iw_router_node(iw_router *r, const iw_pubkey *key) { return node_get(r, key); }
 const iw_router_info *iw_router_info_get(iw_router *r, const iw_pubkey *key) { return info_get(r, key); }
+
+void iw_router_set_lookup_logger(iw_router *r, iw_lookup_log_fn fn,
+                                 void *context)
+{
+    if (r == NULL)
+        return;
+    r->lookup_log = fn;
+    r->lookup_log_ctx = context;
+}

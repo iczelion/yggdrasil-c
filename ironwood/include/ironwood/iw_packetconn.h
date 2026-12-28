@@ -31,6 +31,17 @@ int iw_packetconn_handle_conn(iw_packetconn *pc, const iw_pubkey *key,
  * IW_ERR_CLOSED / IW_ERR_TIMEOUT. */
 int iw_packetconn_read_from(iw_packetconn *pc, uint8_t *buf, size_t len,
                             iw_pubkey *from_out);
+/* Persistent deadlines (IW-03; Go net.PacketConn SetDeadline family).
+ * abs_ms is an absolute iw_now_ms() timestamp; 0 clears. The read
+ * deadline additionally bounds read_from_ex (already-queued data is
+ * still delivered first, as in Go's select). Setters always return 0
+ * (Go nil). SetWriteDeadline is a no-op in Go and mirrored here. */
+int iw_packetconn_set_deadline(iw_packetconn *pc, uint64_t abs_ms);
+int iw_packetconn_set_read_deadline(iw_packetconn *pc, uint64_t abs_ms);
+int iw_packetconn_set_write_deadline(iw_packetconn *pc, uint64_t abs_ms);
+/* Go PrivateKey() (IW-04): 64-byte ed25519 seed||pubkey. */
+const iw_privkey *iw_packetconn_private_key(const iw_packetconn *pc);
+
 int iw_packetconn_read_from_ex(iw_packetconn *pc, uint8_t *buf, size_t len,
                                iw_pubkey *from_out, uint64_t timeout_ms);
 int iw_packetconn_write_to(iw_packetconn *pc, const uint8_t *buf, size_t len,
@@ -39,6 +50,10 @@ int iw_packetconn_write_to(iw_packetconn *pc, const uint8_t *buf, size_t len,
  * The pathfinder may throttle repeated requests. Returns 0 on acceptance, or
  * an IW_ERR_* value. */
 int iw_packetconn_send_lookup(iw_packetconn *pc, const iw_pubkey *partial_key);
+
+/* IW-04: Go's SendLookup returns nothing; the C port returns 0 on
+ * acceptance or an IW_ERR_* code (e.g. throttled) — intentional extra
+ * information, callers in Go rely on the router-side throttle only. */
 
 int iw_packetconn_close(iw_packetconn *pc);   /* first call: 0, then CLOSED */
 int iw_packetconn_is_closed(const iw_packetconn *pc);

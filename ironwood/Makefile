@@ -84,6 +84,12 @@ test_pmon: tests/test_peer_monitor.c libironwood.a
 test_signed: tests/test_signed.c libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_signed.c libironwood.a $(LIBS)
 
+test_fuzz: tests/test_fuzz.c libironwood.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_fuzz.c libironwood.a $(LIBS)
+
+fuzz: test_fuzz
+	./test_fuzz
+
 test: test_iw test_plat test_wire test_net test_router test_core test_pmon test_signed
 	./test_iw
 	./test_plat
@@ -112,6 +118,7 @@ clean:
 	      test_iw test_iw.exe test_plat test_plat.exe \
 	      test_wire test_wire.exe test_net test_net.exe \
 	      test_router test_router.exe test_core test_core.exe \
-      test_pmon test_pmon.exe test_signed test_signed.exe
+      test_pmon test_pmon.exe test_signed test_signed.exe \
+      test_fuzz test_fuzz.exe
 
-.PHONY: all test clean
+.PHONY: all test fuzz clean

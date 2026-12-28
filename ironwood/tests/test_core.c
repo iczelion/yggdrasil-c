@@ -9,6 +9,7 @@
 #include "ironwood/iw_router.h"
 #include "ironwood/iw_crypto.h"
 #include "ironwood/iw_platform.h"
+#include "ironwood/iw_session.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -400,6 +401,57 @@ static void test_tcp_two_nodes(void)
     teardown(pcs, 2, (iw_thread *[]){tA, tB}, 2);
 }
 
+
+/* IW-03/IW-04: persistent deadlines and PrivateKey() accessors. */
+static void test_deadlines_and_privatekey(void)
+{
+    iw_crypto k;
+    iw_packetconn *pc;
+    iw_sessionconn *sc;
+    uint8_t buf[64];
+    iw_pubkey from;
+    uint64_t t0;
+    int n;
+
+    CHECK(iw_crypto_from_seed(&k,
+          (const uint8_t *)"0123456789abcdef0123456789abcdef") == 0);
+    pc = iw_packetconn_create(k.privateKey.b);
+    CHECK(pc != NULL);
+    if (pc == NULL)
+        return;
+    CHECK(iw_packetconn_private_key(pc) != NULL);
+    CHECK(memcmp(iw_packetconn_private_key(pc)->b, k.privateKey.b, 64) == 0);
+    CHECK(iw_packetconn_set_write_deadline(pc, 12345) == 0); /* Go no-op */
+    /* Past read deadline: immediate timeout even with no per-call one. */
+    CHECK(iw_packetconn_set_read_deadline(pc, 1) == 0);
+    t0 = iw_now_ms();
+    n = iw_packetconn_read_from(pc, buf, sizeof buf, &from);
+    CHECK(n == -IW_ERR_TIMEOUT);
+    CHECK(iw_now_ms() - t0 < 1000);
+    /* Clearing (SetDeadline(0)) restores per-call-timeout behaviour. */
+    CHECK(iw_packetconn_set_deadline(pc, 0) == 0);
+    n = iw_packetconn_read_from_ex(pc, buf, sizeof buf, &from, 30);
+    CHECK(n == -IW_ERR_TIMEOUT);
+
+    /* Session layer: same surface over the encrypted conn. */
+    sc = iw_sessionconn_create(pc, k.privateKey.b, NULL, 0);
+    CHECK(sc != NULL);
+    if (sc != NULL) {
+        CHECK(iw_sessionconn_private_key(sc) != NULL);
+        CHECK(memcmp(iw_sessionconn_private_key(sc)->b,
+                     k.privateKey.b, 64) == 0);
+        CHECK(iw_sessionconn_set_write_deadline(sc, 7) == 0);
+        CHECK(iw_sessionconn_set_read_deadline(sc, 1) == 0);
+        n = iw_sessionconn_read_from(sc, buf, sizeof buf, &from);
+        CHECK(n == -IW_ERR_TIMEOUT);
+        CHECK(iw_sessionconn_set_deadline(sc, 0) == 0);
+        iw_sessionconn_close(sc);
+        iw_sessionconn_free(sc);
+    }
+    iw_packetconn_close(pc);
+    iw_packetconn_free(pc);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -407,6 +459,7 @@ int main(void)
     test_line_network();
     test_random_tree_network();
     test_tcp_two_nodes();
+    test_deadlines_and_privatekey();
 
     printf("core_checks=%d core_fails=%d\n", g_checks, g_fails);
     if (g_fails == 0)
