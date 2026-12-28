@@ -49,10 +49,10 @@
 #include <errno.h>
 #endif
 
-#define NODE_MAX_WORKERS 128u
-#define NODE_MAX_ENDPOINTS 128u
+#define NODE_MAX_WORKERS 1024u
+#define NODE_MAX_ENDPOINTS 1024u
 #define NODE_SESSION_PACKET_IPV6 1u
-#define NODE_MAX_PEER_PINS 8u
+#define NODE_MAX_PEER_PINS 64u
 #define NODE_DEFAULT_MAX_BACKOFF_MS 4096000u
 #define NODE_MIN_MAX_BACKOFF_MS 5000u
 #define NODE_PACKET_CAPACITY (65535u + 1u)
@@ -71,7 +71,7 @@ typedef struct peer_endpoint {
     uint8_t password[YGG_PEER_PASSWORD_MAX];
     size_t password_length;
     int use_tls;
-    char sni[128];
+    char sni[512];
     /* unix:// */
     char unix_path[128];
     /* socks:// [user:pass@]proxy:port/target:port */
@@ -683,7 +683,9 @@ static int parse_public_key(const char *hex, iw_pubkey *key)
             return 0;
         key->b[i] = (uint8_t)((hi << 4) | lo);
     }
-    return iw_pubkey_valid(key->b);
+    /* Go links.add pin validation is hex decode + length only; the
+     * Yggdrasil address-form check (iw_pubkey_valid) is NOT applied. */
+    return 1;
 }
 
 static int ascii_strcmp_public(const char *a, const char *b)
@@ -1299,31 +1301,61 @@ static int add_peer_pin(peer_endpoint *endpoint, const char *hex)
 
 static int parse_max_backoff(const char *text, uint32_t *milliseconds_out)
 {
+    /* Go time.ParseDuration grammar: optional sign, then one or more
+     * (decimal number + unit) groups; units ns/us/µs/μs/ms/s/m/h.
+     * Overflow beyond int64 ns is an error in Go; durations above
+     * the uint32 ms range saturate here instead of failing (Go
+     * stores the full Duration; the >=5s rule is identical). */
     const char *p = text;
-    double total = 0.0;
+    long double total_ms = 0.0L;
+    int neg = 0;
     if (text == NULL || *text == '\0' || milliseconds_out == NULL)
         return 0;
-    while (*p != '\0') {
-        char *end = NULL;
-        double amount = strtod(p, &end);
-        double scale;
-        if (end == p || amount < 0.0)
-            return 0;
-        p = end;
-        if (p[0] == 'n' && p[1] == 's') { scale = 0.000001; p += 2; }
-        else if (p[0] == 'u' && p[1] == 's') { scale = 0.001; p += 2; }
-        else if (p[0] == 'm' && p[1] == 's') { scale = 1.0; p += 2; }
-        else if (p[0] == 's') { scale = 1000.0; p++; }
-        else if (p[0] == 'm') { scale = 60000.0; p++; }
-        else if (p[0] == 'h') { scale = 3600000.0; p++; }
-        else return 0;
-        total += amount * scale;
-        if (total > (double)UINT32_MAX)
-            return 0;
-    }
-    if (total < (double)NODE_MIN_MAX_BACKOFF_MS)
+    if (*p == '-' || *p == '+') { neg = (*p == '-'); p++; }
+    if (*p == '\0')
         return 0;
-    *milliseconds_out = (uint32_t)total;
+    while (*p != '\0') {
+        long double amount = 0.0L;
+        long double scale;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            amount = amount * 10.0L + (long double)(*p - '0');
+            p++;
+            digits++;
+        }
+        if (*p == '.') {
+            long double frac = 0.0L, fscale = 0.1L;
+            p++;
+            while (*p >= '0' && *p <= '9') {
+                frac += (long double)(*p - '0') * fscale;
+                fscale *= 0.1L;
+                p++;
+                digits++;
+            }
+            amount += frac;
+        }
+        if (digits == 0)
+            return 0;
+        if (p[0] == 'n' && p[1] == 's') { scale = 0.000001L; p += 2; }
+        else if (p[0] == 'u' && p[1] == 's') { scale = 0.001L; p += 2; }
+        else if ((uint8_t)p[0] == 0xC2u && (uint8_t)p[1] == 0xB5u && p[2] == 's') { scale = 0.001L; p += 3; }
+        else if ((uint8_t)p[0] == 0xCEu && (uint8_t)p[1] == 0xBCu && p[2] == 's') { scale = 0.001L; p += 3; }
+        else if (p[0] == 'm' && p[1] == 's') { scale = 1.0L; p += 2; }
+        else if (p[0] == 's') { scale = 1000.0L; p++; }
+        else if (p[0] == 'm') { scale = 60000.0L; p++; }
+        else if (p[0] == 'h') { scale = 3600000.0L; p++; }
+        else return 0;
+        total_ms += amount * scale;
+        if (total_ms > 9223372036854775807.0L / 1000000.0L)
+            return 0; /* Go: time: invalid duration (overflow) */
+    }
+    if (neg)
+        total_ms = -total_ms;
+    if (total_ms < (long double)NODE_MIN_MAX_BACKOFF_MS)
+        return 0;
+    if (total_ms > (long double)UINT32_MAX)
+        total_ms = (long double)UINT32_MAX;
+    *milliseconds_out = (uint32_t)total_ms;
     return 1;
 }
 
@@ -4021,7 +4053,7 @@ static int link_dial_once_single(ygg_node *owner,
         }
         if (endpoint->scheme == YGG_LINK_WSS) {
             struct iw_conn *tls_conn = NULL;
-            char sni[160];
+            char sni[544];
             snprintf(sni, sizeof sni, "%s",
                      endpoint->sni[0] != '\0' ? endpoint->sni
                                                : endpoint->ws_host);
