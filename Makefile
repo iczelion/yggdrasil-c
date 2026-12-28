@@ -49,6 +49,7 @@ endif
   YGG_ADMIN_TEST := test_ygg_admin.exe
   YGG_MULTICAST_TEST := test_ygg_multicast.exe
   YGG_TLS_TEST := test_ygg_link_tls.exe
+  YGG_TLS12_TEST := test_tls12_crypto.exe
   YGG_PEERING_TEST := test_ygg_link_peering.exe
   YGG_LINKPROTO_TEST := test_ygg_linkproto.exe
   YGG_PEER_URI_TEST := test_ygg_peer_uri.exe
@@ -90,6 +91,7 @@ else
   YGG_ADMIN_TEST := test_ygg_admin
   YGG_MULTICAST_TEST := test_ygg_multicast
   YGG_TLS_TEST := test_ygg_link_tls
+  YGG_TLS12_TEST := test_tls12_crypto
   YGG_PEERING_TEST := test_ygg_link_peering
   YGG_LINKPROTO_TEST := test_ygg_linkproto
   YGG_PEER_URI_TEST := test_ygg_peer_uri
@@ -132,7 +134,7 @@ ygg-test-bin: $(YGG_ADDR_TEST) $(YGG_IP6_TEST) $(YGG_ICMP6_TEST) $(YGG_TUNTAP_TE
               $(YGG_KEYSEED_TEST) $(YGG_CONFIG_TEST) $(YGG_SOCKS5_TEST) \
               $(YGG_EVENT_LOOP_TEST) $(YGG_SOCKS5_SERVER_TEST) $(YGG_DNS_TEST) $(YGG_MAPPING_TEST) \
               $(YGG_PEER_HANDSHAKE_TEST) $(YGG_SESSION_CRYPTO_TEST) \
-              $(YGG_ADMIN_TEST) $(YGG_MULTICAST_TEST) $(YGG_TLS_TEST) \
+              $(YGG_ADMIN_TEST) $(YGG_MULTICAST_TEST) $(YGG_TLS_TEST) $(YGG_TLS12_TEST) \
               $(YGG_PEERING_TEST) $(YGG_LINKPROTO_TEST) $(YGG_PEER_URI_TEST) \
               $(YGG_QUIC_TEST) $(YGG_STUN_TEST) $(YGG_KCP_LINK_TEST) \
               $(YGG_PUNCH_TEST) $(YGG_CTL_TEST)
@@ -425,6 +427,7 @@ ygg-test: ygg-test-bin $(YGG_APP) $(YGG_STACK_APP)
 	./$(YGG_SESSION_CRYPTO_TEST)
 	./$(YGG_MULTICAST_TEST)
 	./$(YGG_TLS_TEST)
+	./$(YGG_TLS12_TEST)
 	./$(YGG_PEERING_TEST)
 	./$(YGG_LINKPROTO_TEST)
 	./$(YGG_PEER_URI_TEST)
@@ -483,6 +486,11 @@ $(YGG_TLS_TEST): tests/test_link_tls.c src/ygg/tls13.c src/ygg/tls13_crypto.c \
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_link_tls.c src/ygg/tls13.c \
 	    src/ygg/tls13_crypto.c ironwood/libironwood.a $(LIBS)
 
+$(YGG_TLS12_TEST): tests/test_tls12_crypto.c src/ygg/tls13_crypto.c \
+                   include/yggdrasil/tls13_crypto.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_tls12_crypto.c \
+	    src/ygg/tls13_crypto.c $(LIBS)
+
 $(YGG_STUN_TEST): tests/test_stun.c src/ygg/stun_client.c src/ygg/udp_link.c \
                   third_party/kcp/ikcp.c \
                   include/yggdrasil/stun_client.h include/yggdrasil/udp_link.h \
@@ -528,6 +536,7 @@ clean:
 	      test_ygg_admin test_ygg_admin.exe \
       test_ygg_multicast test_ygg_multicast.exe \
       test_ygg_link_tls test_ygg_link_tls.exe \
+      test_tls12_crypto test_tls12_crypto.exe \
       test_ygg_link_peering test_ygg_link_peering.exe \
       test_ygg_linkproto test_ygg_linkproto.exe \
       test_ygg_peer_uri test_ygg_peer_uri.exe \

@@ -61,6 +61,53 @@ int ygg_tls_aes128gcm_decrypt(uint8_t *out /* length - 16 */,
                               const uint8_t *aad, size_t aad_length,
                               const uint8_t *ct, size_t ct_length);
 
+/* ---- TLS 1.2 additions (F-18): hash dispatch, generic AES/GCM ---- */
+enum {
+    YGG_TLS_HASH_SHA1 = 1,
+    YGG_TLS_HASH_SHA256 = 2,
+    YGG_TLS_HASH_SHA384 = 3,
+    YGG_TLS_HASH_SHA512 = 4
+};
+enum {
+    YGG_TLS_CURVE_P256 = 23,
+    YGG_TLS_CURVE_P384 = 24,
+    YGG_TLS_CURVE_P521 = 25
+};
+size_t ygg_tls_hash_len(int hash_id);
+int ygg_tls_hash(int hash_id, uint8_t *out, const uint8_t *data, size_t length);
+void ygg_tls_hmac(int hash_id, uint8_t *out, const uint8_t *key,
+                  size_t key_length, const uint8_t *msg, size_t msg_length);
+int ygg_tls_aes_ecb_encrypt_block(uint8_t out[16], const uint8_t *key,
+                                  size_t key_len, const uint8_t in[16]);
+int ygg_tls_aes_ecb_decrypt_block(uint8_t out[16], const uint8_t *key,
+                                  size_t key_len, const uint8_t in[16]);
+int ygg_tls_aesgcm_encrypt(uint8_t *out, const uint8_t *key, size_t key_len,
+                           const uint8_t nonce[12], const uint8_t *aad,
+                           size_t aad_length, const uint8_t *pt,
+                           size_t pt_length);
+int ygg_tls_aesgcm_decrypt(uint8_t *out, const uint8_t *key, size_t key_len,
+                           const uint8_t nonce[12], const uint8_t *aad,
+                           size_t aad_length, const uint8_t *ct,
+                           size_t ct_length);
+/* NIST P-256/384/521 key agreement / signatures (bignum, handshake-only).
+ * make_keypair derives the scalar as (rand mod (n-1)) + 1 from caller
+ * supplied randomness; pub_out is 0x04 || X || Y uncompressed. */
+int ygg_tls_ec_make_keypair(int curve_id, const uint8_t *rand, size_t rand_len,
+                            uint8_t *priv_out, uint8_t *pub_out);
+int ygg_tls_ec_shared(int curve_id, const uint8_t *priv, size_t priv_len,
+                      const uint8_t *pub_point, size_t pub_len,
+                      uint8_t *shared_out);
+int ygg_tls_ecdsa_verify(int curve_id, const uint8_t *pub_point, size_t pub_len,
+                         const uint8_t *digest, size_t digest_len,
+                         const uint8_t *sig, size_t sig_len);
+/* RSA verification: digest must already match hash_id's length; pss!=0
+ * selects RSA-PSS with SaltLengthEqualsHash (Go verifyHandshakeSignature),
+ * otherwise PKCS#1 v1.5. n/e/sig are big-endian byte strings. */
+int ygg_tls_rsa_verify(int hash_id, int pss, const uint8_t *n_bytes,
+                       size_t n_len, const uint8_t *e_bytes, size_t e_len,
+                       const uint8_t *digest, size_t digest_len,
+                       const uint8_t *sig, size_t sig_len);
+
 /* Poly1305 one-shot MAC (RFC 8439 §2.5), kept public for test vectors. */
 void ygg_tls_poly1305(uint8_t tag[16], const uint8_t *msg, size_t msg_length,
                       const uint8_t key[32]);
