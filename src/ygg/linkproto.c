@@ -1971,6 +1971,18 @@ int ygg_ws_listen(uint32_t ipv4_host_order, uint16_t port,
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
                    sizeof one);
+#if defined(__APPLE__)
+        {
+#ifndef SO_RECV_ANYIF
+#define SO_RECV_ANYIF 0x1104 /* sys/socket.h on Darwin */
+#endif
+            int anyif = 1;
+            /* Go link_tcp_darwin tcpContext: SO_RECV_ANYIF on every
+             * TCP dial/listen socket. */
+            (void)setsockopt(fd, SOL_SOCKET, SO_RECV_ANYIF,
+                             (const char *)&anyif, sizeof anyif);
+        }
+#endif
     }
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -2019,6 +2031,18 @@ int ygg_ws_listen6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
                    sizeof one);
+#if defined(__APPLE__)
+        {
+#ifndef SO_RECV_ANYIF
+#define SO_RECV_ANYIF 0x1104 /* sys/socket.h on Darwin */
+#endif
+            int anyif = 1;
+            /* Go link_tcp_darwin tcpContext: SO_RECV_ANYIF on every
+             * TCP dial/listen socket. */
+            (void)setsockopt(fd, SOL_SOCKET, SO_RECV_ANYIF,
+                             (const char *)&anyif, sizeof anyif);
+        }
+#endif
     }
     memset(&a, 0, sizeof a);
     a.sin6_family = AF_INET6;

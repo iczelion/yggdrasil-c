@@ -343,7 +343,24 @@ static int mc_udp_open(mc_sock *out)
     if (s < 0)
         return -1;
 #endif
+#if defined(__APPLE__)
+    {
+#ifndef SO_REUSEPORT
+#define SO_REUSEPORT 0x0200 /* sys/socket.h on Darwin */
+#endif
+#ifndef SO_RECV_ANYIF
+#define SO_RECV_ANYIF 0x1104 /* sys/socket.h on Darwin */
+#endif
+        /* Go multicast_darwin.go: SO_REUSEPORT + SO_RECV_ANYIF (the
+         * non-Darwin unix path uses SO_REUSEADDR — parity below). */
+        setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (const char *)&one,
+                   sizeof one);
+        setsockopt(s, SOL_SOCKET, SO_RECV_ANYIF, (const char *)&one,
+                   sizeof one);
+    }
+#else
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+#endif
     memset(&a, 0, sizeof a);
     a.sin6_family = AF_INET6;
     a.sin6_port = htons((unsigned short)MC_GROUP_PORT);

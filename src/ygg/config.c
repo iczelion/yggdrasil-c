@@ -1323,6 +1323,16 @@ int ygg_config_init_defaults(ygg_config *config, ygg_config_error *error)
     config->admin_listen = duplicate_text("unix:///var/run/yggdrasil.sock");
     config->if_name = duplicate_text("auto");
     multicast_count = 3;
+#elif defined(__FreeBSD__)
+    /* Go defaults_freebsd.go: DefaultIfName /dev/tun0, MTU 32767. */
+    config->admin_listen = duplicate_text("unix:///var/run/yggdrasil.sock");
+    config->if_name = duplicate_text("/dev/tun0");
+    multicast_count = 1;
+#elif defined(__OpenBSD__)
+    /* Go defaults_openbsd.go: DefaultIfName tun0, MTU 16384. */
+    config->admin_listen = duplicate_text("unix:///var/run/yggdrasil.sock");
+    config->if_name = duplicate_text("tun0");
+    multicast_count = 1;
 #else
     config->admin_listen = duplicate_text("unix:///var/run/yggdrasil.sock");
     config->if_name = duplicate_text("auto");
@@ -1330,7 +1340,13 @@ int ygg_config_init_defaults(ygg_config *config, ygg_config_error *error)
 #endif
     config->private_key_path = duplicate_text("");
     config->group_password = duplicate_text("");
+#if defined(__FreeBSD__)
+    config->if_mtu = 32767u;
+#elif defined(__OpenBSD__)
+    config->if_mtu = 16384u;
+#else
     config->if_mtu = 65535u;
+#endif
     config->node_info_is_null = 1;
     if (config->admin_listen == NULL || config->if_name == NULL ||
         config->private_key_path == NULL || config->group_password == NULL) {

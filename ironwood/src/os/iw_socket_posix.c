@@ -147,6 +147,18 @@ int iw_tcp_listen(uint32_t ip, uint16_t port, iw_tcp_listener **out)
     if (s < 0)
         return -1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#if defined(__APPLE__)
+    {
+#ifndef SO_RECV_ANYIF
+#define SO_RECV_ANYIF 0x1104 /* sys/socket.h on Darwin */
+#endif
+        int anyif = 1;
+        /* Go link_tcp_darwin tcpContext: SO_RECV_ANYIF on every TCP
+         * dial/listen socket. */
+        (void)setsockopt(s, SOL_SOCKET, SO_RECV_ANYIF, &anyif,
+                         sizeof anyif);
+    }
+#endif
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
@@ -247,6 +259,18 @@ int iw_tcp_connect(uint32_t ip, uint16_t port, iw_conn **out)
     s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0)
         return -1;
+#if defined(__APPLE__)
+    {
+#ifndef SO_RECV_ANYIF
+#define SO_RECV_ANYIF 0x1104 /* sys/socket.h on Darwin */
+#endif
+        int anyif = 1;
+        /* Go link_tcp_darwin tcpContext: SO_RECV_ANYIF on every TCP
+         * dial/listen socket. */
+        (void)setsockopt(s, SOL_SOCKET, SO_RECV_ANYIF, &anyif,
+                         sizeof anyif);
+    }
+#endif
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
@@ -274,6 +298,18 @@ int iw_tcp_listen6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
     if (s < 0)
         return -1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#if defined(__APPLE__)
+    {
+#ifndef SO_RECV_ANYIF
+#define SO_RECV_ANYIF 0x1104 /* sys/socket.h on Darwin */
+#endif
+        int anyif = 1;
+        /* Go link_tcp_darwin tcpContext: SO_RECV_ANYIF on every TCP
+         * dial/listen socket. */
+        (void)setsockopt(s, SOL_SOCKET, SO_RECV_ANYIF, &anyif,
+                         sizeof anyif);
+    }
+#endif
     setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof v6only);
     memset(&a, 0, sizeof a);
     a.sin6_family = AF_INET6;
@@ -309,6 +345,18 @@ int iw_tcp_connect6(const uint8_t addr16[16], uint32_t scope_id, uint16_t port,
     s = socket(AF_INET6, SOCK_STREAM, 0);
     if (s < 0)
         return -1;
+#if defined(__APPLE__)
+    {
+#ifndef SO_RECV_ANYIF
+#define SO_RECV_ANYIF 0x1104 /* sys/socket.h on Darwin */
+#endif
+        int anyif = 1;
+        /* Go link_tcp_darwin tcpContext: SO_RECV_ANYIF on every TCP
+         * dial/listen socket. */
+        (void)setsockopt(s, SOL_SOCKET, SO_RECV_ANYIF, &anyif,
+                         sizeof anyif);
+    }
+#endif
     memset(&a, 0, sizeof a);
     a.sin6_family = AF_INET6;
     a.sin6_port = htons(port);
