@@ -27,9 +27,11 @@ typedef enum ygg_netif_result {
 } ygg_netif_result;
 
 #define YGG_NETIF_ROUTE_PENDING 2
+/* Go ipv6rwc keyStoreTimeout: buffered packets and key entries alike
+ * live for two minutes; overwriting a destination's buffer restarts
+ * its timer. Buffers are per-destination single slots (addrBuffer /
+ * subnetBuffer) — there is no global queue cap. */
 #define YGG_NETIF_PENDING_TIMEOUT_MS 120000u
-#define YGG_NETIF_PENDING_MAX_PACKETS 128u
-#define YGG_NETIF_PENDING_MAX_BYTES (4u * 1024u * 1024u)
 
 /* route: 1 found, 0 absent, -1 ambiguous, YGG_NETIF_ROUTE_PENDING means a
  * partial-key lookup was accepted and the packet should be buffered; other
@@ -52,11 +54,16 @@ ygg_netif *ygg_netif_create(const uint8_t local_key[32], uint32_t mtu,
 void ygg_netif_destroy(ygg_netif *netif);
 
 /* send validates source/MTU and emits one raw IPv6 packet. If route() returns
- * YGG_NETIF_ROUTE_PENDING, the packet is copied into a bounded queue and
- * YGG_NETIF_QUEUED is returned. Callers should treat OK and QUEUED as accepted. */
+ * YGG_NETIF_ROUTE_PENDING, the packet replaces the single buffered packet
+ * for its destination (Go sendToAddress/sendToSubnet semantics; the
+ * 2-minute timer restarts) and YGG_NETIF_QUEUED is returned. Callers should
+ * treat OK and QUEUED as accepted. ERR_PENDING_FULL is only reported when
+ * the buffer copy cannot be allocated. */
 ygg_netif_result ygg_netif_send(ygg_netif *netif,
                                 const uint8_t *packet, size_t length);
-/* Retry buffered packets after route notifications. Returns the number sent
+/* Retry buffered packets after route notifications, expiring buffers
+ * older than YGG_NETIF_PENDING_TIMEOUT_MS (addr-form buffers first, then
+ * subnet-form, as in Go keyStore.update). Returns the number sent
  * locally/remotely or expired during this pass. */
 size_t ygg_netif_flush_pending(ygg_netif *netif, uint64_t now_ms);
 

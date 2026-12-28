@@ -6,12 +6,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct ygg_pending_packet {
-    struct ygg_pending_packet *next;
+/* Go ipv6rwc parity: one buffered packet per destination address and
+ * one per destination subnet (addrBuffer/subnetBuffer). A new packet to
+ * the same destination overwrites the buffered one and restarts the
+ * 2-minute expiry timer; there is no global queue capacity. */
+typedef struct ygg_pending_buffer {
+    struct ygg_pending_buffer *next;
     uint8_t *data;
     size_t length;
     uint64_t queued_at_ms;
-} ygg_pending_packet;
+} ygg_pending_buffer;
 
 struct ygg_netif {
     uint8_t local_key[32];
@@ -22,10 +26,8 @@ struct ygg_netif {
     ygg_netif_transmit_fn transmit;
     ygg_netif_receive_fn receive;
     void *context;
-    ygg_pending_packet *pending_head;
-    ygg_pending_packet *pending_tail;
-    size_t pending_count;
-    size_t pending_bytes;
+    ygg_pending_buffer *pending_addr_head;
+    ygg_pending_buffer *pending_subnet_head;
 };
 
 static int address_in_subnet(const uint8_t address[16], const uint8_t subnet[8])
@@ -53,57 +55,84 @@ static ygg_netif_result deliver(ygg_netif *netif, const ygg_ip6_view *view,
     return YGG_NETIF_OK;
 }
 
-static void pending_packet_free(ygg_pending_packet *pending)
+static void pending_buffer_free(ygg_pending_buffer *buffer)
 {
-    if (pending == NULL)
+    if (buffer == NULL)
         return;
-    free(pending->data);
-    free(pending);
+    free(buffer->data);
+    free(buffer);
 }
 
-static void pending_queue_remove(ygg_netif *netif,
-                                 ygg_pending_packet **link,
-                                 ygg_pending_packet *previous,
-                                 ygg_pending_packet *pending)
+static void pending_buffers_free(ygg_pending_buffer *head)
 {
-    *link = pending->next;
-    if (netif->pending_tail == pending)
-        netif->pending_tail = previous;
-    if (netif->pending_count != 0)
-        netif->pending_count--;
-    if (netif->pending_bytes >= pending->length)
-        netif->pending_bytes -= pending->length;
-    else
-        netif->pending_bytes = 0;
-    pending_packet_free(pending);
+    while (head != NULL) {
+        ygg_pending_buffer *next = head->next;
+        pending_buffer_free(head);
+        head = next;
+    }
 }
 
-static int pending_queue_packet(ygg_netif *netif, const uint8_t *packet,
-                                size_t length)
+/* Store packet as THE buffered packet for its destination: replace any
+ * existing buffer for the same address (or subnet) and restart the
+ * expiry timer, mirroring Go sendToAddress/sendToSubnet. The caller has
+ * already classified the destination as addr-form or subnet-form.
+ * Returns 1 on success, 0 on allocation failure. */
+static int pending_buffer_packet(ygg_netif *netif, const ygg_ip6_view *view,
+                                 const uint8_t *packet, size_t length)
 {
-    ygg_pending_packet *pending;
-    if (netif->pending_count >= YGG_NETIF_PENDING_MAX_PACKETS ||
-        length > YGG_NETIF_PENDING_MAX_BYTES ||
-        netif->pending_bytes > YGG_NETIF_PENDING_MAX_BYTES - length)
+    ygg_pending_buffer **list;
+    ygg_pending_buffer *buffer;
+    uint8_t *copy;
+
+    if (ygg_subnet_is_valid(view->destination)) {
+        list = &netif->pending_subnet_head;
+    } else {
+        list = &netif->pending_addr_head;
+    }
+    for (buffer = *list; buffer != NULL; buffer = buffer->next) {
+        ygg_ip6_view stored;
+        if (ygg_ip6_parse(buffer->data, buffer->length, &stored) !=
+            YGG_IP6_OK)
+            continue;
+        if (list == &netif->pending_subnet_head) {
+            if (memcmp(stored.destination, view->destination,
+                       YGG_SUBNET_SIZE) != 0)
+                continue;
+        } else if (memcmp(stored.destination, view->destination,
+                          YGG_ADDR_SIZE) != 0) {
+            continue;
+        }
+        /* Same destination: overwrite and restart the timer. */
+        copy = (uint8_t *)malloc(length);
+        if (copy == NULL)
+            return 0;
+        memcpy(copy, packet, length);
+        free(buffer->data);
+        buffer->data = copy;
+        buffer->length = length;
+        buffer->queued_at_ms = iw_now_ms();
+        return 1;
+    }
+    buffer = (ygg_pending_buffer *)calloc(1, sizeof *buffer);
+    if (buffer == NULL)
         return 0;
-    pending = (ygg_pending_packet *)calloc(1, sizeof *pending);
-    if (pending == NULL)
-        return 0;
-    pending->data = (uint8_t *)malloc(length);
-    if (pending->data == NULL) {
-        free(pending);
+    buffer->data = (uint8_t *)malloc(length);
+    if (buffer->data == NULL) {
+        free(buffer);
         return 0;
     }
-    memcpy(pending->data, packet, length);
-    pending->length = length;
-    pending->queued_at_ms = iw_now_ms();
-    if (netif->pending_tail != NULL)
-        netif->pending_tail->next = pending;
-    else
-        netif->pending_head = pending;
-    netif->pending_tail = pending;
-    netif->pending_count++;
-    netif->pending_bytes += length;
+    memcpy(buffer->data, packet, length);
+    buffer->length = length;
+    buffer->queued_at_ms = iw_now_ms();
+    /* Append at the tail so flush order is insertion order. */
+    if (*list == NULL) {
+        *list = buffer;
+    } else {
+        ygg_pending_buffer *tail = *list;
+        while (tail->next != NULL)
+            tail = tail->next;
+        tail->next = buffer;
+    }
     return 1;
 }
 
@@ -139,15 +168,10 @@ ygg_netif *ygg_netif_create(const uint8_t local_key[32], uint32_t mtu,
 
 void ygg_netif_destroy(ygg_netif *netif)
 {
-    ygg_pending_packet *pending;
     if (netif == NULL)
         return;
-    pending = netif->pending_head;
-    while (pending != NULL) {
-        ygg_pending_packet *next = pending->next;
-        pending_packet_free(pending);
-        pending = next;
-    }
+    pending_buffers_free(netif->pending_addr_head);
+    pending_buffers_free(netif->pending_subnet_head);
     free(netif);
 }
 
@@ -184,7 +208,7 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
 
     route_result = netif->route(netif->context, view.destination, peer_key);
     if (route_result == YGG_NETIF_ROUTE_PENDING) {
-        if (!pending_queue_packet(netif, packet, length))
+        if (!pending_buffer_packet(netif, &view, packet, length))
             return YGG_NETIF_ERR_PENDING_FULL;
         return YGG_NETIF_QUEUED;
     }
@@ -201,30 +225,30 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
     return YGG_NETIF_OK;
 }
 
-size_t ygg_netif_flush_pending(ygg_netif *netif, uint64_t now_ms)
+static size_t pending_flush_list(ygg_netif *netif,
+                                 ygg_pending_buffer **head, uint64_t now_ms)
 {
     size_t removed = 0;
-    ygg_pending_packet **link;
-    ygg_pending_packet *previous = NULL;
+    ygg_pending_buffer **link = head;
 
-    if (netif == NULL)
-        return 0;
-    link = &netif->pending_head;
     while (*link != NULL) {
-        ygg_pending_packet *pending = *link;
+        ygg_pending_buffer *buffer = *link;
         ygg_ip6_view view;
         uint8_t peer_key[32];
         ygg_netif_result result;
         int route_result;
 
-        if (now_ms >= pending->queued_at_ms &&
-            now_ms - pending->queued_at_ms >= YGG_NETIF_PENDING_TIMEOUT_MS) {
-            pending_queue_remove(netif, link, previous, pending);
+        if (now_ms >= buffer->queued_at_ms &&
+            now_ms - buffer->queued_at_ms >= YGG_NETIF_PENDING_TIMEOUT_MS) {
+            *link = buffer->next;
+            pending_buffer_free(buffer);
             removed++;
             continue;
         }
-        if (ygg_ip6_parse(pending->data, pending->length, &view) != YGG_IP6_OK) {
-            pending_queue_remove(netif, link, previous, pending);
+        if (ygg_ip6_parse(buffer->data, buffer->length, &view) !=
+            YGG_IP6_OK) {
+            *link = buffer->next;
+            pending_buffer_free(buffer);
             removed++;
             continue;
         }
@@ -232,36 +256,46 @@ size_t ygg_netif_flush_pending(ygg_netif *netif, uint64_t now_ms)
             is_own_subnet(view.destination, netif->address)) {
             result = deliver(netif, &view, netif->local_key);
             if (result == YGG_NETIF_OK) {
-                pending_queue_remove(netif, link, previous, pending);
+                *link = buffer->next;
+                pending_buffer_free(buffer);
                 removed++;
                 continue;
             }
-            previous = pending;
-            link = &pending->next;
+            link = &buffer->next;
             continue;
         }
 
-        route_result = netif->route(netif->context, view.destination, peer_key);
+        route_result = netif->route(netif->context, view.destination,
+                                     peer_key);
         if (route_result != 1) {
-            previous = pending;
-            link = &pending->next;
+            link = &buffer->next;
             continue;
         }
         if (memcmp(peer_key, netif->local_key, 32) == 0)
             result = deliver(netif, &view, netif->local_key);
         else
             result = netif->transmit(netif->context, peer_key,
-                                     pending->data, pending->length) == 0 ?
+                                     buffer->data, buffer->length) == 0 ?
                      YGG_NETIF_OK : YGG_NETIF_ERR_TRANSPORT;
         if (result == YGG_NETIF_OK) {
-            pending_queue_remove(netif, link, previous, pending);
+            *link = buffer->next;
+            pending_buffer_free(buffer);
             removed++;
             continue;
         }
-        previous = pending;
-        link = &pending->next;
+        link = &buffer->next;
     }
     return removed;
+}
+
+size_t ygg_netif_flush_pending(ygg_netif *netif, uint64_t now_ms)
+{
+    if (netif == NULL)
+        return 0;
+    /* Go keyStore.update flushes the address buffer before the subnet
+     * buffer for a newly learnt key; do the same here. */
+    return pending_flush_list(netif, &netif->pending_addr_head, now_ms) +
+           pending_flush_list(netif, &netif->pending_subnet_head, now_ms);
 }
 
 ygg_netif_result ygg_netif_input(ygg_netif *netif,

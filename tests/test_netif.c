@@ -327,13 +327,73 @@ static void test_netif_delivery(void)
                         addr_a, addr_c, 0, 0, 253, 64, "expire", 6)
           == YGG_IP6_OK, "expiring route packet built");
     CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_QUEUED,
-          "unresolved packet enters bounded pending queue");
+          "unresolved packet enters per-destination pending buffer");
     {
         uint64_t future = iw_now_ms() + YGG_NETIF_PENDING_TIMEOUT_MS;
         CHECK(ygg_netif_flush_pending(net_a, future) == 1,
-              "unresolved packet expires from pending queue");
+              "unresolved packet expires from pending buffer");
         CHECK(ygg_netif_flush_pending(net_a, future + 1u) == 0,
               "expired packet is not retained");
+    }
+    a.lookup_on_miss = 0;
+
+    /* Go ipv6rwc envelope: exactly one buffered packet per destination
+     * (a second packet overwrites the first), with addr-form and
+     * subnet-form destinations buffered independently. */
+    CHECK(ygg_keystore_remove(store_a, key_b) == YGG_KEYSTORE_OK,
+          "remove B for pending-overwrite test");
+    a.lookup_on_miss = 1;
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_b, 0, 0, 253, 64, "first!", 6)
+          == YGG_IP6_OK, "first overwrite-test packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_QUEUED,
+          "first packet buffered");
+    CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                        addr_a, addr_b, 0, 0, 253, 64, "second", 6)
+          == YGG_IP6_OK, "second overwrite-test packet built");
+    CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_QUEUED,
+          "second packet buffered over the first");
+    CHECK(ygg_netif_flush_pending(net_a, iw_now_ms()) == 0,
+          "buffered packet still pending a route");
+    CHECK(ygg_keystore_add(store_a, key_b) == YGG_KEYSTORE_OK,
+          "route learnt for overwrite test");
+    {
+        size_t before = b.received;
+        CHECK(ygg_netif_flush_pending(net_a, iw_now_ms()) == 1,
+              "overwrite keeps exactly one buffered packet");
+        CHECK(b.received == before + 1 &&
+              b.last_payload_length == 6 &&
+              memcmp(b.last_payload, "second", 6) == 0,
+              "only the latest packet is delivered");
+    }
+    CHECK(ygg_keystore_remove(store_a, key_b) == YGG_KEYSTORE_OK,
+          "remove B for addr/subnet buffer test");
+    {
+        uint8_t subnet_b_addr[16];
+        memcpy(subnet_b_addr, addr_b, 16);
+        subnet_b_addr[0] |= 0x01u; /* subnet-form destination */
+        CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                            addr_a, addr_b, 0, 0, 253, 64, "foraddr", 7)
+              == YGG_IP6_OK, "addr-form buffer packet built");
+        CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_QUEUED,
+              "addr-form packet buffered");
+        CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                            addr_a, subnet_b_addr, 0, 0, 253, 64, "forsub",
+                            6) == YGG_IP6_OK,
+              "subnet-form buffer packet built");
+        CHECK(ygg_netif_send(net_a, packet, packet_len) == YGG_NETIF_QUEUED,
+              "subnet-form packet buffered in its own slot");
+    }
+    CHECK(ygg_keystore_add(store_a, key_b) == YGG_KEYSTORE_OK,
+          "route learnt for addr/subnet buffer test");
+    {
+        size_t before = b.received;
+        CHECK(ygg_netif_flush_pending(net_a, iw_now_ms()) == 2,
+              "addr and subnet buffers flush independently");
+        CHECK(b.received == before + 2 &&
+              b.last_payload_length == 6 &&
+              memcmp(b.last_payload, "forsub", 6) == 0,
+              "addr buffer flushes before subnet buffer");
     }
     a.lookup_on_miss = 0;
 
