@@ -137,6 +137,46 @@ static void test_keystore(void)
         CHECK(ygg_netif_send(route_if, packet, packet_len)
               == YGG_NETIF_ERR_NO_ROUTE,
               "netif requires an exact host route");
+        /* Go ipv6rwc parity: exact subnet-form destinations route via
+         * the subnet table (sendToSubnet), the receiver accepts its
+         * own subnet-form destination, and a subnet-form source is
+         * accepted on the send side (writePC). */
+        {
+            node_context peer_node;
+            ygg_netif *peer_if;
+            uint8_t subnet_b_full[16], subnet_a_full[16];
+            memset(&peer_node, 0, sizeof peer_node);
+            memcpy(peer_node.local_key, key_b, 32);
+            peer_node.store = store;
+            peer_if = ygg_netif_create(key_b, 1280, route_cb, transmit_cb,
+                                       receive_cb, &peer_node);
+            CHECK(peer_if != NULL, "subnet peer netif allocated");
+            route_node.peer = peer_if;
+            ygg_subnet_for_key(key_b, subnet_b_full);
+            ygg_subnet_for_key(key_a, subnet_a_full);
+            CHECK(ygg_keystore_route(store, subnet_b_full, out) == 1 &&
+                  memcmp(out, key_b, 32) == 0,
+                  "route callback resolves exact subnet");
+            CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len, addr_a,
+                                subnet_b_full, 0, 0, 253, 64, "s", 1)
+                      == YGG_IP6_OK,
+                  "subnet-destination packet built");
+            CHECK(ygg_netif_send(route_if, packet, packet_len)
+                      == YGG_NETIF_OK,
+                  "subnet destination sent");
+            CHECK(peer_node.received == 1 &&
+                  memcmp(peer_node.last_destination, subnet_b_full, 16) == 0,
+                  "subnet destination delivered to key_b");
+            CHECK(ygg_ip6_build(packet, sizeof packet, &packet_len,
+                                subnet_a_full, addr_b, 0, 0, 253, 64, "t", 1)
+                      == YGG_IP6_OK,
+                  "subnet-source packet built");
+            CHECK(ygg_netif_send(route_if, packet, packet_len)
+                      == YGG_NETIF_OK,
+                  "subnet-form source accepted on send");
+            ygg_netif_destroy(peer_if);
+            route_node.peer = NULL;
+        }
         ygg_netif_destroy(route_if);
     }
     CHECK(ygg_keystore_remove(store, key_b) == YGG_KEYSTORE_OK, "keystore remove key");
@@ -313,7 +353,7 @@ static void test_netif_delivery(void)
                         addr_a, addr_local_alt, 0, 0, 253, 64, "prefix", 6)
           == YGG_IP6_OK, "subnet-marker destination packet built");
     CHECK(ygg_netif_input(net_b, key_a, packet, packet_len)
-          == YGG_NETIF_ERR_DESTINATION, "subnet marker rejected as host destination");
+          == YGG_NETIF_OK, "own subnet-form destination accepted (Go readPC parity)");
 
     memset(payload, 0x5a, sizeof payload);
     CHECK(ygg_ip6_build(large_packet, sizeof large_packet, &large_len,

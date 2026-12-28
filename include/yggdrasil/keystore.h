@@ -32,6 +32,13 @@ ygg_keystore_result ygg_keystore_remove(ygg_keystore *store,
 ygg_keystore_result ygg_keystore_lookup(ygg_keystore *store,
                                         const uint8_t destination[16],
                                         uint8_t key_out[32]);
+
+/* Resolve a node subnet (300::/64 form) by its /64 prefix, mirroring
+ * Go's subnetToInfo routing. On shared prefixes the last-added key
+ * wins (Go keys its map by the full 16-byte subnet). */
+ygg_keystore_result ygg_keystore_lookup_subnet(ygg_keystore *store,
+                                               const uint8_t subnet[16],
+                                               uint8_t key_out[32]);
 size_t ygg_keystore_count(ygg_keystore *store);
 
 /* ygg_netif route-callback adapter: 1 found, 0 no route, -1 ambiguous,

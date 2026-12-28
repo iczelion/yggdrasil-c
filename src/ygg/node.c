@@ -5581,9 +5581,12 @@ int ygg_node_route(ygg_node *node, const uint8_t destination[16],
     result = ygg_keystore_route(node->keystore, destination, peer_key_out);
     if (result == 0 || result == -1) {
         iw_pubkey partial_key;
-        if (!ygg_addr_is_valid(destination))
+        if (ygg_addr_is_valid(destination))
+            ygg_addr_get_key(destination, partial_key.b);
+        else if (ygg_subnet_is_valid(destination))
+            ygg_subnet_get_key(destination, partial_key.b);
+        else
             return result;
-        ygg_addr_get_key(destination, partial_key.b);
         if (iw_packetconn_send_lookup(node->packetconn, &partial_key) == 0)
             return 2; /* lookup started; caller should buffer */
         return -2;

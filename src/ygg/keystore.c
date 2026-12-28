@@ -133,6 +133,29 @@ ygg_keystore_result ygg_keystore_lookup(ygg_keystore *store,
     return YGG_KEYSTORE_ERR_NOT_FOUND;
 }
 
+ygg_keystore_result ygg_keystore_lookup_subnet(ygg_keystore *store,
+                                               const uint8_t subnet[16],
+                                               uint8_t key_out[32])
+{
+    size_t i;
+    int found = 0;
+
+    if (store == NULL || subnet == NULL || key_out == NULL)
+        return YGG_KEYSTORE_ERR_ARGUMENT;
+    if (!ygg_subnet_is_valid(subnet))
+        return YGG_KEYSTORE_ERR_NOT_FOUND;
+    iw_mutex_lock(store->lock);
+    for (i = 0; i < store->count; i++) {
+        if (memcmp(store->entries[i].subnet, subnet,
+                   YGG_SUBNET_SIZE) == 0) {
+            memcpy(key_out, store->entries[i].key, 32);
+            found = 1; /* Go subnetToInfo: last update wins */
+        }
+    }
+    iw_mutex_unlock(store->lock);
+    return found ? YGG_KEYSTORE_OK : YGG_KEYSTORE_ERR_NOT_FOUND;
+}
+
 size_t ygg_keystore_count(ygg_keystore *store)
 {
     size_t count;
@@ -147,8 +170,17 @@ size_t ygg_keystore_count(ygg_keystore *store)
 int ygg_keystore_route(void *context, const uint8_t destination[16],
                        uint8_t key_out[32])
 {
-    ygg_keystore_result result = ygg_keystore_lookup(
-        (ygg_keystore *)context, destination, key_out);
+    ygg_keystore_result result;
+    if (context == NULL || destination == NULL || key_out == NULL)
+        return -2;
+    if (ygg_addr_is_valid(destination))
+        result = ygg_keystore_lookup((ygg_keystore *)context,
+                                       destination, key_out);
+    else if (ygg_subnet_is_valid(destination))
+        result = ygg_keystore_lookup_subnet((ygg_keystore *)context,
+                                              destination, key_out);
+    else
+        return 0;
     if (result == YGG_KEYSTORE_OK)
         return 1;
     if (result == YGG_KEYSTORE_ERR_NOT_FOUND)

@@ -34,6 +34,17 @@ static int address_in_subnet(const uint8_t address[16], const uint8_t subnet[8])
            memcmp(address + 1, subnet + 1, 7) == 0;
 }
 
+/* Go compares full 16-byte subnet values (SubnetForKey); the netif
+ * only stores the 8-byte prefix, so derive the full form from the
+ * 16-byte local address (subnet = address with the marker bit set). */
+static int is_own_subnet(const uint8_t value[16], const uint8_t address[16])
+{
+    uint8_t s[YGG_ADDR_SIZE];
+    memcpy(s, address, sizeof s);
+    s[0] |= 0x01u;
+    return memcmp(value, s, sizeof s) == 0;
+}
+
 static ygg_netif_result deliver(ygg_netif *netif, const ygg_ip6_view *view,
                                 const uint8_t from_key[32])
 {
@@ -155,9 +166,11 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
     parsed = ygg_ip6_parse(packet, length, &view);
     if (parsed != YGG_IP6_OK)
         return YGG_NETIF_ERR_PACKET;
-    if (memcmp(view.source, netif->address, YGG_ADDR_SIZE) != 0)
+    if (memcmp(view.source, netif->address, YGG_ADDR_SIZE) != 0 &&
+        !is_own_subnet(view.source, netif->address))
         return YGG_NETIF_ERR_SOURCE;
-    if (!ygg_addr_is_valid(view.destination)) {
+    if (!ygg_addr_is_valid(view.destination) &&
+        !ygg_subnet_is_valid(view.destination)) {
         /* Drop silently as if sent: gVisor/gonet accept any destination
          * and let callers pend on retransmit timers (e.g. a SYN to ::
          * retries until timeout). Returning an error here would make
@@ -165,7 +178,8 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
         return YGG_NETIF_OK;
     }
 
-    if (ygg_addr_equal(view.destination, netif->address))
+    if (ygg_addr_equal(view.destination, netif->address) ||
+        is_own_subnet(view.destination, netif->address))
         return deliver(netif, &view, netif->local_key);
 
     route_result = netif->route(netif->context, view.destination, peer_key);
@@ -214,7 +228,8 @@ size_t ygg_netif_flush_pending(ygg_netif *netif, uint64_t now_ms)
             removed++;
             continue;
         }
-        if (ygg_addr_equal(view.destination, netif->address)) {
+        if (ygg_addr_equal(view.destination, netif->address) ||
+            is_own_subnet(view.destination, netif->address)) {
             result = deliver(netif, &view, netif->local_key);
             if (result == YGG_NETIF_OK) {
                 pending_queue_remove(netif, link, previous, pending);
@@ -264,9 +279,9 @@ ygg_netif_result ygg_netif_input(ygg_netif *netif,
     parsed = ygg_ip6_parse(packet, length, &view);
     if (parsed != YGG_IP6_OK)
         return YGG_NETIF_ERR_PACKET;
-    if (!ygg_addr_is_valid(view.destination) ||
-        (!ygg_addr_equal(view.destination, netif->address) &&
-         !address_in_subnet(view.destination, netif->subnet)))
+    if (!ygg_addr_equal(view.destination, netif->address) &&
+        !is_own_subnet(view.destination, netif->address) &&
+        !address_in_subnet(view.destination, netif->subnet))
         return YGG_NETIF_ERR_DESTINATION;
     ygg_addr_for_key(from_key, expected_source);
     if (!ygg_addr_equal(view.source, expected_source)) {
