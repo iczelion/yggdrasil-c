@@ -315,7 +315,14 @@ ygg_netif_result ygg_netif_input(ygg_netif *netif,
         return YGG_NETIF_ERR_MTU;
     }
     parsed = ygg_ip6_parse(packet, length, &view);
-    if (parsed != YGG_IP6_OK)
+    if (parsed == YGG_IP6_ERR_FRAGMENT) {
+        /* Base-header fields are populated; deliver the raw packet
+         * to the TUN untouched (Go readPC parity — the OS stack
+         * reassembles). payload carries no upper-layer meaning. */
+        view.payload = NULL;
+        view.payload_length = 0;
+        view.next_header = YGG_IP6_NH_FRAGMENT;
+    } else if (parsed != YGG_IP6_OK)
         return YGG_NETIF_ERR_PACKET;
     if (!ygg_addr_equal(view.destination, netif->address) &&
         !is_own_subnet(view.destination, netif->address) &&

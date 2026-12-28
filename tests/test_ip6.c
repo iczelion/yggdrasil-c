@@ -129,6 +129,9 @@ static void test_ipv6_header(void)
         CHECK(view.next_header == YGG_IP6_NH_UDP &&
               view.payload == big + YGG_IP6_HEADER_SIZE + 8 &&
               view.payload_length == 2, "HBH walked to upper layer");
+        CHECK(view.packet == big &&
+              view.packet_length == YGG_IP6_HEADER_SIZE + plen,
+              "raw packet span recorded");
 
         /* DestOpts -> HBH -> ICMP6 chain */
         EXT_BASE(YGG_IP6_NH_DESTOPTS, 20);
@@ -159,6 +162,10 @@ static void test_ipv6_header(void)
         big[pos++] = 'E'; big[pos++] = 'F';
         CHECK(ygg_ip6_parse(big, YGG_IP6_HEADER_SIZE + plen, &view)
               == YGG_IP6_ERR_FRAGMENT, "fragment rejected");
+        CHECK(view.packet == big &&
+              view.packet_length == YGG_IP6_HEADER_SIZE + plen &&
+              memcmp(view.source, big + 8, 16) == 0,
+              "fragment rejection still fills base fields + raw span");
 
         /* HBH claiming more than the packet holds */
         EXT_BASE(YGG_IP6_NH_HBH, 10);

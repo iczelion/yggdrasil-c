@@ -49,6 +49,8 @@ ygg_ip6_result ygg_ip6_parse(const uint8_t *packet, size_t packet_length,
     out->hop_limit = packet[7];
     memcpy(out->source, packet + 8, 16);
     memcpy(out->destination, packet + 24, 16);
+    out->packet = packet;
+    out->packet_length = packet_length;
     {
         /* Walk extension headers so payload/next_header/payload_length
          * describe the upper layer. Each step advances at least 8 bytes

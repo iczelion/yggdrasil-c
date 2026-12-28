@@ -2683,14 +2683,22 @@ static int tun_receive_cb(void *context, const ygg_ip6_view *packet,
     (void)from_key;
     if ((node->tun == NULL && node->tun_wintun == NULL) || packet == NULL)
         return -1;
-    if ((size_t)YGG_IP6_HEADER_SIZE + packet->payload_length > sizeof rebuilt)
+    if (packet->packet != NULL && packet->packet_length != 0) {
+        /* Go forwards wire bytes to the TUN verbatim (extension
+         * headers and fragments intact). */
+        if (packet->packet_length > sizeof rebuilt)
+            return -1;
+        memcpy(rebuilt, packet->packet, packet->packet_length);
+        rebuilt_length = packet->packet_length;
+    } else if ((size_t)YGG_IP6_HEADER_SIZE + packet->payload_length > sizeof rebuilt) {
         return -1; /* larger than the maximum IPv6 packet; dropped (no fragmentation) */
-    if (ygg_ip6_build(rebuilt, sizeof rebuilt, &rebuilt_length, packet->source,
+    } else if (ygg_ip6_build(rebuilt, sizeof rebuilt, &rebuilt_length, packet->source,
                       packet->destination, packet->traffic_class,
                       packet->flow_label, packet->next_header,
                       packet->hop_limit, packet->payload,
-                      packet->payload_length) != YGG_IP6_OK)
+                      packet->payload_length) != YGG_IP6_OK) {
         return -1;
+    }
     if (node->tun_wintun != NULL) {
         /* wintun carries raw layer-3 packets: no Ethernet framing and no
          * MAC addresses involved (Go yggdrasil / WireGuard parity). */
@@ -2729,8 +2737,20 @@ static int tun_wants_packet(ygg_node *node, const uint8_t *packet,
     if ((node->tun == NULL && node->tun_wintun == NULL) ||
         node->tun_netif == NULL)
         return 0;
-    if (ygg_ip6_parse(packet, length, &view) != YGG_IP6_OK)
-        return 0;
+    {
+        ygg_ip6_result pr = ygg_ip6_parse(packet, length, &view);
+        if (pr == YGG_IP6_ERR_FRAGMENT) {
+            /* Base-header fields are populated despite the rejection;
+             * fragmented packets for us go to the TUN (Go forwards
+             * them raw; the OS stack reassembles). */
+            if (!ygg_addr_equal(view.destination, node->address) &&
+                !tun_address_in_subnet(view.destination, node->subnet))
+                return 0;
+            return 1;
+        }
+        if (pr != YGG_IP6_OK)
+            return 0;
+    }
     if (!ygg_addr_equal(view.destination, node->address) &&
         !tun_address_in_subnet(view.destination, node->subnet))
         return 0;

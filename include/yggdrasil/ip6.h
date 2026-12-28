@@ -40,6 +40,10 @@ typedef struct ygg_ip6_view {
     uint8_t destination[16];
     const uint8_t *payload;    /* borrowed; first byte past any extension
                                   * headers (upper-layer segment) */
+    const uint8_t *packet;     /* borrowed; start of the parsed packet
+                                  * (valid whenever the base header was
+                                  * parsed, incl. YGG_IP6_ERR_FRAGMENT) */
+    size_t packet_length;
 } ygg_ip6_view;
 
 typedef struct ygg_udp_view {

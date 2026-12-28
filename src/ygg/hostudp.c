@@ -90,8 +90,13 @@ static int hostudp_receive(void *context, const ygg_ip6_view *view,
         ep->dropped_no_app++;
         return 0;
     }
-    raw = view->payload - YGG_IP6_HEADER_SIZE;
-    raw_length = (size_t)YGG_IP6_HEADER_SIZE + view->payload_length;
+    if (view->packet != NULL) {
+        raw = view->packet;
+        raw_length = view->packet_length;
+    } else {
+        raw = view->payload - YGG_IP6_HEADER_SIZE;
+        raw_length = (size_t)YGG_IP6_HEADER_SIZE + view->payload_length;
+    }
     sent = sendto(ep->sock, (const char *)raw, (int)raw_length, 0,
                   (const struct sockaddr *)&ep->app, sizeof ep->app);
     if (sent != (int)raw_length) {

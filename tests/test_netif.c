@@ -383,6 +383,29 @@ static void test_netif_delivery(void)
     /* Go readPC parity: the oversize packet above elicited an ICMPv6
      * Packet Too Big (type 2, MTU 1280, 512 bytes of the offending
      * packet) delivered back at A. */
+    /* Go readPC parity: fragmented packets are forwarded to the TUN
+     * raw (the OS stack reassembles), not dropped by the parser. */
+    {
+        uint8_t frag[48];
+        size_t before = b.received;
+        memset(frag, 0, sizeof frag);
+        frag[0] = 0x60;
+        frag[5] = 8; /* payload length: fragment header only + 0 data */
+        frag[6] = YGG_IP6_NH_FRAGMENT;
+        frag[7] = 64;
+        memcpy(frag + 8, addr_a, 16);
+        memcpy(frag + 24, addr_b, 16);
+        frag[40] = YGG_IP6_NH_UDP;
+        frag[45] = 0x00; /* offset/M flags: last fragment, offset 0 */
+        frag[46] = 0x12; frag[47] = 0x34; /* identification */
+        frag[5] = 8;
+        CHECK(ygg_netif_input(net_b, key_a, frag, sizeof frag) == YGG_NETIF_OK,
+              "fragmented packet delivered to TUN");
+        CHECK(b.received == before + 1 && b.last_next_header == 44 &&
+              memcmp(b.last_source, addr_a, 16) == 0 &&
+              memcmp(b.last_destination, addr_b, 16) == 0,
+              "fragment delivered with base fields intact");
+    }
     CHECK(a.last_next_header == 58 && a.last_payload_length == 520 &&
           a.last_payload[0] == 2 && a.last_payload[1] == 0 &&
           a.last_payload[4] == 0 && a.last_payload[5] == 0 &&
