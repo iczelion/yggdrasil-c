@@ -1461,8 +1461,8 @@ static uri_parse_result uri_parse_hostport(const char *text, size_t len,
         if (close_bracket + 1 < end && close_bracket[1] == ':')
             colon = close_bracket + 1;
         else if (close_bracket + 1 != end) {
-            snprintf(err, errcap, "invalid port \"%s\" after host",
-                     close_bracket + 1);
+            snprintf(err, errcap, "invalid port \"%.*s\" after host",
+                     (int)(end - (close_bracket + 1)), close_bracket + 1);
             return URI_ERR_PARSE;
         }
     } else {
@@ -1558,6 +1558,7 @@ static uri_parse_result uri_check_escapes(const char *text, char *err,
 {
     const char *p;
     int in_brackets = 0;
+    int after_bracket = 0;
     int in_query = 0, in_fragment = 0;
     for (p = text; *p != '\0'; p++) {
         if (*p == '#' && !in_fragment) {
@@ -1571,11 +1572,15 @@ static uri_parse_result uri_check_escapes(const char *text, char *err,
                      "net/url: invalid control character in URL");
             return URI_ERR_PARSE;
         }
-        if (*p == '[')
+        if (*p == '[' && !after_bracket)
             in_brackets = 1;
-        else if (*p == ']')
+        else if (*p == ']') {
+            if (in_brackets)
+                after_bracket = 1;
             in_brackets = 0;
-        if (*p == '%' && !in_query) {
+        } else if (*p == '/' || *p == '?' || *p == '#')
+            after_bracket = 0;
+        if (*p == '%' && !in_query && !after_bracket) {
             if (!(uri_is_hex_digit(p[1]) && uri_is_hex_digit(p[2]))) {
                 if (in_brackets) {
                     /* Bare %zone inside a bracketed host (pre-fix
