@@ -279,15 +279,27 @@ typedef struct ws_conn {
     int eof;                  /* stream finished */
     uint8_t *inbuf;           /* payload of the current/next messages */
     size_t inlen, inpos, incap;
+    int fail_kind;            /* YGG_WS_FAIL_* of the last read failure */
+    int fail_errno;
+    /* Socket addresses captured while the raw conn was healthy (after
+     * a RST getpeername fails, but Go's OpError still shows both ends;
+     * captured again at ws_client entry, before the HTTP upgrade). */
+    int have_laddr, have_raddr;
+    int l_is_v6, r_is_v6;
+    uint8_t l_addr[16], r_addr[16];
+    uint32_t l_scope, r_scope;
+    uint16_t l_port, r_port;
 } ws_conn;
 
+/* 1 = ok, 0 = EOF before any byte, -2 = EOF after a partial read,
+ * -1 = error/timeout (errno preserved from the underlying read). */
 static int ws_raw_read_exact(ws_conn *ws, uint8_t *buf, size_t len)
 {
     size_t got = 0;
     while (got < len) {
         int n = ws->raw->ops->read(ws->raw, buf + got, len - got);
         if (n <= 0)
-            return n; /* 0 = EOF, <0 = error/timeout */
+            return n == 0 ? (got ? -2 : 0) : -1;
         got += (size_t)n;
     }
     return 1;
@@ -298,15 +310,18 @@ static int ws_raw_write_all(ws_conn *ws, const void *buf, size_t len)
     return ws->raw->ops->write(ws->raw, buf, len) == (int)len ? 0 : -1;
 }
 
-/* Send one frame with the given opcode (FIN set). */
+/* Send one frame with the given opcode (FIN set). The whole frame is
+ * written with a single write call, matching coder/websocket: writing
+ * header and payload separately lets a peer that reads only the header
+ * and closes turn the close into a RST (unread-data), which changes the
+ * observable error texts (F-32 probes). */
 static int ws_send_frame(ws_conn *ws, uint8_t opcode, const uint8_t *payload,
                          size_t len)
 {
     uint8_t header[14];
     size_t hlen = 0;
     uint8_t mask_key[4];
-    uint8_t *masked = NULL;
-    const uint8_t *body = payload;
+    uint8_t *frame;
     int rc;
     header[hlen++] = (uint8_t)(0x80u | opcode);
     if (len < 126u) {
@@ -323,30 +338,27 @@ static int ws_send_frame(ws_conn *ws, uint8_t opcode, const uint8_t *payload,
             header[hlen++] = (uint8_t)((l64 >> (8 * i)) & 0xFFu);
     }
     if (ws->is_client) {
-        size_t i;
         header[1] |= 0x80u;
         iw_random_bytes(mask_key, sizeof mask_key);
         memcpy(header + hlen, mask_key, 4);
         hlen += 4;
-        if (len > 0) {
-            masked = (uint8_t *)malloc(len);
-            if (masked == NULL)
-                return -1;
+    }
+    frame = (uint8_t *)malloc(hlen + len + 1u);
+    if (frame == NULL)
+        return -1;
+    memcpy(frame, header, hlen);
+    if (len > 0) {
+        size_t i;
+        if (ws->is_client) {
             for (i = 0; i < len; i++)
-                masked[i] = (uint8_t)(payload[i] ^ mask_key[i & 3u]);
-            body = masked;
+                frame[hlen + i] =
+                    (uint8_t)(payload[i] ^ mask_key[i & 3u]);
+        } else {
+            memcpy(frame + hlen, payload, len);
         }
     }
-    if (ws_raw_write_all(ws, header, hlen) != 0) {
-        free(masked);
-        return -1;
-    }
-    if (len > 0 && ws_raw_write_all(ws, body, len) != 0) {
-        free(masked);
-        return -1;
-    }
-    free(masked);
-    rc = 0;
+    rc = ws_raw_write_all(ws, frame, hlen + len);
+    free(frame);
     return rc;
 }
 
@@ -359,6 +371,29 @@ static int ws_send_close(ws_conn *ws)
     payload[0] = 0x03; /* 1000 normal closure, big endian */
     payload[1] = 0xE8;
     return ws_send_frame(ws, 0x8u, payload, 2);
+}
+
+/* Record the coder/websocket-style failure stage of a raw read (F-32). */
+static void ws_set_fail(ws_conn *ws, int payload_stage, int rc)
+{
+    int e = errno;
+    if (rc == -1 && (e == EAGAIN || e == EWOULDBLOCK)) {
+        ws->fail_kind = payload_stage ? YGG_WS_FAIL_PAY_TIMEOUT
+                                      : YGG_WS_FAIL_HDR_TIMEOUT;
+        ws->fail_errno = e;
+    } else if (rc == -1) {
+        ws->fail_kind = payload_stage ? YGG_WS_FAIL_PAY_ERR
+                                      : YGG_WS_FAIL_HDR_ERR;
+        ws->fail_errno = e;
+    } else if (payload_stage) {
+        ws->fail_kind = rc == -2 ? YGG_WS_FAIL_PAY_EOFP : YGG_WS_FAIL_PAY_EOF0;
+        ws->fail_errno = 0;
+    } else {
+        /* coder/websocket reports a partial frame header + EOF simply
+         * as EOF (verified differentially). */
+        ws->fail_kind = YGG_WS_FAIL_HDR_EOF;
+        ws->fail_errno = 0;
+    }
 }
 
 /* Read and process frames until a data payload is buffered, EOF or error.
@@ -377,6 +412,7 @@ static int ws_fill_buffer(ws_conn *ws)
         rc = ws_raw_read_exact(ws, head, 2);
         if (rc <= 0) {
             ws->eof = 1;
+            ws_set_fail(ws, 0, rc);
             return rc == 0 ? 0 : -1;
         }
         b0 = head[0];
@@ -386,16 +422,20 @@ static int ws_fill_buffer(ws_conn *ws)
         payload_len = (uint64_t)(b1 & 0x7Fu);
         if (payload_len == 126u) {
             uint8_t ext[2];
-            if (ws_raw_read_exact(ws, ext, 2) <= 0) {
+            rc = ws_raw_read_exact(ws, ext, 2);
+            if (rc <= 0) {
                 ws->eof = 1;
+                ws_set_fail(ws, 0, rc);
                 return -1;
             }
             payload_len = ((uint64_t)ext[0] << 8) | (uint64_t)ext[1];
         } else if (payload_len == 127u) {
             uint8_t ext[8];
             int i;
-            if (ws_raw_read_exact(ws, ext, 8) <= 0) {
+            rc = ws_raw_read_exact(ws, ext, 8);
+            if (rc <= 0) {
                 ws->eof = 1;
+                ws_set_fail(ws, 0, rc);
                 return -1;
             }
             payload_len = 0;
@@ -404,11 +444,15 @@ static int ws_fill_buffer(ws_conn *ws)
         }
         if (payload_len > WS_MAX_FRAME) {
             ws->eof = 1;
+            ws->fail_kind = YGG_WS_FAIL_PAY_ERR;
+            ws->fail_errno = EINVAL;
             return -1;
         }
         if (masked) {
-            if (ws_raw_read_exact(ws, mask_key, 4) <= 0) {
+            rc = ws_raw_read_exact(ws, mask_key, 4);
+            if (rc <= 0) {
                 ws->eof = 1;
+                ws_set_fail(ws, 0, rc);
                 return -1;
             }
         }
@@ -419,9 +463,11 @@ static int ws_fill_buffer(ws_conn *ws)
                 ws->eof = 1;
                 return -1;
             }
-            if (ws_raw_read_exact(ws, payload, (size_t)payload_len) <= 0) {
+            rc = ws_raw_read_exact(ws, payload, (size_t)payload_len);
+            if (rc <= 0) {
                 free(payload);
                 ws->eof = 1;
+                ws_set_fail(ws, 1, rc);
                 return -1;
             }
             if (masked) {
@@ -477,6 +523,8 @@ static int ws_fill_buffer(ws_conn *ws)
         default:
             free(payload);
             ws->eof = 1;
+            ws->fail_kind = YGG_WS_FAIL_PAY_ERR;
+            ws->fail_errno = EINVAL;
             return -1;
         }
     }
@@ -547,6 +595,29 @@ static const iw_conn_ops ws_ops = {
     ws_op_read, ws_op_write, ws_op_close, ws_op_destroy, ws_op_set_recv_timeout
 };
 
+static int ws_capture_addrs(iw_conn *raw, ws_conn *ws)
+{
+    int ok = 0;
+    if (iw_tcp_conn_local_addr6(raw, &ws->l_is_v6, ws->l_addr, &ws->l_scope,
+                                &ws->l_port) == 0)
+        ws->have_laddr = 1;
+    if (iw_tcp_conn_peer_addr6(raw, &ws->r_is_v6, ws->r_addr, &ws->r_scope,
+                               &ws->r_port) == 0)
+        ws->have_raddr = 1;
+    if (!ws->have_laddr || !ws->have_raddr) {
+        if (!ws->have_laddr &&
+            ygg_tls_conn_local_addr6(raw, &ws->l_is_v6, ws->l_addr,
+                                     &ws->l_scope, &ws->l_port) == 0)
+            ws->have_laddr = 1;
+        if (!ws->have_raddr &&
+            ygg_tls_conn_peer_addr6(raw, &ws->r_is_v6, ws->r_addr,
+                                    &ws->r_scope, &ws->r_port) == 0)
+            ws->have_raddr = 1;
+    }
+    ok = ws->have_laddr && ws->have_raddr;
+    return ok;
+}
+
 static iw_conn *ws_wrap(iw_conn *raw, int is_client)
 {
     ws_conn *ws = (ws_conn *)calloc(1, sizeof *ws);
@@ -558,6 +629,7 @@ static iw_conn *ws_wrap(iw_conn *raw, int is_client)
     ws->conn.impl = ws;
     ws->raw = raw;
     ws->is_client = is_client;
+    (void)ws_capture_addrs(raw, ws);
     return &ws->conn;
 }
 
@@ -783,6 +855,26 @@ int ygg_ws_client_ex(iw_conn *raw, const char *host_header,
     char detail[512];
     const char *target = request_target;
     iw_conn *wrapped = NULL;
+    /* Capture socket addresses now, while the fresh TCP/TLS conn is
+     * healthy: a peer that RSTs right after the 101 makes later
+     * getpeername calls fail (F-32 ws-rst probe). */
+    int early_l_is_v6 = 0, early_r_is_v6 = 0;
+    uint8_t early_l_addr[16] = {0}, early_r_addr[16] = {0};
+    uint32_t early_l_scope = 0, early_r_scope = 0;
+    uint16_t early_l_port = 0, early_r_port = 0;
+    int early_have_l = 0, early_have_r = 0;
+    if (raw != NULL) {
+        early_have_l =
+            iw_tcp_conn_local_addr6(raw, &early_l_is_v6, early_l_addr,
+                                    &early_l_scope, &early_l_port) == 0 ||
+            ygg_tls_conn_local_addr6(raw, &early_l_is_v6, early_l_addr,
+                                     &early_l_scope, &early_l_port) == 0;
+        early_have_r =
+            iw_tcp_conn_peer_addr6(raw, &early_r_is_v6, early_r_addr,
+                                   &early_r_scope, &early_r_port) == 0 ||
+            ygg_tls_conn_peer_addr6(raw, &early_r_is_v6, early_r_addr,
+                                    &early_r_scope, &early_r_port) == 0;
+    }
 
     if (errbuf != NULL && errcap != 0)
         errbuf[0] = '\0';
@@ -975,6 +1067,23 @@ int ygg_ws_client_ex(iw_conn *raw, const char *host_header,
     wrapped = ws_wrap(raw, 1);
     if (wrapped == NULL)
         return -1;
+    {
+        ws_conn *wsc = (ws_conn *)wrapped->impl;
+        if (early_have_l) {
+            wsc->l_is_v6 = early_l_is_v6;
+            memcpy(wsc->l_addr, early_l_addr, 16);
+            wsc->l_scope = early_l_scope;
+            wsc->l_port = early_l_port;
+            wsc->have_laddr = 1;
+        }
+        if (early_have_r) {
+            wsc->r_is_v6 = early_r_is_v6;
+            memcpy(wsc->r_addr, early_r_addr, 16);
+            wsc->r_scope = early_r_scope;
+            wsc->r_port = early_r_port;
+            wsc->have_raddr = 1;
+        }
+    }
     if (wrapped->ops->set_recv_timeout != NULL)
         wrapped->ops->set_recv_timeout(wrapped, 0);
     *out = wrapped;
@@ -997,7 +1106,18 @@ int ygg_ws_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
     ws = (ws_conn *)c->impl;
     if (ws == NULL || ws->raw == NULL)
         return -1;
-    return iw_tcp_conn_peer_addr6(ws->raw, is_v6, addr16, scope_id, port);
+    if (iw_tcp_conn_peer_addr6(ws->raw, is_v6, addr16, scope_id, port) == 0)
+        return 0;
+    if (ygg_tls_conn_peer_addr6(ws->raw, is_v6, addr16, scope_id, port) == 0)
+        return 0;
+    if (ws->have_raddr) {
+        *is_v6 = ws->r_is_v6;
+        memcpy(addr16, ws->r_addr, 16);
+        *scope_id = ws->r_scope;
+        *port = ws->r_port;
+        return 0;
+    }
+    return -1;
 }
 
 int ygg_ws_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
@@ -1009,7 +1129,33 @@ int ygg_ws_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
     ws = (ws_conn *)c->impl;
     if (ws == NULL || ws->raw == NULL)
         return -1;
-    return iw_tcp_conn_local_addr6(ws->raw, is_v6, addr16, scope_id, port);
+    if (iw_tcp_conn_local_addr6(ws->raw, is_v6, addr16, scope_id, port) == 0)
+        return 0;
+    if (ygg_tls_conn_local_addr6(ws->raw, is_v6, addr16, scope_id, port) == 0)
+        return 0;
+    if (ws->have_laddr) {
+        *is_v6 = ws->l_is_v6;
+        memcpy(addr16, ws->l_addr, 16);
+        *scope_id = ws->l_scope;
+        *port = ws->l_port;
+        return 0;
+    }
+    return -1;
+}
+
+int ygg_ws_conn_fail_kind(iw_conn *c, int *errno_out)
+{
+    ws_conn *ws;
+    if (errno_out != NULL)
+        *errno_out = 0;
+    if (c == NULL || c->ops != &ws_ops)
+        return YGG_WS_FAIL_NONE;
+    ws = (ws_conn *)c->impl;
+    if (ws == NULL)
+        return YGG_WS_FAIL_NONE;
+    if (errno_out != NULL)
+        *errno_out = ws->fail_errno;
+    return ws->fail_kind;
 }
 
 /* ======================================================================

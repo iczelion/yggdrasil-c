@@ -3059,26 +3059,37 @@ static int connection_start_tls(ygg_node *owner, iw_conn *raw, int is_client,
 static int complete_peer_handshake(ygg_node *owner, iw_conn *connection,
                                    const peer_endpoint *endpoint, int inbound,
                                    iw_pubkey *peer_key_out,
-                                   uint8_t *priority_out)
+                                   uint8_t *priority_out,
+                                   char *err_out, size_t errcap)
 {
     ygg_peer_metadata remote;
     const iw_pubkey *local_key;
     int result;
     char key_hex[65];
+    char hs_err[512];
+    int transport;
     iw_addr key_address;
 
-    result = ygg_peer_handshake(connection, owner->config->private_key,
+    transport = (endpoint->scheme == YGG_LINK_WS ||
+                 endpoint->scheme == YGG_LINK_WSS) ?
+                    YGG_PEER_LINK_WEBSOCKET : YGG_PEER_LINK_STREAM;
+    hs_err[0] = '\0';
+    result = ygg_peer_handshake_ex(connection, owner->config->private_key,
                                 endpoint->priority,
                                 endpoint->password_length ?
                                     endpoint->password : NULL,
                                 endpoint->password_length,
                                 endpoint->pinned_keys,
-                                endpoint->pinned_key_count, &remote);
+                                endpoint->pinned_key_count, &remote,
+                                transport, hs_err, sizeof hs_err);
+    if (err_out != NULL)
+        snprintf(err_out, errcap, "%s", hs_err);
     if (result != YGG_PEER_HANDSHAKE_OK) {
         char hostport[80];
         link_format_hostport(endpoint, hostport, sizeof hostport);
         node_log(owner, YGG_NODE_LOG_DEBUG, 0, "Link %s error: %s",
-                 hostport, ygg_peer_handshake_strerror(result));
+                 hostport, hs_err[0] != '\0' ? hs_err :
+                             ygg_peer_handshake_strerror(result));
         return 0;
     }
     local_key = iw_packetconn_local_addr(owner->packetconn);
@@ -3144,7 +3155,7 @@ static void *peer_worker(void *argument)
     link_record *rec;
     free(context);
     if (complete_peer_handshake(owner, connection, &endpoint, 1,
-                                &peer_key, &priority) != 1) {
+                                &peer_key, &priority, NULL, 0) != 1) {
         close_connection(connection);
         return NULL;
     }
@@ -3371,20 +3382,153 @@ static void link_format_hostport(const peer_endpoint *endpoint, char *out,
              (unsigned)endpoint->port);
 }
 
+/* Go crypto/tls alert descriptions (alert.go alertText) for F-32. */
+static const char *tls_alert_text_go(int desc, char *tmp, size_t cap)
+{
+    switch (desc) {
+    case 10: return "unexpected message";
+    case 20: return "bad record MAC";
+    case 21: return "decryption failed";
+    case 22: return "record overflow";
+    case 40: return "handshake failure";
+    case 42: return "bad certificate";
+    case 43: return "unsupported certificate";
+    case 44: return "certificate revoked";
+    case 45: return "certificate expired";
+    case 46: return "certificate unknown";
+    case 47: return "illegal parameter";
+    case 48: return "unknown certificate authority";
+    case 49: return "access denied";
+    case 50: return "decode error";
+    case 51: return "decrypt error";
+    case 70: return "protocol version not supported";
+    case 71: return "insufficient security level";
+    case 80: return "internal error";
+    case 86: return "inappropriate fallback";
+    case 90: return "user canceled";
+    case 100: return "no renegotiation";
+    case 110: return "unsupported extension";
+    case 111: return "certificate required";
+    default:
+        snprintf(tmp, cap, "alert(%d)", desc);
+        return tmp;
+    }
+}
+/* Format one TCP endpoint (from iw_tcp_conn_*_addr6) the way Go's
+ * net.TCPAddr.String does: dotted v4, bracketed v6, dotted mapped. */
+static void tls_fmt_conn_addr(int is_v6, const uint8_t a16[16],
+                              uint32_t scope, uint16_t port,
+                              char *out, size_t cap)
+{
+    if (!is_v6) {
+        snprintf(out, cap, "%u.%u.%u.%u:%u", a16[0], a16[1], a16[2],
+                 a16[3], (unsigned)port);
+        return;
+    }
+    {
+        static const uint8_t map_pfx[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        char brack[80];
+        if (scope == 0 && memcmp(a16, map_pfx, 12) == 0) {
+            snprintf(out, cap, "%u.%u.%u.%u:%u", a16[12], a16[13], a16[14],
+                     a16[15], (unsigned)port);
+            return;
+        }
+        format_addr6_bracketed(a16, scope, brack, sizeof brack);
+        snprintf(out, cap, "%s:%u", brack, (unsigned)port);
+    }
+}
+/* Map a ygg_tls client-handshake failure reason to the error text Go's
+ * crypto/tls would return from the dial (F-32). */
+static void tls_fail_text_go(int reason, int eno, int alert, unsigned rlen,
+                             const char *L, const char *R, int have,
+                             char *out, size_t cap)
+{
+    char tmp[32];
+    char etxt[64];
+    switch (reason) {
+    case YGG_TLS_FAIL_EOF:
+        snprintf(out, cap, "EOF");
+        return;
+    case YGG_TLS_FAIL_UNEXPECTED_EOF:
+        snprintf(out, cap, "unexpected EOF");
+        return;
+    case YGG_TLS_FAIL_GARBAGE:
+        snprintf(out, cap, "tls: first record does not look like a TLS "
+                            "handshake");
+        return;
+    case YGG_TLS_FAIL_OVERSIZE:
+        snprintf(out, cap, "tls: oversized record received with length %u",
+                 rlen);
+        return;
+    case YGG_TLS_FAIL_ALERT:
+        snprintf(out, cap, "remote error: tls: %s",
+                 tls_alert_text_go(alert, tmp, sizeof tmp));
+        return;
+    case YGG_TLS_FAIL_ERR_WRITE:
+        if (eno == EAGAIN || eno == EWOULDBLOCK) {
+            snprintf(out, cap, "context deadline exceeded");
+            return;
+        }
+        go_errno_text(eno, etxt, sizeof etxt);
+        if (have)
+            snprintf(out, cap, "write tcp %s->%s: write: %s", L, R, etxt);
+        else
+            snprintf(out, cap, "%s", etxt);
+        return;
+    case YGG_TLS_FAIL_ERR:
+        if (eno == EAGAIN || eno == EWOULDBLOCK) {
+            /* Go link TLS dial runs under a context deadline. */
+            snprintf(out, cap, "context deadline exceeded");
+            return;
+        }
+        go_errno_text(eno, etxt, sizeof etxt);
+        if (have)
+            snprintf(out, cap, "read tcp %s->%s: read: %s", L, R, etxt);
+        else
+            snprintf(out, cap, "%s", etxt);
+        return;
+    default:
+        snprintf(out, cap, "TLS handshake failed");
+        return;
+    }
+}
+
 /* Wrap `connection` into a client-side TLS stream using the node TLS
- * config and optional SNI. Consumes the raw connection on every path. */
+ * config and optional SNI. Consumes the raw connection on every path.
+ * On failure err_out (when given) receives the Go crypto/tls dial
+ * error text for the classified failure (F-32). */
 static int link_wrap_tls_client(ygg_node *owner, iw_conn *connection,
-                                const char *sni, iw_conn **out)
+                                const char *sni, iw_conn **out,
+                                char *err_out, size_t errcap)
 {
     ygg_tls *tls = NULL;
+    int lv6 = 0, rv6 = 0, have = 0;
+    uint8_t la[16], ra[16];
+    uint32_t ls = 0, rs = 0;
+    uint16_t lp = 0, rp = 0;
+    char L[96] = "", R[96] = "";
+    int reason = YGG_TLS_FAIL_OTHER, eno = 0, alert = 0;
+    unsigned rlen = 0;
     if (owner->tls_cfg == NULL) {
         close_connection(connection);
         return -1;
     }
-    if (ygg_tls_start(connection, owner->tls_cfg, 1,
-                      (sni != NULL && sni[0] != '\0') ? sni : NULL,
-                      &tls) != 0)
+    /* Capture both ends before the handshake: after a RST,
+     * getpeername fails but Go's OpError still carries them. */
+    have = iw_tcp_conn_local_addr6(connection, &lv6, la, &ls, &lp) == 0 &&
+           iw_tcp_conn_peer_addr6(connection, &rv6, ra, &rs, &rp) == 0;
+    if (have) {
+        tls_fmt_conn_addr(lv6, la, ls, lp, L, sizeof L);
+        tls_fmt_conn_addr(rv6, ra, rs, rp, R, sizeof R);
+    }
+    if (ygg_tls_start_ex(connection, owner->tls_cfg, 1,
+                         (sni != NULL && sni[0] != '\0') ? sni : NULL,
+                         &tls, &reason, &eno, &alert, &rlen) != 0) {
+        if (err_out != NULL)
+            tls_fail_text_go(reason, eno, alert, rlen, L, R, have,
+                             err_out, errcap);
         return -1; /* ygg_tls_start destroyed the raw connection */
+    }
     *out = ygg_tls_io(tls);
     return *out != NULL ? 0 : -1;
 }
@@ -3697,10 +3841,15 @@ static int link_dial_once_single(ygg_node *owner,
         /* On success `connection` itself is the tunnelled stream. */
         if (endpoint->scheme == YGG_LINK_SOCKSTLS) {
             struct iw_conn *tls_conn = NULL;
+            char tls_err[512];
+            tls_err[0] = '\0';
             if (link_wrap_tls_client(owner, connection,
-                                     endpoint->sni, &tls_conn) != 0) {
+                                     endpoint->sni, &tls_conn,
+                                     tls_err, sizeof tls_err) != 0) {
                 if (err_out != NULL)
-                    snprintf(err_out, errcap, "TLS handshake failed");
+                    snprintf(err_out, errcap, "%s",
+                             tls_err[0] != '\0' ? tls_err :
+                                                   "TLS handshake failed");
                 return -1;
             }
             connection = tls_conn;
@@ -3777,10 +3926,27 @@ static int link_dial_once_single(ygg_node *owner,
                 if (colon != NULL && strchr(sni, ':') == colon)
                     *colon = '\0'; /* strip :port from SNI */
             }
-            if (link_wrap_tls_client(owner, connection, sni, &tls_conn) != 0) {
-                if (err_out != NULL)
-                    snprintf(err_out, errcap, "TLS handshake failed");
-                return -1;
+            {
+                char tls_err[512];
+                tls_err[0] = '\0';
+                if (link_wrap_tls_client(owner, connection, sni, &tls_conn,
+                                         tls_err, sizeof tls_err) != 0) {
+                    if (err_out != NULL) {
+                        char hp[80];
+                        link_format_hostport(&resolved, hp, sizeof hp);
+                        snprintf(err_out, errcap,
+                                 "failed to WebSocket dial: failed to "
+                                 "send handshake request: Get "
+                                 "\"https://%s%s\": %s",
+                                 hp,
+                                 (endpoint->ws_path[0] != '\0' &&
+                                  strcmp(endpoint->ws_path, "/") != 0) ?
+                                     endpoint->ws_path : "",
+                                 tls_err[0] != '\0' ? tls_err :
+                                                       "TLS handshake failed");
+                    }
+                    return -1;
+                }
             }
             connection = tls_conn;
         }
@@ -3972,10 +4138,14 @@ static int link_dial_once_single(ygg_node *owner,
     }
     if (endpoint->use_tls) {
         struct iw_conn *tls_conn = NULL;
+        char tls_err[512];
+        tls_err[0] = '\0';
         if (link_wrap_tls_client(owner, connection, endpoint->sni,
-                                 &tls_conn) != 0) {
+                                 &tls_conn, tls_err, sizeof tls_err) != 0) {
             if (err_out != NULL)
-                snprintf(err_out, errcap, "TLS handshake failed");
+                snprintf(err_out, errcap, "%s",
+                         tls_err[0] != '\0' ? tls_err :
+                                               "TLS handshake failed");
             return -1;
         }
         connection = tls_conn;
@@ -4087,6 +4257,7 @@ static void *dial_record_worker(void *argument)
         iw_conn *connection = NULL;
         iw_pubkey peer_key;
         uint8_t priority = 0;
+        char hs_error[512];
         int session_result;
         int handshake_result;
         int self_connect = 0;
@@ -4122,7 +4293,9 @@ static void *dial_record_worker(void *argument)
             break;
         } else if ((handshake_result =
                         complete_peer_handshake(owner, connection, &endpoint, 0,
-                                                &peer_key, &priority)) != 1) {
+                                                &peer_key, &priority,
+                                                hs_error,
+                                                sizeof hs_error)) != 1) {
             if (handshake_result == 2) {
                 /* 0.5.16 (c3a16d8): ErrLinkToSelf is permanent — stop
                  * automatic retries for this peer. */
@@ -4133,8 +4306,10 @@ static void *dial_record_worker(void *argument)
                 link_set_error(rec, message);
                 close_connection(connection);
             } else {
-                snprintf(message, sizeof message,
-                         "dial tcp %s: link handshake failed", hostport);
+                /* Go last_error is the handler error verbatim (F-32). */
+                snprintf(message, sizeof message, "%s",
+                         hs_error[0] != '\0' ? hs_error :
+                             "dial tcp link handshake failed");
                 link_set_error(rec, message);
                 close_connection(connection);
             }
@@ -5683,7 +5858,7 @@ static void *punch_worker(void *argument)
     int result;
     free(context);
     if (complete_peer_handshake(owner, connection, &endpoint, 0,
-                                &peer_key, &priority) != 1) {
+                                &peer_key, &priority, NULL, 0) != 1) {
         close_connection(connection);
         link_forget(owner, rec);
         return NULL;

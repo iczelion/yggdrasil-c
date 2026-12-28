@@ -320,12 +320,20 @@ $(YGG_SOCKS5_SERVER_TEST): tests/test_socks5_server.c src/ygg/addr.c src/ygg/ip6
 	    src/yggstack/event_loop.c src/yggstack/socks5_server.c src/yggstack/dns.c \
 	    ironwood/libironwood.a $(LIBS)
 $(YGG_PEER_HANDSHAKE_TEST): tests/test_peer_handshake.c src/ygg/blake2b.c \
-                            src/ygg/peer_handshake.c include/yggdrasil/blake2b.h \
+                            src/ygg/peer_handshake.c src/ygg/linkproto.c \
+                            src/ygg/tls13.c src/ygg/tls13_crypto.c \
+                            src/ygg/addr.c include/yggdrasil/blake2b.h \
                             include/yggdrasil/peer_handshake.h \
+                            include/yggdrasil/linkproto.h \
+                            include/yggdrasil/tls13.h \
+                            include/yggdrasil/tls13_crypto.h \
+                            include/yggdrasil/addr.h \
                             ironwood/include/ironwood/iw_crypto.h \
                             ironwood/include/ironwood/iw_conn.h ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_peer_handshake.c \
-	    src/ygg/blake2b.c src/ygg/peer_handshake.c ironwood/libironwood.a $(LIBS)
+	    src/ygg/blake2b.c src/ygg/peer_handshake.c src/ygg/linkproto.c \
+	    src/ygg/tls13.c src/ygg/tls13_crypto.c src/ygg/addr.c \
+	    ironwood/libironwood.a $(LIBS)
 
 $(YGG_SESSION_CRYPTO_TEST): tests/test_session_crypto.c src/ygg/sha256.c \
                             src/ygg/session_crypto.c include/yggdrasil/sha256.h \
@@ -432,10 +440,14 @@ $(YGG_PEERING_TEST): tests/test_link_peering.c $(YGG_CORE_SRC) \
 	    ironwood/libironwood.a $(LIBS)
 
 $(YGG_LINKPROTO_TEST): tests/test_linkproto.c src/ygg/linkproto.c \
+                       src/ygg/tls13.c src/ygg/tls13_crypto.c \
                        include/yggdrasil/linkproto.h \
+                       include/yggdrasil/tls13.h \
+                       include/yggdrasil/tls13_crypto.h \
                        ironwood/libironwood.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_linkproto.c \
-	    src/ygg/linkproto.c src/ygg/addr.c ironwood/libironwood.a $(LIBS)
+	    src/ygg/linkproto.c src/ygg/tls13.c src/ygg/tls13_crypto.c \
+	    src/ygg/addr.c ironwood/libironwood.a $(LIBS)
 
 $(YGG_PEER_URI_TEST): tests/test_peer_uri.c $(YGG_CORE_SRC) \
                     include/yggdrasil/admin.h \

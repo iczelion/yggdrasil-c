@@ -6,6 +6,7 @@
  * Cipher suites: TLS_AES_128_GCM_SHA256 (0x1301),
  * TLS_CHACHA20_POLY1305_SHA256 (0x1303). Group: x25519. */
 #include "yggdrasil/tls13.h"
+#include <errno.h>
 #include "yggdrasil/tls13_crypto.h"
 #include "ironwood/iw_crypto.h"
 #include "ironwood/iw_platform.h"
@@ -475,6 +476,10 @@ struct ygg_tls {
     int established;
     int dead;
     int peer_closed;
+    int rec_fail;             /* last record-layer failure (YGG_TLS_FAIL_*) */
+    int rec_errno;
+    int rec_alert;
+    unsigned rec_len;
 
     uint8_t hs_bytes[HS_MAX];
     size_t hs_len;
@@ -545,10 +550,16 @@ static int raw_read_full(ygg_tls *t, uint8_t *buf, size_t n)
     size_t got = 0;
     while (got < n) {
         int r = t->raw->ops->read(t->raw, buf + got, n - got);
-        if (r == 0)
+        if (r == 0) {
+            t->rec_fail = got == 0 ? YGG_TLS_FAIL_EOF
+                                   : YGG_TLS_FAIL_UNEXPECTED_EOF;
             return (got == 0) ? 0 : -1;
-        if (r < 0)
+        }
+        if (r < 0) {
+            t->rec_fail = YGG_TLS_FAIL_ERR;
+            t->rec_errno = errno;
             return -1;
+        }
         got += (size_t)r;
     }
     return 1;
@@ -626,9 +637,27 @@ static int write_record(ygg_tls *t, uint8_t type, const uint8_t *data,
         body_len = len;
     }
     iw_mutex_lock(t->wlock);
-    rc = raw_write_full(t, hdr, 5);
-    if (rc == 0 && body_len != 0u)
-        rc = raw_write_full(t, body, body_len);
+    {
+        /* One write for the whole record, like crypto/tls: separate
+         * header/body writes change failure timing against a peer
+         * that resets after the first bytes (F-32 probes). */
+        uint8_t *frame = (uint8_t *)malloc(5u + body_len);
+        if (frame == NULL) {
+            rc = -1;
+            t->rec_fail = YGG_TLS_FAIL_ERR_WRITE;
+            t->rec_errno = ENOMEM;
+        } else {
+            memcpy(frame, hdr, 5);
+            if (body_len != 0u)
+                memcpy(frame + 5, body, body_len);
+            rc = raw_write_full(t, frame, 5u + body_len);
+            free(frame);
+            if (rc != 0) {
+                t->rec_fail = YGG_TLS_FAIL_ERR_WRITE;
+                t->rec_errno = errno;
+            }
+        }
+    }
     iw_mutex_unlock(t->wlock);
     free(body);
     return rc;
@@ -655,8 +684,15 @@ static int read_record(ygg_tls *t, uint8_t *type, uint8_t **data, size_t *len)
     if (r <= 0)
         return r;
     rlen = ((size_t)hdr[3] << 8) | hdr[4];
-    if (rlen > REC_MAX_ENC + 8u)
+    if (hdr[0] < 20u || hdr[0] > 23u || hdr[1] != 0x03u) {
+        t->rec_fail = YGG_TLS_FAIL_GARBAGE;
         return -1;
+    }
+    if (rlen > REC_MAX_ENC + 8u) {
+        t->rec_fail = YGG_TLS_FAIL_OVERSIZE;
+        t->rec_len = (unsigned)rlen;
+        return -1;
+    }
     r = raw_read_full(t, t->rec_body, rlen);
     if (r <= 0)
         return -1;
@@ -762,9 +798,12 @@ static int hs_recv(ygg_tls *t, uint8_t *type, uint8_t **payload, size_t *len)
             if (rtype == REC_ALERT) {
                 if (dlen >= 2u && data[1] == ALERT_CLOSE_NOTIFY) {
                     t->peer_closed = 1;
+                    t->rec_fail = YGG_TLS_FAIL_EOF;
                     return 0;
                 }
                 t->dead = 1;
+                t->rec_fail = YGG_TLS_FAIL_ALERT;
+                t->rec_alert = dlen >= 2u ? data[1] : 80;
                 return -1;
             }
             if (rtype != REC_HANDSHAKE) {
@@ -1724,8 +1763,10 @@ void ygg_tls_config_free(ygg_tls_config *cfg)
     }
 }
 
-int ygg_tls_start(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
-                  const char *sni, ygg_tls **out)
+int ygg_tls_start_ex(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
+                     const char *sni, ygg_tls **out,
+                     int *fail_reason, int *fail_errno, int *fail_alert,
+                     unsigned *fail_len)
 {
     ygg_tls *t;
     int rc;
@@ -1751,6 +1792,15 @@ int ygg_tls_start(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
     if (raw->ops->set_recv_timeout != NULL)
         raw->ops->set_recv_timeout(raw, 0);
     if (rc != 0) {
+        if (fail_reason != NULL)
+            *fail_reason = t->rec_fail != YGG_TLS_FAIL_NONE ?
+                               t->rec_fail : YGG_TLS_FAIL_OTHER;
+        if (fail_errno != NULL)
+            *fail_errno = t->rec_errno;
+        if (fail_alert != NULL)
+            *fail_alert = t->rec_alert;
+        if (fail_len != NULL)
+            *fail_len = t->rec_len;
         send_alert(t, 2, 40); /* handshake_failure, best effort */
         t->dead = 1;
         raw->ops->destroy(raw);
@@ -1761,6 +1811,13 @@ int ygg_tls_start(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
     }
     *out = t;
     return 0;
+}
+
+int ygg_tls_start(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
+                  const char *sni, ygg_tls **out)
+{
+    return ygg_tls_start_ex(raw, cfg, is_client, sni, out, NULL, NULL,
+                            NULL, NULL);
 }
 
 iw_conn *ygg_tls_io(ygg_tls *t)

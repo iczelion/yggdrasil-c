@@ -41,6 +41,23 @@ typedef struct ygg_tls ygg_tls;
  * server_name extension on the client side. Returns 0 or -1. */
 int ygg_tls_start(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
                   const char *sni, ygg_tls **out);
+/* Client-handshake failure classification for Go crypto/tls error
+ * texts (F-32): reason/errno/alert/length of the failing read. */
+enum {
+    YGG_TLS_FAIL_NONE = 0,
+    YGG_TLS_FAIL_EOF = 1,
+    YGG_TLS_FAIL_ERR = 2,
+    YGG_TLS_FAIL_GARBAGE = 3,
+    YGG_TLS_FAIL_ALERT = 4,
+    YGG_TLS_FAIL_OVERSIZE = 5,
+    YGG_TLS_FAIL_UNEXPECTED_EOF = 6,
+    YGG_TLS_FAIL_OTHER = 7,
+    YGG_TLS_FAIL_ERR_WRITE = 8
+};
+int ygg_tls_start_ex(iw_conn *raw, const ygg_tls_config *cfg, int is_client,
+                     const char *sni, ygg_tls **out,
+                     int *fail_reason, int *fail_errno, int *fail_alert,
+                     unsigned *fail_len);
 
 /* The iw_conn view of the established TLS session (borrowed pointer). */
 iw_conn *ygg_tls_io(ygg_tls *t);

@@ -38,6 +38,19 @@ int ygg_ws_client_ex(iw_conn *raw, const char *host_header,
 /* Remote address of a connection produced by ygg_ws_client() /
  * ygg_ws_listener_accept() — unwraps to the underlying TCP stream so
  * inbound peer URIs can be built like Go's ws://HOST:PORT. 0 ok. */
+/* Last WS frame-read failure kind (coder/websocket error staging for
+ * F-32 handshake error texts). 0 = none. */
+enum {
+    YGG_WS_FAIL_NONE = 0,
+    YGG_WS_FAIL_HDR_EOF = 1,     /* EOF before/at frame header */
+    YGG_WS_FAIL_HDR_TIMEOUT = 2,
+    YGG_WS_FAIL_HDR_ERR = 3,
+    YGG_WS_FAIL_PAY_EOF0 = 4,    /* EOF with 0 payload bytes read */
+    YGG_WS_FAIL_PAY_EOFP = 5,    /* EOF mid-payload */
+    YGG_WS_FAIL_PAY_TIMEOUT = 6,
+    YGG_WS_FAIL_PAY_ERR = 7
+};
+int ygg_ws_conn_fail_kind(iw_conn *c, int *errno_out);
 int ygg_ws_conn_peer_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
                            uint32_t *scope_id, uint16_t *port);
 int ygg_ws_conn_local_addr6(iw_conn *c, int *is_v6, uint8_t addr16[16],
