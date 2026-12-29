@@ -16,7 +16,6 @@
 typedef SOCKET fwd_socket;
 #define FWD_INVALID_SOCKET INVALID_SOCKET
 #define FWD_SOCKET_ERROR SOCKET_ERROR
-#define fwd_shutdown_send(socket) shutdown((socket), SD_SEND)
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -29,14 +28,11 @@ typedef SOCKET fwd_socket;
 typedef int fwd_socket;
 #define FWD_INVALID_SOCKET (-1)
 #define FWD_SOCKET_ERROR (-1)
-#define fwd_shutdown_send(socket) shutdown((socket), SHUT_WR)
 #endif
 
 #define FWD_BUFFER_CAPACITY 16384u
 #define FWD_POLL_INTERVAL_MS 2u /* was 10ms: tick quantisation dominated RTT on loopback transfers (T13) */
 #define FWD_LISTEN_BACKLOG 16u
-#define FWD_CONNECT_TIMEOUT_MS 30000u
-#define FWD_CONNECT_RETRY_MS 250u
 
 
 typedef struct fwd_entry {
@@ -60,13 +56,9 @@ typedef struct fwd_bridge {
     int ygg_eof;
     int stream_started;
     int ygg_close_sent;
-    int host_shutdown_sent;
     int failed;
     int fail_logged;
-    int last_connect_result;
     int zombie; /* host side gone; drain Ygg side until CLOSED/FAILED */
-    uint64_t connect_deadline;
-    uint64_t next_connect_attempt;
     struct fwd_bridge *next;
 } fwd_bridge;
 
@@ -108,7 +100,7 @@ static void format_ipv4_host_order(uint32_t address, char output[16])
 }
 
 /* Go net.JoinHostPort(ip, port) spelling for a Yggdrasil target. */
-static void format_ygg_hostport(const uint8_t address[16], uint16_t port,
+static void format_ygg_hostport(const uint8_t address[16], long long port,
                                 char *output, size_t capacity)
 {
     static const uint8_t mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -118,13 +110,27 @@ static void format_ygg_hostport(const uint8_t address[16], uint16_t port,
         (void)snprintf(dotted, sizeof dotted, "%u.%u.%u.%u",
                        (unsigned)address[12], (unsigned)address[13],
                        (unsigned)address[14], (unsigned)address[15]);
-        (void)snprintf(output, capacity, "%s:%u", dotted, (unsigned)port);
+        (void)snprintf(output, capacity, "%s:%lld", dotted, port);
         return;
     }
     {
         char ip[46];
         ygg_addr_format(address, ip);
-        (void)snprintf(output, capacity, "[%s]:%u", ip, (unsigned)port);
+        (void)snprintf(output, capacity, "[%s]:%lld", ip, port);
+    }
+}
+
+/* Go TCPAddr String for a remote-forward host target (YS-24). */
+static void format_host_target(const ygg_tcp_forward_spec *spec,
+                               char *output, size_t capacity)
+{
+    if (spec->host_is_ipv6) {
+        format_ygg_hostport(spec->host_ipv6, spec->host_port, output,
+                            capacity);
+    } else {
+        char dotted[16];
+        format_ipv4_host_order(spec->host_ipv4_host_order, dotted);
+        (void)snprintf(output, capacity, "%s:%d", dotted, spec->host_port);
     }
 }
 
@@ -140,6 +146,7 @@ static const char *go_errno_text(int error)
     case WSAENETUNREACH: return "network is unreachable";
     case WSAECONNRESET: return "connection reset by peer";
     case WSAEACCES: return "permission denied";
+    case WSAEINVAL: return "invalid argument";
     default: break;
     }
     (void)snprintf(buffer, sizeof buffer, "winsock error %d", error);
@@ -152,6 +159,7 @@ static const char *go_errno_text(int error)
     case ENETUNREACH: return "network is unreachable";
     case ECONNRESET: return "connection reset by peer";
     case EACCES: return "permission denied";
+    case EINVAL: return "invalid argument";
     default: break;
     }
     (void)snprintf(buffer, sizeof buffer, "%s", strerror(error));
@@ -172,21 +180,23 @@ static void bridge_fail_connect(fwd_bridge *bridge, int host_side,
         return;
     bridge->fail_logged = 1;
     if (host_side) {
-        char dotted[16];
-        format_ipv4_host_order(bridge->entry->spec.host_ipv4_host_order,
-                               dotted);
-        (void)snprintf(mapped, sizeof mapped, "%s:%u", dotted,
-                       (unsigned)bridge->entry->spec.host_port);
+        format_host_target(&bridge->entry->spec, mapped, sizeof mapped);
         fwd_logf(bridge->mgr, YGG_TCP_FORWARD_LOG_ERROR,
                  "Failed to connect to %s: dial tcp %s: connect: %s",
                  mapped, mapped, go_errno_text(error_code));
     } else {
+        char dialed[80];
         format_ygg_hostport(bridge->entry->spec.ygg_target,
                             bridge->entry->spec.ygg_port, mapped,
                             sizeof mapped);
+        /* Go's dial error carries the wrapped (uint16) gonet port;
+         * the Mapped operand keeps the configured integer (YS-25). */
+        format_ygg_hostport(bridge->entry->spec.ygg_target,
+                            (uint16_t)bridge->entry->spec.ygg_port, dialed,
+                            sizeof dialed);
         fwd_logf(bridge->mgr, YGG_TCP_FORWARD_LOG_ERROR,
                  "Failed to connect to %s: connect tcp %s: %s", mapped,
-                 mapped,
+                 dialed,
                  (error_code == YGG_TCP_STACK_ERR_RESET ||
                   error_code == YGG_TCP_STACK_ERR_ARGUMENT)
                      ? "connection was refused"
@@ -263,16 +273,26 @@ static int socket_connect_done(fwd_socket socket, int *error_out)
     return 1;
 }
 
-static fwd_socket socket_connect_start(uint32_t ipv4_host_order,
-                                       uint16_t port, int *pending_out,
-                                       int *error_out)
+static fwd_socket socket_connect_start(const ygg_tcp_forward_spec *spec,
+                                       int *pending_out, int *error_out)
 {
-    struct sockaddr_in address;
     fwd_socket handle;
     *pending_out = 0;
     if (error_out != NULL)
         *error_out = 0;
-    handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    /* net.DialTCP range-checks the target port (YS-25): gonet-side
+     * ports wrap, but the host dial fails with EINVAL. */
+    if (spec->host_port < 0 || spec->host_port > 65535) {
+        if (error_out != NULL)
+#ifdef _WIN32
+            *error_out = WSAEINVAL;
+#else
+            *error_out = EINVAL;
+#endif
+        return FWD_INVALID_SOCKET;
+    }
+    handle = socket(spec->host_is_ipv6 ? AF_INET6 : AF_INET,
+                    SOCK_STREAM, IPPROTO_TCP);
     if (handle == FWD_INVALID_SOCKET) {
         if (error_out != NULL)
             *error_out = socket_last_error();
@@ -284,20 +304,42 @@ static fwd_socket socket_connect_start(uint32_t ipv4_host_order,
         socket_close(handle);
         return FWD_INVALID_SOCKET;
     }
-    memset(&address, 0, sizeof address);
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(ipv4_host_order);
-    if (connect(handle, (const struct sockaddr *)&address,
-                sizeof address) != 0) {
-        int error = socket_last_error();
-        if (!socket_would_block(error)) {
-            if (error_out != NULL)
-                *error_out = error;
-            socket_close(handle);
-            return FWD_INVALID_SOCKET;
+    if (spec->host_is_ipv6) {
+        struct sockaddr_in6 address6;
+        memset(&address6, 0, sizeof address6);
+        address6.sin6_family = AF_INET6;
+        address6.sin6_port = htons((uint16_t)spec->host_port);
+        memcpy(&address6.sin6_addr, spec->host_ipv6, 16);
+        if (connect(handle, (const struct sockaddr *)&address6,
+                    sizeof address6) != 0) {
+            int error = socket_last_error();
+            if (!socket_would_block(error)) {
+                if (error_out != NULL)
+                    *error_out = error;
+                socket_close(handle);
+                return FWD_INVALID_SOCKET;
+            }
+            *pending_out = 1;
         }
-        *pending_out = 1;
+        return handle;
+    }
+    {
+        struct sockaddr_in address;
+        memset(&address, 0, sizeof address);
+        address.sin_family = AF_INET;
+        address.sin_port = htons((uint16_t)spec->host_port);
+        address.sin_addr.s_addr = htonl(spec->host_ipv4_host_order);
+        if (connect(handle, (const struct sockaddr *)&address,
+                    sizeof address) != 0) {
+            int error = socket_last_error();
+            if (!socket_would_block(error)) {
+                if (error_out != NULL)
+                    *error_out = error;
+                socket_close(handle);
+                return FWD_INVALID_SOCKET;
+            }
+            *pending_out = 1;
+        }
     }
     return handle;
 }
@@ -385,41 +427,31 @@ static void bridge_pump(fwd_bridge *bridge, uint64_t now_ms)
         }
     }
 
-    /* Start/retry the Ygg-side connect while the host side is alive. The
-     * SYN send fails until the route is resolved, so keep retrying until
-     * the deadline like a port-forward client expects. */
+    /* Single Ygg-side dial attempt while the host side is alive,
+     * like Go's one DialTCP (YS-07): the stack conn pends in
+     * SYN_SENT with retransmits until its retry limit; a pre-stream
+     * failure of any kind fails the connect at once. */
     if (!bridge->zombie && !bridge->failed &&
         bridge->host != FWD_INVALID_SOCKET && bridge->ygg == NULL) {
-        if (now_ms >= bridge->connect_deadline) {
-            bridge_fail_connect(bridge, 0, bridge->last_connect_result);
-        } else if (now_ms >= bridge->next_connect_attempt) {
-            ygg_tcp_conn *connection = NULL;
-            ygg_tcp_stack_result result =
-                ygg_tcp_connect(bridge->mgr->stack,
-                                bridge->entry->spec.ygg_target,
-                                bridge->entry->spec.ygg_port, 0, now_ms,
-                                &connection);
-            if (result == YGG_TCP_STACK_OK && connection != NULL) {
-                bridge->ygg = connection;
-            } else if (connection != NULL) {
-                ygg_tcp_conn_state state = ygg_tcp_conn_get_state(connection);
-                if (state == YGG_TCP_STATE_CLOSED ||
-                    state == YGG_TCP_STATE_FAILED) {
-                    int connect_error =
-                        (int)ygg_tcp_conn_get_error(connection);
-                    bridge->last_connect_result = connect_error;
-                    (void)ygg_tcp_conn_release(connection);
-                    if (connect_error == YGG_TCP_STACK_ERR_RESET)
-                        bridge_fail_connect(bridge, 0, connect_error);
-                    else
-                        bridge->next_connect_attempt =
-                            now_ms + FWD_CONNECT_RETRY_MS;
-                } else {
-                    bridge->ygg = connection; /* pending, driven by ticks */
-                }
+        ygg_tcp_conn *connection = NULL;
+        ygg_tcp_stack_result result =
+            ygg_tcp_connect(bridge->mgr->stack,
+                            bridge->entry->spec.ygg_target,
+                            (uint16_t)bridge->entry->spec.ygg_port, 0, now_ms,
+                            &connection);
+        if (connection != NULL) {
+            ygg_tcp_conn_state state = ygg_tcp_conn_get_state(connection);
+            if (state == YGG_TCP_STATE_CLOSED ||
+                state == YGG_TCP_STATE_FAILED) {
+                int connect_error =
+                    (int)ygg_tcp_conn_get_error(connection);
+                (void)ygg_tcp_conn_release(connection);
+                bridge_fail_connect(bridge, 0, connect_error);
             } else {
-                bridge_fail_connect(bridge, 0, (int)result);
+                bridge->ygg = connection; /* pending, driven by ticks */
             }
+        } else if (result != YGG_TCP_STACK_OK) {
+            bridge_fail_connect(bridge, 0, (int)result);
         }
     }
 
@@ -493,18 +525,15 @@ static void bridge_pump(fwd_bridge *bridge, uint64_t now_ms)
         }
     }
 
-    /* half-close transitions */
-    if (!bridge->zombie && bridge->host_eof &&
-        bridge->host_to_ygg_length == 0 && ygg != NULL &&
-        !bridge->ygg_close_sent) {
-        (void)ygg_tcp_close(ygg, now_ms);
-        bridge->ygg_close_sent = 1;
-    }
-    if (!bridge->zombie && bridge->ygg_eof &&
-        bridge->ygg_to_host_length == 0 &&
-        bridge->host != FWD_INVALID_SOCKET && !bridge->host_shutdown_sent) {
-        (void)fwd_shutdown_send(bridge->host);
-        bridge->host_shutdown_sent = 1;
+    /* Go ProxyTCP: the first copy direction to finish (a clean EOF
+     * counts) closes BOTH connections; there is no half-close
+     * (YS-06). The finishing direction's buffered data is flushed
+     * first (io.Copy semantics); the other direction's buffered
+     * data is dropped, as when Go closes the conns mid-copy. */
+    if (!bridge->zombie && !bridge->failed &&
+        ((bridge->host_eof && bridge->host_to_ygg_length == 0) ||
+         (bridge->ygg_eof && bridge->ygg_to_host_length == 0))) {
+        bridge_teardown_host(bridge);
     }
 
     /* completion: both directions finished and the Ygg conn released */
@@ -521,14 +550,10 @@ static void bridge_pump(fwd_bridge *bridge, uint64_t now_ms)
                     bridge->ygg_eof = 1; /* our close completed */
                 } else if (bridge->stream_started) {
                     bridge->failed = 1; /* mid-stream loss */
-                } else {
-                    /* Died before any data. A reset is a refusal: Go's
-                     * dial fails at once, so log + drop the client now.
-                     * Other failures (no route yet) retry to deadline. */
-                    bridge->last_connect_result = connect_error;
-                    if (connect_error == YGG_TCP_STACK_ERR_RESET &&
-                        !bridge->zombie)
-                        bridge_fail_connect(bridge, 0, connect_error);
+                } else if (!bridge->zombie) {
+                    /* Died before any data: Go's single dial fails at
+                     * once (YS-07); log + drop the client now. */
+                    bridge_fail_connect(bridge, 0, connect_error);
                 }
             }
         }
@@ -614,9 +639,8 @@ static void forward_tick(ygg_event_loop *loop, ygg_event_id timer_id,
                     {
                         int connect_error = 0;
                         created->host = socket_connect_start(
-                            entry->spec.host_ipv4_host_order,
-                            entry->spec.host_port,
-                            &created->host_connecting, &connect_error);
+                            &entry->spec, &created->host_connecting,
+                            &connect_error);
                         if (created->host == FWD_INVALID_SOCKET)
                             bridge_fail_connect(created, 1, connect_error);
                     }
@@ -638,8 +662,6 @@ static void forward_tick(ygg_event_loop *loop, ygg_event_id timer_id,
                     break;
                 }
                 created->host = accepted;
-                created->connect_deadline = now_ms + FWD_CONNECT_TIMEOUT_MS;
-                created->next_connect_attempt = now_ms;
             }
         }
     }
@@ -713,15 +735,15 @@ int ygg_tcp_forward_start_one(ygg_tcp_forward_mgr *mgr, size_t index,
         if (entry->spec.ygg_port == 0)
             return 0;
         entry->ygg_listener = ygg_tcp_listen(mgr->stack,
-                                entry->spec.ygg_port, FWD_LISTEN_BACKLOG);
+                                (uint16_t)entry->spec.ygg_port, FWD_LISTEN_BACKLOG);
         if (entry->ygg_listener == NULL)
             return 0;
-        entry->bound_port = entry->spec.ygg_port;
+        entry->bound_port = (uint16_t)entry->spec.ygg_port;
     } else {
         if (entry->host_listener != FWD_INVALID_SOCKET)
             return forward_ensure_timer(mgr);
         entry->host_listener = socket_listen_start(
-            entry->spec.listen_ipv4_host_order, entry->spec.listen_port,
+            entry->spec.listen_ipv4_host_order, (uint16_t)entry->spec.listen_port,
             &entry->bound_port, os_error_out);
         if (entry->host_listener == FWD_INVALID_SOCKET)
             return 0;

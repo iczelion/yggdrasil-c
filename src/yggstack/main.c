@@ -1109,7 +1109,19 @@ static int yggstack_main_run(int argc, char **argv)
      * the level gate itself. */
     yggstack_set_log_callback(g_stack, stack_log_trampoline, NULL);
     ygg_node_set_log_fn(yggstack_get_node(g_stack), node_log_cb, NULL);
-    (void)yggstack_start_node(g_stack, &stack_error);
+    if (yggstack_start_node(g_stack, &stack_error) != YGGSTACK_OK) {
+        /* Go folds node start into core.New; surface the failure the
+         * same way as a create failure (YS-31). */
+        char msg[512];
+        if (strcmp(stack_error.field, "Peers") == 0 ||
+            strcmp(stack_error.field, "InterfacePeers") == 0)
+            snprintf(msg, sizeof msg,
+                     "failed to apply configuration option core.Peer: %s",
+                     stack_error.message);
+        else
+            snprintf(msg, sizeof msg, "%s", stack_error.message);
+        panic_at(msg, 237, 0x3107);
+    }
     {
         char public_key_hex[65];
         char address_text[46];
@@ -1180,26 +1192,34 @@ static int yggstack_main_run(int argc, char **argv)
                 switch (k) {
                 case MAP_LOCAL_TCP:
                     r = yggstack_add_local_tcp(
-                        g_stack, listen_v4, (uint16_t)m->first_port,
-                        m->second_v6, (uint16_t)m->second_port);
+                        g_stack, listen_v4, (int)m->first_port,
+                        m->second_v6, (int)m->second_port);
                     break;
                 case MAP_LOCAL_UDP:
                     r = yggstack_add_local_udp(
-                        g_stack, listen_v4, (uint16_t)m->first_port,
-                        m->second_v6, (uint16_t)m->second_port);
+                        g_stack, listen_v4, (int)m->first_port,
+                        m->second_v6, (int)m->second_port);
                     break;
                 case MAP_REMOTE_TCP:
-                    r = yggstack_add_remote_tcp(
-                        g_stack, (uint16_t)m->first_port,
-                        m->second_kind == ADDR_V4 ? m->second_v4 : 0x7f000001u,
-                        (uint16_t)m->second_port);
+                case MAP_REMOTE_UDP: {
+                    /* Go dials IPv6 host targets as-is and defaults
+                     * an empty second address to [::1] (YS-24). */
+                    static const uint8_t loopback6[16] = {
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+                    const uint8_t *host6 =
+                        m->second_kind == ADDR_NONE ? loopback6
+                                                    : m->second_v6;
+                    int host_is_ipv6 = m->second_kind != ADDR_V4;
+                    if (k == MAP_REMOTE_TCP)
+                        r = yggstack_add_remote_tcp(
+                            g_stack, (int)m->first_port, host_is_ipv6,
+                            m->second_v4, host6, (int)m->second_port);
+                    else
+                        r = yggstack_add_remote_udp(
+                            g_stack, (int)m->first_port, host_is_ipv6,
+                            m->second_v4, host6, (int)m->second_port);
                     break;
-                default:
-                    r = yggstack_add_remote_udp(
-                        g_stack, (uint16_t)m->first_port,
-                        m->second_kind == ADDR_V4 ? m->second_v4 : 0x7f000001u,
-                        (uint16_t)m->second_port);
-                    break;
+                }
                 }
                 if (r != YGGSTACK_OK) {
                     panic_at("too many port mappings (limit reached)",
@@ -1406,6 +1426,9 @@ static int yggstack_main_run(int argc, char **argv)
 
     ygg_admin_server_stop(g_admin);
     g_admin = NULL;
+    /* Go shutdown order: admin.Stop -> multicast.Stop -> SOCKS close
+     * -> core.Stop; mirror the multicast stop point (YS-33). */
+    (void)yggstack_stop_multicast(g_stack);
     if (g_socks_is_unix && g_socks_unix_fd >= 0) {
 #ifndef _WIN32
         g_socks_unix_stop = 1;

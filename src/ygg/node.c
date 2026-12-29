@@ -5624,25 +5624,49 @@ ygg_node_result ygg_node_stop(ygg_node *node)
     wake_listeners(node);
     join_workers(node, WORKER_LISTENER);
     for (i = 0; i < node->listener_count; i++) {
-        if (node->listeners[i].socket != NULL) {
-            iw_tcp_listener_close(node->listeners[i].socket);
-            node->listeners[i].socket = NULL;
+        node_listener *listener = &node->listeners[i];
+        if (listener->socket != NULL) {
+            char addrbuf[128];
+            format_endpoint_addr(&listener->endpoint, 1, addrbuf,
+                                 sizeof addrbuf);
+            node_log(node, YGG_NODE_LOG_INFO, 1,
+                     "%s listener stopped on %s",
+                     listener->endpoint.use_tls ? "TLS" : "TCP", addrbuf);
+            iw_tcp_listener_close(listener->socket);
+            listener->socket = NULL;
         }
-        if (node->listeners[i].ws != NULL) {
-            ygg_ws_listener_close(node->listeners[i].ws);
-            node->listeners[i].ws = NULL;
+        if (listener->ws != NULL) {
+            char addrbuf[128];
+            format_endpoint_addr(&listener->endpoint, 1, addrbuf,
+                                 sizeof addrbuf);
+            node_log(node, YGG_NODE_LOG_INFO, 1,
+                     "WS listener stopped on %s", addrbuf);
+            ygg_ws_listener_close(listener->ws);
+            listener->ws = NULL;
         }
-        if (node->listeners[i].unix_l != NULL) {
-            ygg_unix_listener_close(node->listeners[i].unix_l);
-            node->listeners[i].unix_l = NULL;
+        if (listener->unix_l != NULL) {
+            node_log(node, YGG_NODE_LOG_INFO, 1,
+                     "UNIX listener stopped on %s", listener->unix_path);
+            ygg_unix_listener_close(listener->unix_l);
+            listener->unix_l = NULL;
         }
-        if (node->listeners[i].quic != NULL) {
-            ygg_quic_listener_close(node->listeners[i].quic);
-            node->listeners[i].quic = NULL;
+        if (listener->quic != NULL) {
+            char addrbuf[128];
+            format_endpoint_addr(&listener->endpoint, 1, addrbuf,
+                                 sizeof addrbuf);
+            node_log(node, YGG_NODE_LOG_INFO, 1,
+                     "QUIC listener stopped on %s", addrbuf);
+            ygg_quic_listener_close(listener->quic);
+            listener->quic = NULL;
         }
-        if (node->listeners[i].kcp != NULL) {
-            ygg_udp_endpoint_close(node->listeners[i].kcp);
-            node->listeners[i].kcp = NULL;
+        if (listener->kcp != NULL) {
+            char addrbuf[128];
+            format_endpoint_addr(&listener->endpoint, 1, addrbuf,
+                                 sizeof addrbuf);
+            node_log(node, YGG_NODE_LOG_INFO, 1,
+                     "KCP listener stopped on %s", addrbuf);
+            ygg_udp_endpoint_close(listener->kcp);
+            listener->kcp = NULL;
         }
     }
     /* Closing PacketConn terminates active Ironwood streams. Outbound workers
@@ -5701,8 +5725,10 @@ ygg_node_result ygg_node_stop(ygg_node *node)
     }
     free(node->listeners);
     node->listeners = NULL;
+    node->listener_count = 0;
     free(node->peers);
     node->peers = NULL;
+    node->peer_count = 0;
     if (first_stop)
         node_log(node, YGG_NODE_LOG_INFO, 0, "Stopped");
     return YGG_NODE_OK;

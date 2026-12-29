@@ -3,6 +3,7 @@
 
 #include "yggstack/socks5.h"
 #include "yggstack/dns.h"
+#include "yggstack/mapping.h"
 #include "yggdrasil/addr.h"
 #include "ironwood/iw_conn.h"
 #include "ironwood/iw_platform.h"
@@ -76,6 +77,8 @@ typedef struct socks5_client {
     struct sockaddr_in6 udp_client6;
     uint16_t udp_local_port;
     uint16_t udp_expected_client_port;
+    uint8_t udp_filter_addr[16];
+    int udp_filter_kind; /* 0 any, 1 IPv4, 2 IPv6, 3 drop-all (YS-04) */
     uint16_t udp_stack_port;
     int udp_client_set;
     int udp_associated;
@@ -751,11 +754,58 @@ static socks5_udp_flow *client_touch_udp_flow(socks5_client *client,
     return selected;
 }
 
+/* things-go handleAssociate forwards a datagram only when the
+ * sender matches the requested DestAddr (post-resolution):
+ * ((IP.IsUnspecified || IP.Equal(src.IP)) &&
+ *  (Port == 0 || Port == src.Port)). IP equality follows
+ * net.IP.Equal (an IPv4 address equals its v4-mapped IPv6 form);
+ * an empty FQDN leaves DestAddr.IP nil, which matches nothing
+ * (YS-03/YS-04). The port half is udp_expected_client_port. */
+static int socks_addr_is_v4_mapped(const uint8_t address[16])
+{
+    static const uint8_t prefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    return memcmp(address, prefix, sizeof prefix) == 0;
+}
+
+static int udp_filter_match_v4(const socks5_client *client,
+                               const uint8_t source[4])
+{
+    switch (client->udp_filter_kind) {
+    case 0: /* unspecified requested IP: any source */
+        return 1;
+    case 1:
+        return memcmp(source, client->udp_filter_addr, 4) == 0;
+    case 2:
+        return socks_addr_is_v4_mapped(client->udp_filter_addr) &&
+               memcmp(source, client->udp_filter_addr + 12, 4) == 0;
+    default: /* 3: empty FQDN (nil IP in Go) matches nothing */
+        return 0;
+    }
+}
+
+static int udp_filter_match_v6(const socks5_client *client,
+                               const uint8_t source[16])
+{
+    switch (client->udp_filter_kind) {
+    case 0:
+        return 1;
+    case 1:
+        return socks_addr_is_v4_mapped(source) &&
+               memcmp(source + 12, client->udp_filter_addr, 4) == 0;
+    case 2:
+        return memcmp(source, client->udp_filter_addr, 16) == 0;
+    default:
+        return 0;
+    }
+}
+
 static int client_accept_udp_peer(socks5_client *client,
                                   const struct sockaddr_in *source)
 {
     if (source->sin_family != AF_INET ||
-        source->sin_addr.s_addr != client->control_peer.sin_addr.s_addr)
+        !udp_filter_match_v4(client,
+                             (const uint8_t *)&source->sin_addr.s_addr))
         return 0;
     if (client->udp_expected_client_port != 0 &&
         source->sin_port != htons(client->udp_expected_client_port))
@@ -773,8 +823,7 @@ static int client_accept_udp_peer6(socks5_client *client,
                                    const struct sockaddr_in6 *source)
 {
     if (source->sin6_family != AF_INET6 ||
-        memcmp(&source->sin6_addr, &client->control_peer6.sin6_addr,
-               sizeof source->sin6_addr) != 0)
+        !udp_filter_match_v6(client, source->sin6_addr.s6_addr))
         return 0;
     if (client->udp_expected_client_port != 0 &&
         source->sin6_port != htons(client->udp_expected_client_port))
@@ -1009,28 +1058,9 @@ static int client_start_udp_associate(socks5_client *client,
                sizeof resolved_destination);
         have_resolved = 1;
     }
-    if (request->address_type == YGG_SOCKS5_ATYP_IPV4 &&
-        (request->address[0] != 0 || request->address[1] != 0 ||
-         request->address[2] != 0 || request->address[3] != 0)) {
-        int mismatch;
-        if (client->peer_is_v6) {
-            static const uint8_t mapped_prefix[12] = {
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-            uint8_t ctrl[16];
-            memcpy(ctrl, &client->control_peer6.sin6_addr, 16);
-            mismatch = memcmp(ctrl, mapped_prefix, 12) != 0 ||
-                       memcmp(request->address, ctrl + 12, 4) != 0;
-        } else {
-            uint32_t requested_address;
-            memcpy(&requested_address, request->address,
-                   sizeof requested_address);
-            mismatch = requested_address !=
-                       client->control_peer.sin_addr.s_addr;
-        }
-        if (mismatch)
-            return client_udp_association_failure(
-                client, YGG_SOCKS5_REP_NOT_ALLOWED);
-    }
+    /* things-go performs no requested-address check for UDP
+     * ASSOCIATE: any requested DST.ADDR is accepted; the address
+     * only filters incoming datagrams (YS-03). */
 
     udp_socket = socket(client->peer_is_v6 ? AF_INET6 : AF_INET,
                         SOCK_DGRAM, IPPROTO_UDP);
@@ -1145,6 +1175,36 @@ static int client_start_udp_associate(socks5_client *client,
                                  ? bound6_port
                                  : ntohs(local_address.sin_port);
     client->udp_expected_client_port = request->port;
+    if (request->address_type == YGG_SOCKS5_ATYP_DOMAIN &&
+        request->domain_length == 0) {
+        client->udp_filter_kind = 3;
+    } else if (request->address_type == YGG_SOCKS5_ATYP_IPV4) {
+        static const uint8_t zero4[4] = {0};
+        if (memcmp(request->address, zero4, sizeof zero4) == 0) {
+            client->udp_filter_kind = 0;
+        } else {
+            client->udp_filter_kind = 1;
+            memcpy(client->udp_filter_addr, request->address, 4);
+        }
+    } else if (have_resolved) {
+        static const uint8_t zero6[16] = {0};
+        if (memcmp(resolved_destination, zero6, sizeof zero6) == 0) {
+            client->udp_filter_kind = 0;
+        } else {
+            client->udp_filter_kind = 2;
+            memcpy(client->udp_filter_addr, resolved_destination, 16);
+        }
+    } else if (request->address_type == YGG_SOCKS5_ATYP_IPV6) {
+        static const uint8_t zero6[16] = {0};
+        if (memcmp(request->address, zero6, sizeof zero6) == 0) {
+            client->udp_filter_kind = 0;
+        } else {
+            client->udp_filter_kind = 2;
+            memcpy(client->udp_filter_addr, request->address, 16);
+        }
+    } else {
+        client->udp_filter_kind = 3;
+    }
     client->udp_associated = 1;
     client->phase = CLIENT_UDP_RELAY;
     {
@@ -1383,6 +1443,28 @@ static int resolve_target(ygg_socks5_server *server, const char *hostname,
             strcmp(hostname + name_length - 7, ".pk.ygg") == 0)
             return 0;
     }
+    {
+        /* Go's NameResolver short-circuits net.ParseIP(host) before
+         * any DNS lookup: an IP literal sent as a SOCKS domain name
+         * never reaches DNS (YS-20). */
+        int ip_kind = 0;
+        uint32_t ip_v4 = 0;
+        uint8_t ip_v6[16];
+        if (go_parse_ip(hostname, &ip_kind, &ip_v4, ip_v6)) {
+            if (ip_kind == ADDR_V4) {
+                memset(destination, 0, 12);
+                destination[10] = 0xff;
+                destination[11] = 0xff;
+                destination[12] = (uint8_t)(ip_v4 >> 24);
+                destination[13] = (uint8_t)(ip_v4 >> 16);
+                destination[14] = (uint8_t)(ip_v4 >> 8);
+                destination[15] = (uint8_t)ip_v4;
+            } else {
+                memcpy(destination, ip_v6, 16);
+            }
+            return 1;
+        }
+    }
     if (!server->nameserver_set) {
         if (ygg_dns_resolver_start_host(server->resolver, hostname) == 0)
             return 0;
@@ -1424,6 +1506,21 @@ static int client_begin_tcp_connect(socks5_client *client,
     memcpy(client->connect_destination, destination,
            sizeof client->connect_destination);
     client->connect_port = port;
+    if (socks_addr_is_v4_mapped(destination)) {
+        /* gonet rejects IPv4 dials immediately ("unknown protocol");
+         * mirror the ATYP_IPV4 branch (YS-20). */
+        char dotted[16];
+        format_ipv4_go(destination + 12, dotted);
+        if (!queue_socks_reply(client, YGG_SOCKS5_REP_HOST_UNREACHABLE,
+                               NULL, 0))
+            return 0;
+        socks_logf(client->server,
+                   "server: connect to %s:%u failed, connect tcp "
+                   "%s:%u: unknown protocol",
+                   dotted, (unsigned)port, dotted, (unsigned)port);
+        client_close_after_flush(client);
+        return 1;
+    }
     result = ygg_tcp_connect(client->server->stack, destination,
                              port, 0, now_ms, &connection);
     if (connection != NULL)

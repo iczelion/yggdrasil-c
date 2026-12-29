@@ -107,19 +107,6 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
             size_t i;
             int accepts_no_auth = 0;
 
-            if (session->buffer[0] != 5u) {
-                /* things-go closes silently on a bad greeting version
-                 * (no method reply at all); verified live (T20). The
-                 * version check happens after the full greeting parse,
-                 * so EOF before that logs EOF instead (T21). */
-                session->method_reply_pending = 0;
-                (void)snprintf(session->error_text,
-                               sizeof session->error_text,
-                               "not support version");
-                session->phase = SOCKS5_PHASE_METHOD_FAILED;
-                *consumed = input_position;
-                return YGG_SOCKS5_METHOD_REJECTED;
-            }
             expected = 2u + session->buffer[1];
             if (expected > sizeof session->buffer)
                 return YGG_SOCKS5_ERR_STATE;
@@ -131,6 +118,20 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
                     *consumed = input_position;
                     return YGG_SOCKS5_NEED_MORE;
                 }
+            }
+            /* things-go checks the greeting version only after
+             * ParseMethodRequest has read the full greeting (VER,
+             * NMETHODS, then ReadAtLeast of the methods); an EOF
+             * before that surfaces as EOF/unexpected EOF instead
+             * (YS-01). */
+            if (session->buffer[0] != 5u) {
+                session->method_reply_pending = 0;
+                (void)snprintf(session->error_text,
+                               sizeof session->error_text,
+                               "not support version");
+                session->phase = SOCKS5_PHASE_METHOD_FAILED;
+                *consumed = input_position;
+                return YGG_SOCKS5_METHOD_REJECTED;
             }
             for (i = 2; i < expected; i++) {
                 if (session->buffer[i] == YGG_SOCKS5_METHOD_NO_AUTH) {
@@ -144,7 +145,9 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
                 : YGG_SOCKS5_METHOD_NONE_ACCEPTABLE;
             session->method_reply_pending = 1;
             session->buffered = 0;
-            session->target = 4;
+            /* statute.ParseRequest reads 2 bytes (version+command)
+             * first and checks the version before RSV+ATYP (YS-02). */
+            session->target = 2;
             if (!accepts_no_auth) {
                 session->phase = SOCKS5_PHASE_METHOD_FAILED;
                 *consumed = input_position;
@@ -161,7 +164,7 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
             size_t address_length;
             size_t port_offset;
 
-            if (session->buffered == 4u) {
+            if (session->buffered == 2u) {
                 if (session->buffer[0] != 5u) {
                     /* things-go ParseRequest fails on a bad version and
                      * the server closes silently (no reply). */
@@ -175,6 +178,9 @@ ygg_socks5_result ygg_socks5_feed(ygg_socks5_session *session,
                     *consumed = input_position;
                     return YGG_SOCKS5_METHOD_REJECTED;
                 }
+                session->target = 4;
+            }
+            if (session->buffered == 4u) {
                 /* RSV (buffer[2]) is read but never validated by
                  * things-go; accept any value. */
                 address_type = session->buffer[3];
@@ -295,11 +301,9 @@ int ygg_socks5_session_eof_text(const ygg_socks5_session *session,
     /* statute.ParseRequest: io.ReadFull(2) version+command (version
      * checked right after), io.ReadFull(2) RSV+ATYP, then the address
      * read(s). Buffered counts mirror ReadFull byte counts. */
-    if (session->buffered >= 2u && session->buffer[0] != 5u) {
-        (void)snprintf(output, capacity,
-                       "%sunrecognized SOCKS version[%u]", request_prefix,
-                       (unsigned)session->buffer[0]);
-    } else if (session->buffered == 0u) {
+    /* A bad version never reaches this stage: feed rejects it as
+     * soon as the second byte is buffered (YS-02). */
+    if (session->buffered == 0u) {
         (void)snprintf(output, capacity,
                        "%sfailed to get request version and command, EOF",
                        request_prefix);

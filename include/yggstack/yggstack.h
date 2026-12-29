@@ -57,28 +57,32 @@ yggstack_result yggstack_set_socks6(yggstack *stack,
  * connection to host_ipv4_host_order:host_port. local-tcp listens on
  * listen_ipv4_host_order:listen_port (0 = ephemeral) and relays each accepted
  * connection to ygg_target:ygg_target_port. */
-yggstack_result yggstack_add_remote_tcp(yggstack *stack, uint16_t ygg_port,
+yggstack_result yggstack_add_remote_tcp(yggstack *stack, int ygg_port,
+                                        int host_is_ipv6,
                                         uint32_t host_ipv4_host_order,
-                                        uint16_t host_port);
+                                        const uint8_t host_ipv6[16],
+                                        int host_port);
 yggstack_result yggstack_add_local_tcp(yggstack *stack,
                                        uint32_t listen_ipv4_host_order,
-                                       uint16_t listen_port,
+                                       int listen_port,
                                        const uint8_t ygg_target[16],
-                                       uint16_t ygg_target_port);
+                                       int ygg_target_port);
 size_t yggstack_local_tcp_count(const yggstack *stack);
 uint16_t yggstack_local_tcp_port(const yggstack *stack, size_t index);
 
 /* Optional, before start: YggStack-style UDP forwards (same shapes as the
  * TCP ones: remote-udp exposes ygg_port and relays to a host target;
  * local-udp listens on the host and relays to a Yggdrasil UDP target). */
-yggstack_result yggstack_add_remote_udp(yggstack *stack, uint16_t ygg_port,
+yggstack_result yggstack_add_remote_udp(yggstack *stack, int ygg_port,
+                                        int host_is_ipv6,
                                         uint32_t host_ipv4_host_order,
-                                        uint16_t host_port);
+                                        const uint8_t host_ipv6[16],
+                                        int host_port);
 yggstack_result yggstack_add_local_udp(yggstack *stack,
                                        uint32_t listen_ipv4_host_order,
-                                       uint16_t listen_port,
+                                       int listen_port,
                                        const uint8_t ygg_target[16],
-                                       uint16_t ygg_target_port);
+                                       int ygg_target_port);
 size_t yggstack_local_udp_count(const yggstack *stack);
 uint16_t yggstack_local_udp_port(const yggstack *stack, size_t index);
 
@@ -95,6 +99,7 @@ yggstack_result yggstack_start(yggstack *stack, yggstack_error *error);
 yggstack_result yggstack_start_node(yggstack *stack, yggstack_error *error);
 yggstack_result yggstack_start_multicast(yggstack *stack,
                                          yggstack_error *error);
+yggstack_result yggstack_stop_multicast(yggstack *stack);
 /* Bind the configured SOCKS5 listener; os_error_out receives the host
  * errno on failure (may be NULL). */
 yggstack_result yggstack_start_socks(yggstack *stack, int *os_error_out);

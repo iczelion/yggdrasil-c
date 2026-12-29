@@ -318,7 +318,7 @@ $(YGG_SOCKS5_SERVER_TEST): tests/test_socks5_server.c src/ygg/addr.c src/ygg/ip6
                                src/ygg/keystore.c src/ygg/netif.c \
                                src/yggstack/tcp_wire.c src/yggstack/tcp_stack.c \
                                src/yggstack/socks5.c src/yggstack/event_loop.c \
-                               src/yggstack/socks5_server.c src/yggstack/dns.c \
+                               src/yggstack/socks5_server.c src/yggstack/dns.c src/yggstack/mapping.c \
                                include/yggstack/socks5_server.h \
                                include/yggstack/socks5.h \
                                include/yggstack/dns.h \
@@ -334,6 +334,7 @@ $(YGG_SOCKS5_SERVER_TEST): tests/test_socks5_server.c src/ygg/addr.c src/ygg/ip6
 	    src/ygg/addr.c src/ygg/ip6.c src/ygg/keystore.c src/ygg/netif.c \
 	    src/yggstack/tcp_wire.c src/yggstack/tcp_stack.c src/yggstack/socks5.c \
 	    src/yggstack/event_loop.c src/yggstack/socks5_server.c src/yggstack/dns.c \
+	    src/yggstack/mapping.c \
 	    ironwood/libironwood.a $(LIBS)
 $(YGG_PEER_HANDSHAKE_TEST): tests/test_peer_handshake.c src/ygg/blake2b.c \
                             src/ygg/peer_handshake.c src/ygg/linkproto.c \

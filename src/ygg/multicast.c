@@ -8,6 +8,7 @@
  * accepted connection). */
 #include "yggdrasil/multicast.h"
 #include "yggdrasil/node.h"
+#include "yggdrasil/addr.h"
 #include "yggdrasil/blake2b.h"
 #include "yggdrasil/tls13.h"
 #include "ironwood/iw_conn.h"
@@ -612,8 +613,18 @@ static void mc_format_addr6(const uint8_t addr[16], uint32_t scope,
     (void)snprintf(out, cap, "[%s]", host);
 }
 
-static void mc_stop_listener(mc_iface_state *state)
+static void mc_stop_listener(mc_iface_state *state, int announce)
 {
+    if (state->listener != NULL && state->owner != NULL) {
+        char ip[46];
+        ygg_addr_format(state->bound_addr, ip);
+        ygg_node_logf(state->owner->node, YGG_NODE_LOG_INFO,
+                      "TLS listener stopped on [%s]:%u", ip,
+                      (unsigned)state->listener_port);
+        if (announce)
+            ygg_node_logf(state->owner->node, YGG_NODE_LOG_DEBUG,
+                          "No longer multicasting on %s", state->name);
+    }
     if (state->accept_thread != NULL) {
         state->accept_stop = 1;
         if (state->listener != NULL)
@@ -678,6 +689,9 @@ static void mc_ensure_listener(ygg_multicast *m, mc_iface_state *state)
         return;
     if (iw_tcp_listen6(state->link_local, state->ifindex, state->config_port,
                        &state->listener) != 0) {
+        ygg_node_logf(m->node, YGG_NODE_LOG_WARN,
+                      "Not multicasting on %s due to error: %s",
+                      state->name, strerror(errno));
         return;
     }
     memcpy(state->bound_addr, state->link_local, 16);
@@ -688,6 +702,16 @@ static void mc_ensure_listener(ygg_multicast *m, mc_iface_state *state)
         iw_tcp_listener_close(state->listener);
         state->listener = NULL;
         state->listener_port = 0;
+        return;
+    }
+    {
+        char ip[46];
+        ygg_addr_format(state->bound_addr, ip);
+        ygg_node_logf(m->node, YGG_NODE_LOG_INFO,
+                      "TLS listener started on [%s]:%u", ip,
+                      (unsigned)state->listener_port);
+        ygg_node_logf(m->node, YGG_NODE_LOG_DEBUG,
+                      "Started multicasting on %s", state->name);
     }
 }
 
@@ -769,7 +793,7 @@ static void mc_rescan(ygg_multicast *m)
          * created by mc_ensure_listener later in this announce tick). */
         if (state->listener != NULL &&
             memcmp(state->bound_addr, probes[i].link_local, 16) != 0) {
-            mc_stop_listener(state);
+            mc_stop_listener(state, 1);
             state->interval_ms = 0;
             state->last_send_ms = 0;
         }
@@ -793,7 +817,7 @@ static void mc_rescan(ygg_multicast *m)
     /* stop listeners for interfaces that disappeared */
     for (i = 0; i < m->iface_count; i++) {
         if (m->ifaces[i].active && !seen[i]) {
-            mc_stop_listener(&m->ifaces[i]);
+            mc_stop_listener(&m->ifaces[i], 1);
             m->ifaces[i].active = 0;
         }
     }
@@ -1011,6 +1035,7 @@ ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,
         dst->password_length = password_length;
         m->config_count++;
     }
+    ygg_node_logf(node, YGG_NODE_LOG_DEBUG, "Starting multicast module");
     if (mc_udp_open(&m->udp) != 0) {
         if (error != NULL) {
             (void)snprintf(error->field, sizeof error->field, "%s",
@@ -1018,6 +1043,7 @@ ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,
             (void)snprintf(error->message, sizeof error->message, "%s",
                            "could not open [ff02::114]:9001 UDP socket");
         }
+        ygg_node_logf(node, YGG_NODE_LOG_DEBUG, "Started multicast module");
         ygg_multicast_destroy(m);
         return YGG_NODE_ERR_RUNTIME;
     }
@@ -1026,9 +1052,11 @@ ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,
     m->recv_thread = iw_thread_create(mc_recv_worker, m);
     if (m->announce_thread == NULL || m->recv_thread == NULL) {
         m->running = 0;
+        ygg_node_logf(node, YGG_NODE_LOG_DEBUG, "Started multicast module");
         ygg_multicast_destroy(m);
         return YGG_NODE_ERR_RUNTIME;
     }
+    ygg_node_logf(node, YGG_NODE_LOG_DEBUG, "Started multicast module");
     g_mc_active = m;
     *out = m;
     return YGG_NODE_OK;
@@ -1037,9 +1065,14 @@ ygg_node_result ygg_multicast_start(ygg_node *node, const ygg_config *config,
 void ygg_multicast_stop(ygg_multicast *m)
 {
     size_t i;
+    int was_running;
     if (m == NULL)
         return;
+    was_running = m->running;
     m->running = 0;
+    if (was_running)
+        ygg_node_logf(m->node, YGG_NODE_LOG_INFO,
+                      "Stopping multicast module");
     if (m->announce_thread != NULL) {
         (void)iw_thread_join(m->announce_thread);
         m->announce_thread = NULL;
@@ -1049,13 +1082,16 @@ void ygg_multicast_stop(ygg_multicast *m)
         m->recv_thread = NULL;
     }
     for (i = 0; i < m->iface_count; i++)
-        mc_stop_listener(&m->ifaces[i]);
+        mc_stop_listener(&m->ifaces[i], 0);
     if (m->udp != MC_BAD_SOCK) {
         mc_udp_close(m->udp);
         m->udp = MC_BAD_SOCK;
     }
     if (g_mc_active == m)
         g_mc_active = NULL;
+    if (was_running)
+        ygg_node_logf(m->node, YGG_NODE_LOG_DEBUG,
+                      "Stopped multicast module");
 }
 
 void ygg_multicast_destroy(ygg_multicast *m)

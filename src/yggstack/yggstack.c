@@ -233,9 +233,11 @@ yggstack_result yggstack_set_socks6(yggstack *stack,
     return YGGSTACK_OK;
 }
 
-yggstack_result yggstack_add_remote_tcp(yggstack *stack, uint16_t ygg_port,
+yggstack_result yggstack_add_remote_tcp(yggstack *stack, int ygg_port,
+                                        int host_is_ipv6,
                                         uint32_t host_ipv4_host_order,
-                                        uint16_t host_port)
+                                        const uint8_t host_ipv6[16],
+                                        int host_port)
 {
     ygg_tcp_forward_spec spec;
     if (stack == NULL || stack->started || ygg_port == 0)
@@ -243,6 +245,11 @@ yggstack_result yggstack_add_remote_tcp(yggstack *stack, uint16_t ygg_port,
     memset(&spec, 0, sizeof spec);
     spec.remote = 1;
     spec.host_ipv4_host_order = host_ipv4_host_order;
+    if (host_is_ipv6) {
+        spec.host_is_ipv6 = 1;
+        if (host_ipv6 != NULL)
+            memcpy(spec.host_ipv6, host_ipv6, 16);
+    }
     spec.host_port = host_port;
     spec.ygg_port = ygg_port;
     return ygg_tcp_forward_add(stack->forwards, &spec) ?
@@ -251,9 +258,9 @@ yggstack_result yggstack_add_remote_tcp(yggstack *stack, uint16_t ygg_port,
 
 yggstack_result yggstack_add_local_tcp(yggstack *stack,
                                        uint32_t listen_ipv4_host_order,
-                                       uint16_t listen_port,
+                                       int listen_port,
                                        const uint8_t ygg_target[16],
-                                       uint16_t ygg_target_port)
+                                       int ygg_target_port)
 {
     ygg_tcp_forward_spec spec;
     if (stack == NULL || stack->started || ygg_target == NULL ||
@@ -269,9 +276,11 @@ yggstack_result yggstack_add_local_tcp(yggstack *stack,
            YGGSTACK_OK : YGGSTACK_ERR_LIMIT;
 }
 
-yggstack_result yggstack_add_remote_udp(yggstack *stack, uint16_t ygg_port,
+yggstack_result yggstack_add_remote_udp(yggstack *stack, int ygg_port,
+                                        int host_is_ipv6,
                                         uint32_t host_ipv4_host_order,
-                                        uint16_t host_port)
+                                        const uint8_t host_ipv6[16],
+                                        int host_port)
 {
     ygg_udp_forward_spec spec;
     if (stack == NULL || stack->started || ygg_port == 0)
@@ -279,6 +288,11 @@ yggstack_result yggstack_add_remote_udp(yggstack *stack, uint16_t ygg_port,
     memset(&spec, 0, sizeof spec);
     spec.remote = 1;
     spec.host_ipv4_host_order = host_ipv4_host_order;
+    if (host_is_ipv6) {
+        spec.host_is_ipv6 = 1;
+        if (host_ipv6 != NULL)
+            memcpy(spec.host_ipv6, host_ipv6, 16);
+    }
     spec.host_port = host_port;
     spec.ygg_port = ygg_port;
     return ygg_udp_forward_add(stack->udp_forwards, &spec) ?
@@ -287,9 +301,9 @@ yggstack_result yggstack_add_remote_udp(yggstack *stack, uint16_t ygg_port,
 
 yggstack_result yggstack_add_local_udp(yggstack *stack,
                                        uint32_t listen_ipv4_host_order,
-                                       uint16_t listen_port,
+                                       int listen_port,
                                        const uint8_t ygg_target[16],
-                                       uint16_t ygg_target_port)
+                                       int ygg_target_port)
 {
     ygg_udp_forward_spec spec;
     if (stack == NULL || stack->started || ygg_target == NULL ||
@@ -360,6 +374,14 @@ yggstack_result yggstack_start_node(yggstack *stack, yggstack_error *error)
         return YGGSTACK_ERR_RUNTIME;
     }
     stack->node_started = 1;
+    return YGGSTACK_OK;
+}
+
+yggstack_result yggstack_stop_multicast(yggstack *stack)
+{
+    if (stack == NULL)
+        return YGGSTACK_ERR_ARGUMENT;
+    ygg_multicast_stop(stack->multicast);
     return YGGSTACK_OK;
 }
 

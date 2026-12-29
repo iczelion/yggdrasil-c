@@ -23,14 +23,17 @@ typedef void (*ygg_udp_forward_log_fn)(void *context, int level,
 void ygg_udp_forward_set_logger(ygg_udp_forward_mgr *mgr,
                                 ygg_udp_forward_log_fn fn, void *context);
 
+/* Ports keep Go's int fidelity (YS-25); see tcp_forward.h. */
 typedef struct ygg_udp_forward_spec {
     int remote;                      /* 1 = remote-udp, 0 = local-udp */
     uint32_t listen_ipv4_host_order; /* local-udp: host listener address */
-    uint16_t listen_port;            /* local-udp: host listener port (0 = ephemeral) */
-    uint32_t host_ipv4_host_order;   /* remote-udp: host target address */
-    uint16_t host_port;              /* remote-udp: host target port */
+    int listen_port;                 /* local-udp: host listener port (0 = ephemeral) */
+    uint32_t host_ipv4_host_order;   /* remote-udp: IPv4 host target address */
+    uint8_t host_is_ipv6;            /* remote-udp: host target is IPv6 */
+    uint8_t host_ipv6[16];           /* remote-udp: IPv6 host target address */
+    int host_port;                   /* remote-udp: host target port */
     uint8_t ygg_target[16];          /* local-udp: Yggdrasil target address */
-    uint16_t ygg_port;               /* remote-udp: listen port / local-udp: target port */
+    int ygg_port;                    /* remote-udp: listen port / local-udp: target port */
 } ygg_udp_forward_spec;
 
 #define YGG_UDP_FORWARD_MAX 64u

@@ -231,8 +231,11 @@ static void test_rejections_and_reply_builder(void)
     if (session != NULL) {
         result = ygg_socks5_feed(session, bad_version, sizeof bad_version,
                                  &consumed);
-        CHECK(result == YGG_SOCKS5_METHOD_REJECTED && consumed == 2,
-              "unsupported SOCKS version rejected at header");
+        /* YS-01: things-go validates VER only after the whole greeting
+         * (VER + NMETHODS + methods) has been read. */
+        CHECK(result == YGG_SOCKS5_METHOD_REJECTED &&
+                  consumed == sizeof bad_version,
+              "unsupported SOCKS version rejected after full greeting");
         CHECK(!ygg_socks5_take_method_reply(session, method_reply),
               "bad version gets no method reply (things-go closes)");
         ygg_socks5_session_destroy(session);
@@ -371,6 +374,8 @@ static void test_error_and_eof_texts(void)
     static const uint8_t v_only[] = {5};
     static const uint8_t v_nmethods[] = {5, 2};
     static const uint8_t v_partial_methods[] = {5, 2, 7};
+    static const uint8_t v_bad_hdr[] = {4, 1};
+    static const uint8_t v_bad_partial[] = {4, 2, 7};
     static const uint8_t bad_greeting[] = {4, 1, 0};
     static const uint8_t r_one[] = {5};
     static const uint8_t r_badver_eof[] = {4, 1};
@@ -394,6 +399,14 @@ static void test_error_and_eof_texts(void)
                     "greeting no methods EOF");
     check_eof_after(v_partial_methods, sizeof v_partial_methods, 0,
                     "unexpected EOF", "greeting partial methods");
+    /* YS-01: a bad greeting version is not detected until the full
+     * greeting arrives, so EOF staging mirrors the good-version
+     * cases byte for byte. */
+    check_eof_after(v_bad_hdr, sizeof v_bad_hdr, 0, "EOF",
+                    "bad-version greeting header only EOF");
+    check_eof_after(v_bad_partial, sizeof v_bad_partial, 0,
+                    "unexpected EOF",
+                    "bad-version greeting partial methods");
     check_eof_after(NULL, 0, 1,
                     "failed to read destination address, failed to get "
                     "request version and command, EOF",
@@ -402,10 +415,8 @@ static void test_error_and_eof_texts(void)
                     "failed to read destination address, failed to get "
                     "request version and command, unexpected EOF",
                     "request 1 byte");
-    check_eof_after(r_badver_eof, sizeof r_badver_eof, 1,
-                    "failed to read destination address, unrecognized "
-                    "SOCKS version[4]",
-                    "request bad version at 2 bytes");
+    /* Bad request version at 2 bytes rejects immediately (YS-02);
+     * covered as a terminal case below, not via EOF staging. */
     check_eof_after(r_hdr1, sizeof r_hdr1, 1,
                     "failed to read destination address, failed to get "
                     "request RSV and address type, EOF",
@@ -463,6 +474,22 @@ static void test_error_and_eof_texts(void)
                  "failed to read destination address, unrecognized "
                  "SOCKS version[4]") == 0,
           "bad request version text");
+    ygg_socks5_session_destroy(session);
+
+    /* YS-02: the version is checked as soon as the first 2 request
+     * bytes arrive; {4,1} alone already rejects (no NEED_MORE). */
+    session = begin_noauth();
+    CHECK(session != NULL, "error-text badver2 session");
+    if (session == NULL)
+        return;
+    CHECK(ygg_socks5_feed(session, r_badver_eof, sizeof r_badver_eof,
+                          &consumed) == YGG_SOCKS5_METHOD_REJECTED &&
+              consumed == 2,
+          "bad request version rejected at 2 bytes");
+    CHECK(strcmp(ygg_socks5_session_error_text(session),
+                 "failed to read destination address, unrecognized "
+                 "SOCKS version[4]") == 0,
+          "bad request version at 2 bytes text");
     ygg_socks5_session_destroy(session);
 
     session = begin_noauth();
