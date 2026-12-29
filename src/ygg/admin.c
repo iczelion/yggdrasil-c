@@ -323,6 +323,28 @@ static const char *arg_string(const ygg_json_val *args, const char *name,
     return out;
 }
 
+/* Heap variant for unbounded-length arguments (peer URIs): fixed
+ * scratch buffers turned over-long values into "" here, surfacing as
+ * bogus downstream parse errors. Decoded length is never greater
+ * than the raw span length. Caller frees. */
+static char *arg_string_dyn(const ygg_json_val *args, const char *name)
+{
+    ygg_json_val v;
+    char *out;
+    if (args == NULL || !ygg_json_object_find(args, name, &v))
+        return NULL;
+    if (v.type != YGG_JSON_STRING)
+        return NULL;
+    out = (char *)malloc(v.length + 1);
+    if (out == NULL)
+        return NULL;
+    if (!ygg_json_string_decode(&v, out, v.length + 1)) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
 /* Go encoding/json kind names for UnmarshalTypeError texts. */
 static const char *json_kind_name(int type)
 {
@@ -745,7 +767,8 @@ static int cmd_get_sessions(ygg_admin_server *srv, const ygg_json_val *args,
 static int cmd_add_peer(ygg_admin_server *srv, const ygg_json_val *args,
                         ygg_json_writer *res, char *err, size_t errcap)
 {
-    char uri[512], sintf[64];
+    char sintf[64];
+    char *uri;
     ygg_node_error nerr;
     {
         static const char *const names[] = {"uri", "interface"};
@@ -754,15 +777,16 @@ static int cmd_add_peer(ygg_admin_server *srv, const ygg_json_val *args,
         if (args_check_typed(args, names, fields, 2, err, errcap) != 0)
             return -1;
     }
-    if (arg_string(args, "uri", uri, sizeof uri) == NULL)
-        uri[0] = '\0';
+    uri = arg_string_dyn(args, "uri");
     memset(&nerr, 0, sizeof nerr);
-    if (ygg_node_add_peer(srv->node, uri,
+    if (ygg_node_add_peer(srv->node, uri != NULL ? uri : "",
                           arg_string(args, "interface", sintf, sizeof sintf),
                           &nerr) != YGG_NODE_OK) {
         snprintf(err, errcap, "%s", nerr.message);
+        free(uri);
         return -1;
     }
+    free(uri);
     ygg_json_obj_begin(res);
     ygg_json_obj_end(res);
     return 0;
@@ -771,7 +795,8 @@ static int cmd_add_peer(ygg_admin_server *srv, const ygg_json_val *args,
 static int cmd_remove_peer(ygg_admin_server *srv, const ygg_json_val *args,
                            ygg_json_writer *res, char *err, size_t errcap)
 {
-    char uri[512], sintf[64];
+    char sintf[64];
+    char *uri;
     ygg_node_error nerr;
     {
         static const char *const names[] = {"uri", "interface"};
@@ -780,15 +805,16 @@ static int cmd_remove_peer(ygg_admin_server *srv, const ygg_json_val *args,
         if (args_check_typed(args, names, fields, 2, err, errcap) != 0)
             return -1;
     }
-    if (arg_string(args, "uri", uri, sizeof uri) == NULL)
-        uri[0] = '\0';
+    uri = arg_string_dyn(args, "uri");
     memset(&nerr, 0, sizeof nerr);
-    if (ygg_node_remove_peer(srv->node, uri,
+    if (ygg_node_remove_peer(srv->node, uri != NULL ? uri : "",
                              arg_string(args, "interface", sintf, sizeof sintf),
                              &nerr) != YGG_NODE_OK) {
         snprintf(err, errcap, "%s", nerr.message);
+        free(uri);
         return -1;
     }
+    free(uri);
     ygg_json_obj_begin(res);
     ygg_json_obj_end(res);
     return 0;

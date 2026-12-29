@@ -1333,9 +1333,14 @@ int ygg_config_init_defaults(ygg_config *config, ygg_config_error *error)
     config->admin_listen = duplicate_text("unix:///var/run/yggdrasil.sock");
     config->if_name = duplicate_text("tun0");
     multicast_count = 1;
-#else
+#elif defined(__linux__)
     config->admin_listen = duplicate_text("unix:///var/run/yggdrasil.sock");
     config->if_name = duplicate_text("auto");
+    multicast_count = 1;
+#else
+    /* Go defaults_other.go (platforms without a dedicated file). */
+    config->admin_listen = duplicate_text("tcp://localhost:9001");
+    config->if_name = duplicate_text("none");
     multicast_count = 1;
 #endif
     config->private_key_path = duplicate_text("");

@@ -4,6 +4,7 @@
 #include "yggdrasil/linkproto.h"
 #include "yggdrasil/tls13.h"
 #include "ironwood/iw_crypto.h"
+#include "ironwood/iw_platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -215,11 +216,16 @@ static int ph_conn_addrs(iw_conn *c, int transport, char *lout, size_t lcap,
     return ph_fmt_addr(lv6, la, ls, lp, lout, lcap) &&
            ph_fmt_addr(rv6, ra, rs, rp, rout, rcap);
 }
-static int ph_write_all(iw_conn *c, const uint8_t *p, size_t len, int *eno_out)
+static int ph_write_all(iw_conn *c, const uint8_t *p, size_t len,
+                        int *eno_out, uint64_t deadline_ms)
 {
     size_t off = 0;
     while (off < len) {
         int n;
+        if (iw_now_ms() >= deadline_ms) {
+            if (eno_out) *eno_out = EAGAIN;
+            return 0;
+        }
         errno = 0;
         n = c->ops->write(c, p + off, len - off);
         if (n <= 0 || (size_t)n > len - off) {
@@ -231,12 +237,19 @@ static int ph_write_all(iw_conn *c, const uint8_t *p, size_t len, int *eno_out)
     return 1;
 }
 static int ph_read_all(iw_conn *c, uint8_t *p, size_t len, size_t *done_out,
-                       int *last_ret, int *eno_out)
+                       int *last_ret, int *eno_out, uint64_t deadline_ms)
 {
     size_t off = 0;
     *done_out = 0; *last_ret = 0; *eno_out = 0;
     while (off < len) {
         int n;
+        uint64_t now_ms = iw_now_ms();
+        if (now_ms >= deadline_ms) {
+            *done_out = off; *last_ret = -1; *eno_out = EAGAIN;
+            return 0;
+        }
+        if (c->ops->set_recv_timeout)
+            c->ops->set_recv_timeout(c, deadline_ms - now_ms);
         errno = 0;
         n = c->ops->read(c, p + off, len - off);
         if (n <= 0) {
@@ -338,6 +351,7 @@ int ygg_peer_handshake_ex(iw_conn *connection, const uint8_t local_private_key[6
     uint8_t outgoing[127], header[HDR], *incoming = NULL;
     size_t out_len = 0, body, in_len, i; int result, kind = PHK_NONE;
     size_t done = 0; int last_ret = 0, eno = 0;
+    uint64_t deadline_ms;
     char addrL[96] = "", addrR[96] = "";
     int have_addrs = 0;
     if (err_text != NULL && err_text_cap != 0) err_text[0] = '\0';
@@ -359,17 +373,21 @@ int ygg_peer_handshake_ex(iw_conn *connection, const uint8_t local_private_key[6
      * fails with ENOTCONN, but Go's OpError still carries both ends. */
     have_addrs = ph_conn_addrs(connection, transport, addrL, sizeof addrL,
                                addrR, sizeof addrR);
+    /* Go handler: conn.SetDeadline(now + 6s) covers both directions;
+     * enforce the same absolute deadline (per-read budget on reads,
+     * checked between write chunks). */
+    deadline_ms = iw_now_ms() + YGG_PEER_HANDSHAKE_TIMEOUT_MS;
     if (connection->ops->set_recv_timeout)
         connection->ops->set_recv_timeout(connection,
                                             YGG_PEER_HANDSHAKE_TIMEOUT_MS);
-    if (!ph_write_all(connection, outgoing, out_len, &eno)) {
+    if (!ph_write_all(connection, outgoing, out_len, &eno, deadline_ms)) {
         result = YGG_PEER_HANDSHAKE_ERR_IO;
         ph_write_fail_text(transport, eno, addrL, addrR, have_addrs,
                            err_text, err_text_cap);
         goto done;
     }
     if (!ph_read_all(connection, header, sizeof header, &done, &last_ret,
-                     &eno)) {
+                     &eno, deadline_ms)) {
         result = YGG_PEER_HANDSHAKE_ERR_IO;
         ph_read_fail_text(connection, transport, done, last_ret, eno,
                           addrL, addrR, have_addrs, err_text, err_text_cap);
@@ -392,7 +410,7 @@ int ygg_peer_handshake_ex(iw_conn *connection, const uint8_t local_private_key[6
     if (!incoming) { result = YGG_PEER_HANDSHAKE_ERR_NOMEM; goto done; }
     memcpy(incoming, header, HDR);
     if (!ph_read_all(connection, incoming + HDR, body, &done, &last_ret,
-                     &eno)) {
+                     &eno, deadline_ms)) {
         result = YGG_PEER_HANDSHAKE_ERR_IO;
         ph_read_fail_text(connection, transport, done, last_ret, eno,
                           addrL, addrR, have_addrs, err_text, err_text_cap);

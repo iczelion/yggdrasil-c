@@ -8,14 +8,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Default config file / admin endpoint fallbacks.
- * Windows, Darwin, FreeBSD, OpenBSD and other platforms use the
- * Go source GetDefaults() values (src/config/defaults_*.go).
- * Linux keeps the official-packaging ldflags set
- * (contrib/deb/generate.sh: /etc/yggdrasil/yggdrasil.conf,
- * unix:///var/run/yggdrasil/yggdrasil.sock), matching distro
- * yggdrasilctl builds; plain-source Go Linux builds use
- * /etc/yggdrasil.conf and unix:///var/run/yggdrasil.sock. */
+/* Default config file / admin endpoint fallbacks: the Go source
+ * GetDefaults() values (src/config/defaults_*.go) on every platform,
+ * matching plain-source Go builds and this daemon's own defaults. */
 #ifdef _WIN32
 #define CTL_DEFAULT_CONFIG_FILE "C:\\Program Files\\Yggdrasil\\yggdrasil.conf"
 #define CTL_DEFAULT_ADMIN_LISTEN "tcp://localhost:9001"
@@ -29,8 +24,8 @@
 #define CTL_DEFAULT_CONFIG_FILE "/etc/yggdrasil.conf"
 #define CTL_DEFAULT_ADMIN_LISTEN "unix:///var/run/yggdrasil.sock"
 #elif defined(__linux__)
-#define CTL_DEFAULT_CONFIG_FILE "/etc/yggdrasil/yggdrasil.conf"
-#define CTL_DEFAULT_ADMIN_LISTEN "unix:///var/run/yggdrasil/yggdrasil.sock"
+#define CTL_DEFAULT_CONFIG_FILE "/etc/yggdrasil.conf"
+#define CTL_DEFAULT_ADMIN_LISTEN "unix:///var/run/yggdrasil.sock"
 #else
 #define CTL_DEFAULT_CONFIG_FILE "/etc/yggdrasil.conf"
 #define CTL_DEFAULT_ADMIN_LISTEN "tcp://localhost:9001"

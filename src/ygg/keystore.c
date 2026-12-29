@@ -92,10 +92,9 @@ ygg_keystore_result ygg_keystore_add(ygg_keystore *store,
             iw_mutex_unlock(store->lock);
             return YGG_KEYSTORE_EXISTS;
         }
-        if (memcmp(store->entries[i].address, address, YGG_ADDR_SIZE) == 0) {
-            iw_mutex_unlock(store->lock);
-            return YGG_KEYSTORE_ERR_ADDR_COLLISION;
-        }
+        /* Address collides with a different key: Go addrToInfo is
+         * last-write-wins (update() overwrites the mapping), so append
+         * the new entry and let lookups return the most recent match. */
     }
     if (store->count == store->capacity) {
         size_t next = store->capacity == 0 ? 8 : store->capacity * 2;
@@ -148,6 +147,7 @@ ygg_keystore_result ygg_keystore_lookup(ygg_keystore *store,
                                         uint8_t key_out[32])
 {
     size_t i;
+    int found;
 
     if (store == NULL || destination == NULL || key_out == NULL)
         return YGG_KEYSTORE_ERR_ARGUMENT;
@@ -155,17 +155,17 @@ ygg_keystore_result ygg_keystore_lookup(ygg_keystore *store,
         return YGG_KEYSTORE_ERR_NOT_FOUND;
     iw_mutex_lock(store->lock);
     keystore_sweep(store, iw_now_ms());
+    found = 0;
     for (i = 0; i < store->count; i++) {
         ygg_keystore_entry *entry = &store->entries[i];
         if (memcmp(entry->address, destination, YGG_ADDR_SIZE) == 0) {
             memcpy(key_out, entry->key, 32);
             entry->last_used_ms = iw_now_ms();
-            iw_mutex_unlock(store->lock);
-            return YGG_KEYSTORE_OK;
+            found = 1; /* Go addrToInfo: last update wins */
         }
     }
     iw_mutex_unlock(store->lock);
-    return YGG_KEYSTORE_ERR_NOT_FOUND;
+    return found ? YGG_KEYSTORE_OK : YGG_KEYSTORE_ERR_NOT_FOUND;
 }
 
 ygg_keystore_result ygg_keystore_lookup_subnet(ygg_keystore *store,

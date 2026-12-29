@@ -268,13 +268,25 @@ static void node_log(ygg_node *node, int level, int deferred,
                      const char *fmt, ...)
 {
     char buf[640];
+    char *dyn = NULL;
     va_list ap;
+    int need;
     if (node == NULL || node->log_fn == NULL)
         return;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
+    need = vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    node->log_fn(node->log_context, level, deferred, buf);
+    if (need >= (int)sizeof buf) {
+        dyn = (char *)malloc((size_t)need + 1u);
+        if (dyn != NULL) {
+            va_start(ap, fmt);
+            vsnprintf(dyn, (size_t)need + 1u, fmt, ap);
+            va_end(ap);
+        }
+    }
+    node->log_fn(node->log_context, level, deferred,
+                 dyn != NULL ? dyn : buf);
+    free(dyn);
 }
 
 /* Go ironwood types.Error names (stringer output). */
@@ -484,12 +496,25 @@ static void node_log_disconnected(link_record *rec, int session_result)
 void ygg_node_logf(ygg_node *node, int level, const char *fmt, ...)
 {
     char buf[640];
+    char *dyn = NULL;
     va_list ap;
+    int need;
     if (node == NULL || fmt == NULL)
         return;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
+    need = vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    if (need >= (int)sizeof buf) {
+        dyn = (char *)malloc((size_t)need + 1u);
+        if (dyn != NULL) {
+            va_start(ap, fmt);
+            vsnprintf(dyn, (size_t)need + 1u, fmt, ap);
+            va_end(ap);
+            node_log(node, level, 0, "%s", dyn);
+            free(dyn);
+            return;
+        }
+    }
     node_log(node, level, 0, "%s", buf);
 }
 
@@ -1011,8 +1036,19 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
         if (ygg_sintf_source(sintf, endpoint->family == 6 ? 6 : 4, dst16,
                              dst_ll, src16, &src_family, &src_scope, err,
                              errcap) != 0) {
-            endpoint_socket_close(fd);
-            return -1;
+            /* Go dialerFor: a link-local destination with a zone still
+             * dials (device-bound only, no source bind) when no suitable
+             * source exists. scope_id carries the URL zone. */
+            if (!dst_ll || endpoint->scope_id == 0) {
+                endpoint_socket_close(fd);
+                return -1;
+            }
+            if (endpoint_bind_to_device(fd, sintf, endpoint->family, err,
+                                        errcap) != 0) {
+                endpoint_socket_close(fd);
+                return -1;
+            }
+            goto sintf_done;
         }
         if (endpoint_bind_to_device(fd, sintf, endpoint->family, err,
                                     errcap) != 0) {
@@ -1059,6 +1095,7 @@ static int endpoint_connect_bound(const peer_endpoint *endpoint,
                      src16[12], src16[13], src16[14], src16[15]);
         }
     }
+sintf_done:
     if (endpoint_socket_nonblock(fd, 1) != 0) {
         endpoint_socket_close(fd);
         return -1;
@@ -1548,6 +1585,58 @@ static uri_parse_result uri_parse_hostport(const char *text, size_t len,
 
 static int uri_decode_component(const char *input, size_t input_length,
                                 char *output, size_t output_capacity);
+
+/* 1 if any '%' is not followed by two hex digits. Go's url.Query()
+ * silently drops such pairs; used to tell a bad-escape decode failure
+ * apart from a buffer-length decode failure in the query parser. */
+static int uri_component_has_bad_escape(const char *input, size_t length)
+{
+    size_t i;
+    for (i = 0; i < length; i++) {
+        if (input[i] == '%') {
+            if (i + 2 >= length ||
+                !uri_is_hex_digit(input[i + 1]) ||
+                !uri_is_hex_digit(input[i + 2]))
+                return 1;
+            i += 2;
+        }
+    }
+    return 0;
+}
+
+/* Like uri_decode_component but stops successfully once the output
+ * buffer fills; used for over-long ?sni= values where Go keeps the
+ * whole string and we can only keep a prefix. */
+static int uri_decode_component_trunc(const char *input, size_t length,
+                                      char *output, size_t output_capacity)
+{
+    size_t in = 0, out = 0;
+    if (input == NULL || output == NULL || output_capacity == 0)
+        return 0;
+    while (in < length) {
+        unsigned char value = (unsigned char)input[in++];
+        if (value == '+') {
+            value = ' ';
+        } else if (value == '%') {
+            int hi, lo;
+            if (in + 1 >= length)
+                return 0;
+            hi = hex_nibble(input[in]);
+            lo = hex_nibble(input[in + 1]);
+            if (hi < 0 || lo < 0)
+                return 0;
+            value = (unsigned char)((hi << 4) | lo);
+            in += 2;
+        }
+        if (value == 0)
+            return 0;
+        if (out + 1 >= output_capacity)
+            break; /* output full: keep the decoded prefix */
+        output[out++] = (char)value;
+    }
+    output[out] = '\0';
+    return 1;
+}
 
 /* Validate percent-escapes like Go url.Parse: everywhere
  * except the query component (between the first '?' and
@@ -2062,7 +2151,7 @@ have_host:
             if (!uri_is_hex_digit(f[fi]))
                 all_hex = 0;
         }
-        if (all_hex) {
+        if (all_hex && !for_listen) {
             if (!add_peer_pin(endpoint_out, f)) {
                 snprintf(err, errcap, "pinned public key is invalid");
                 return URI_ERR_LINK;
@@ -2087,6 +2176,7 @@ have_host:
         char first_sni[512];
         int have_priority = 0, have_password = 0, have_backoff = 0;
         int have_sni = 0;
+        int priority_oversize = 0, password_oversize = 0, backoff_oversize = 0;
         first_priority[0] = '\0';
         first_password[0] = '\0';
         first_backoff[0] = '\0';
@@ -2101,9 +2191,42 @@ have_host:
             size_t value_length = equals != NULL ? (size_t)(pair_end - equals - 1) : 0;
             char name[64], value[512];
             if (memchr(pair, ';', name_length) == NULL &&
-                uri_decode_component(pair, name_length, name, sizeof name) &&
-                uri_decode_component(equals != NULL ? equals + 1 : pair_end,
-                                     value_length, value, sizeof value)) {
+                uri_decode_component(pair, name_length, name, sizeof name)) {
+                const char *vstart = equals != NULL ? equals + 1 : pair_end;
+                int value_ok = uri_decode_component(vstart, value_length,
+                                                    value, sizeof value);
+                if (!value_ok && value_length >= sizeof value &&
+                    !uri_component_has_bad_escape(vstart, value_length)) {
+                    /* Over-long value: Go still sees (and validates) the
+                     * full string, so synthesize its outcome here. */
+                    if (strcmp(name, "key") == 0) {
+                        if (!for_listen) {
+                            snprintf(err, errcap,
+                                     "pinned public key is invalid");
+                            return URI_ERR_LINK;
+                        }
+                    } else if (strcmp(name, "priority") == 0 &&
+                               !have_priority) {
+                        have_priority = 1;
+                        priority_oversize = 1;
+                        first_priority[0] = '\0';
+                    } else if (strcmp(name, "password") == 0 &&
+                               !have_password) {
+                        have_password = 1;
+                        password_oversize = 1;
+                        first_password[0] = '\0';
+                    } else if (strcmp(name, "maxbackoff") == 0 &&
+                               !have_backoff) {
+                        have_backoff = 1;
+                        backoff_oversize = 1;
+                        first_backoff[0] = '\0';
+                    } else if (strcmp(name, "sni") == 0 && !have_sni &&
+                               uri_decode_component_trunc(vstart,
+                                   value_length, first_sni,
+                                   sizeof first_sni)) {
+                        have_sni = 1;
+                    }
+                } else if (value_ok) {
                 /* Go links.listen never parses ?key= (pins are
                  * dial-side only); listener key params are ignored. */
                 if (strcmp(name, "key") == 0) {
@@ -2134,8 +2257,21 @@ have_host:
                         endpoint_out->ws_origin_count++;
                     }
                 }
+                }
             }
             pair = amp != NULL ? amp + 1 : qend;
+        }
+        if (priority_oversize) {
+            snprintf(err, errcap, "priority value is invalid");
+            return URI_ERR_LINK;
+        }
+        if (password_oversize) {
+            snprintf(err, errcap, "invalid password supplied");
+            return URI_ERR_LINK;
+        }
+        if (backoff_oversize && !for_listen) {
+            snprintf(err, errcap, "max backoff duration invalid");
+            return URI_ERR_LINK;
         }
         if (have_priority && first_priority[0] != '\0') {
             /* strconv.ParseUint(p, 10, 8) */
@@ -2171,7 +2307,7 @@ have_host:
                 memcpy(endpoint_out->password, first_password, length);
             endpoint_out->password_length = length;
         }
-        if (have_backoff && first_backoff[0] != '\0' &&
+        if (!for_listen && have_backoff && first_backoff[0] != '\0' &&
             !parse_max_backoff(first_backoff, &endpoint_out->max_backoff_ms)) {
             snprintf(err, errcap, "max backoff duration invalid");
             return URI_ERR_LINK;
@@ -2179,8 +2315,11 @@ have_host:
         if (have_sni) {
             size_t length = strlen(first_sni);
             if (length >= sizeof endpoint_out->sni) {
-                snprintf(err, errcap, "SNI value too long");
-                return URI_ERR_LINK;
+                if (!for_listen) {
+                    snprintf(err, errcap, "SNI value too long");
+                    return URI_ERR_LINK;
+                }
+                length = sizeof endpoint_out->sni - 1;
             }
             memcpy(endpoint_out->sni, first_sni, length);
             endpoint_out->sni[length] = '\0';
@@ -2620,7 +2759,7 @@ static void dbg_respond(ygg_node *node, const iw_pubkey *from, uint8_t dtype)
         dbg_key_acc acc;
         acc.keys = resp + 3u;
         acc.count = 0;
-        acc.max_count = (node->mtu > 8u ? node->mtu - 8u : 0u) / 32u;
+        acc.max_count = (node->core_mtu > 8u ? node->core_mtu - 8u : 0u) / 32u;
         if (dtype == NODE_DEBUG_GETPEERS_REQUEST) {
             iw_debug_enum_peers((iw_core *)node->packetconn,
                                 dbg_collect_peer_cb, &acc);
@@ -5601,7 +5740,7 @@ const uint8_t *ygg_node_subnet(const ygg_node *node)
 
 uint32_t ygg_node_mtu(const ygg_node *node)
 {
-    return node != NULL ? node->mtu : 0;
+    return node != NULL ? node->core_mtu : 0;
 }
 
 uint32_t ygg_node_core_mtu(const ygg_node *node)

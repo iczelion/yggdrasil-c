@@ -108,12 +108,16 @@ static void test_keystore(void)
         return;
     CHECK(ygg_keystore_add(store, key_a) == YGG_KEYSTORE_OK, "keystore add first key");
     CHECK(ygg_keystore_add(store, key_a) == YGG_KEYSTORE_EXISTS, "keystore duplicate idempotent");
-    CHECK(ygg_keystore_add(store, key_late) == YGG_KEYSTORE_ERR_ADDR_COLLISION,
-          "ambiguous node address collision rejected");
+    /* Go parity (YG-05): keyStore.update() writes addrToInfo[addr]
+     * unconditionally, so a colliding key is accepted and wins
+     * address lookups until it expires. */
+    CHECK(ygg_keystore_add(store, key_late) == YGG_KEYSTORE_OK,
+          "address collision accepted, last update wins");
     CHECK(ygg_keystore_add(store, key_b) == YGG_KEYSTORE_OK, "keystore add shared-subnet key");
-    CHECK(ygg_keystore_count(store) == 2, "keystore count");
+    CHECK(ygg_keystore_count(store) == 3, "keystore count");
     CHECK(ygg_keystore_lookup(store, addr_a, out) == YGG_KEYSTORE_OK &&
-          memcmp(out, key_a, 32) == 0, "exact address wins in shared subnet");
+          memcmp(out, key_late, 32) == 0,
+          "colliding address resolves to last update (Go addrToInfo)");
     CHECK(ygg_keystore_lookup(store, addr_b, out) == YGG_KEYSTORE_OK &&
           memcmp(out, key_b, 32) == 0, "second exact address lookup");
     memcpy(other, addr_a, sizeof other);
@@ -184,9 +188,9 @@ static void test_keystore(void)
           "removing sibling does not turn /64 into a host route");
     CHECK(ygg_keystore_remove(store, key_b) == YGG_KEYSTORE_ERR_NOT_FOUND,
           "missing remove reported");
-    CHECK(ygg_keystore_count(store) == 1, "keystore count after removal");
+    CHECK(ygg_keystore_count(store) == 2, "keystore count after removal");
     CHECK(ygg_keystore_route(store, addr_a, out) == 1 &&
-          memcmp(out, key_a, 32) == 0, "route callback adapter");
+          memcmp(out, key_late, 32) == 0, "route callback adapter");
     CHECK(ygg_keystore_route(store, other, out) == 0,
           "route adapter leaves non-exact host address unresolved");
     /* Go keyStoreTimeout parity: entries expire after 2 idle minutes;
@@ -196,8 +200,8 @@ static void test_keystore(void)
         CHECK(ygg_keystore_lookup(store, addr_a, out) == YGG_KEYSTORE_OK,
               "pre-expiry lookup refreshes entry");
         ygg_keystore_expire(store, t0 + 119999u);
-        CHECK(ygg_keystore_count(store) == 1,
-              "entry survives just under the idle timeout");
+        CHECK(ygg_keystore_count(store) == 2,
+              "entries survive just under the idle timeout");
         ygg_keystore_expire(store, t0 + 120000u);
         CHECK(ygg_keystore_count(store) == 0,
               "entry expires at the idle timeout");

@@ -44,6 +44,7 @@
 #define WS_MAX_HEADER 8192u
 #define WS_MAX_FRAME (2u * 1024u * 1024u)
 #define WS_UPGRADE_TIMEOUT_MS 5000u
+#define WS_SERVE_TIMEOUT_MS 10000u /* Go http.Server ReadTimeout/WriteTimeout */
 #define WS_SUBPROTOCOL "ygg-ws"
 
 /* Go's net package ignores SIGPIPE on socket writes; do the same once so
@@ -1741,7 +1742,7 @@ static iw_conn *ws_serve_conn(ygg_ws_listener *l, iw_conn *raw)
     const char *sp;
 
     if (raw->ops->set_recv_timeout != NULL)
-        raw->ops->set_recv_timeout(raw, WS_UPGRADE_TIMEOUT_MS);
+        raw->ops->set_recv_timeout(raw, WS_SERVE_TIMEOUT_MS);
     for (;;) {
         int n;
         if (used >= WS_MAX_HEADER)
@@ -2885,6 +2886,9 @@ int ygg_sintf_source(const char *sintf, int dst_family,
             continue;
         bothglobal = src_global == dst_global;
         bothll = src_ll == dst_ll;
+        if (!bothglobal && !bothll)
+            continue; /* Go skips class mismatches outright (its
+                       * last-address clause below is unreachable) */
         /* Go: accept when scope classes match, or as the last address
          * (addrindex == len(addrs)-1 fallback). */
         accept = bothglobal || bothll || (i + 1 == info.count);
