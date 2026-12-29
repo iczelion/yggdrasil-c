@@ -54,6 +54,10 @@ size_t iw_queue_len(iw_queue *q);
 /* Monotonic-ish milliseconds (Win32: GetTickCount, wrap-safe deltas). */
 uint64_t iw_now_ms(void);
 uint64_t iw_now_ns(void);
+uint64_t iw_unix_seconds(void); /* wall-clock seconds (Go time.Now().Unix()) */
+/* Test seam: replace the wall-clock source behind iw_unix_seconds()
+ * (NULL restores the OS clock). Default behaviour is the OS clock. */
+void iw_platform_set_unix_seconds_fn(uint64_t (*fn)(void));
 
 /* Blocking sleep (Sleep / nanosleep). */
 void iw_sleep_ms(uint64_t ms);

@@ -249,6 +249,18 @@ uint64_t iw_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static uint64_t (*iw_unix_fn)(void) = NULL;
+
+void iw_platform_set_unix_seconds_fn(uint64_t (*fn)(void))
+{
+    iw_unix_fn = fn;
+}
+
+uint64_t iw_unix_seconds(void)
+{
+    return iw_unix_fn != NULL ? iw_unix_fn() : (uint64_t)time(NULL);
+}
+
 #endif /* !_WIN32 */
 
 

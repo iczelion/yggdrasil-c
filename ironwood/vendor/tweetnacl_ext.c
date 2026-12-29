@@ -29,14 +29,22 @@ int iw_tn_pubkey_valid(const uint8_t key[32])
     int i;
 
     /* Step1: canonical y. Strip the sign bit (byte31 bit7) and require y < p.
-     * (Edwards25519 field elements must be strictly less than p.) */
+     * (Edwards25519 field elements must be strictly less than p.) Compare
+     * from the most significant byte down: memcmp over little-endian bytes
+     * would compare in the wrong order (IW2-20). */
     {
         uint8_t y[32];
+        int j;
         memcpy(y, key, 32);
         y[31] &= 0x7f;
-        /* y >= p  <=>  lexicographic compare against p (both32-byte LE). */
-        if (memcmp(y, iw_p_bytes, 32) >= 0)
-            return 0;
+        for (j = 31; j >= 0; j--) {
+            if (y[j] < iw_p_bytes[j])
+                break;
+            if (y[j] > iw_p_bytes[j])
+                return 0;
+        }
+        if (j < 0)
+            return 0; /* y == p */
     }
 
     /* Step2: decompress. unpackneg fails if the point is not on the curve. */
@@ -95,18 +103,20 @@ int iw_tn_ed25519_keypair_from_seed(uint8_t pk[32], uint8_t sk[64],
  * golang.org/x/crypto/nacl/box. */
 int iw_tn_ed25519_public_to_curve25519(uint8_t out[32], const uint8_t ed[32])
 {
-    gf p[4], numerator, denominator, inverse, u;
-    if (out == NULL || ed == NULL || !iw_tn_pubkey_valid(ed) ||
-        unpackneg(p, ed) != 0)
+    gf y, numerator, denominator, inverse, u;
+    if (out == NULL || ed == NULL)
         return -1;
-    /* unpackneg gives affine Y in p[1] with projective Z = 1.
-     * Montgomery u = (1 + y) / (1 - y). */
-    A(numerator, p[2], p[1]);
-    Z(denominator, p[2], p[1]);
+    /* Go e2c.Ed25519PublicKeyToCurve25519 is plain big.Int arithmetic
+     * on the sign-masked y: u = (1 + y) / (1 - y) mod p, for ANY input
+     * bytes (no validity check; y == 1 gives u == 0). TweetNaCl field
+     * ops reduce mod p, so non-canonical y >= p matches big.Int. */
+    unpack25519(y, ed); /* masks the sign bit */
+    A(numerator, gf1, y);
+    Z(denominator, gf1, y);
     inv25519(inverse, denominator);
     M(u, numerator, inverse);
     pack25519(out, u);
-    memset(p, 0, sizeof p);
+    memset(y, 0, sizeof y);
     memset(numerator, 0, sizeof numerator);
     memset(denominator, 0, sizeof denominator);
     memset(inverse, 0, sizeof inverse);
@@ -133,20 +143,12 @@ int iw_tn_box_precompute(uint8_t out[32], const uint8_t remote[32],
                          const uint8_t local[32])
 {
     uint8_t shared[32];
-    uint8_t nonzero = 0;
-    unsigned i;
     if (out == NULL || remote == NULL || local == NULL)
         return -1;
-    if (crypto_scalarmult(shared, local, remote) != 0) {
-        memset(shared, 0, sizeof shared);
-        return -1;
-    }
-    for (i = 0; i < sizeof shared; i++)
-        nonzero |= shared[i];
-    if (nonzero == 0) {
-        memset(shared, 0, sizeof shared);
-        return -1;
-    }
+    /* Go box.Precompute (x/crypto as pinned by ironwood): ScalarMult
+     * writes all-zero for low-order points instead of failing, then
+     * HSalsa20 runs unconditionally. No small-order rejection. */
+    crypto_scalarmult(shared, local, remote);
     crypto_core_hsalsa20(out, _0, shared, sigma);
     memset(shared, 0, sizeof shared);
     return 0;

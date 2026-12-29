@@ -26,6 +26,9 @@ struct iw_peers {
 static void np_send_frame(iw_net_peer *np, uint8_t wtype,
                           const uint8_t *body, size_t len)
 {
+    /* Go peerWriter.sendPacket: drop oversized direct packets. */
+    if ((uint64_t)len + 1 > np->ps->core->config.peer_max_message_size)
+        return;
     size_t flen = iw_frame_size(len);
     uint8_t *f = (uint8_t *)malloc(flen);
     if (!f)
@@ -39,7 +42,7 @@ static void n_sig_req(iw_peer *p, const iw_sig_req *req)
     iw_net_peer *np = (iw_net_peer *)p;
     uint8_t buf[256];
     size_t n = iw_sig_req_encode(req, buf);
-    np->srst_ms = iw_now_ms();
+    np->srst_ns = iw_now_ns();
     np_send_frame(np, IW_WT_SIG_REQ, buf, n);
 }
 
@@ -138,6 +141,11 @@ static void np_drain_outq(iw_net_peer *np)
         iw_mutex_unlock(np->lock);
         if (!ok)
             break;
+        /* Go peerWriter.sendPacket size gate (at write time). */
+        if ((uint64_t)len + 1 > np->ps->core->config.peer_max_message_size) {
+            free(data);
+            continue;
+        }
         flen = iw_frame_size(len);
         f = (uint8_t *)malloc(flen);
         if (f) {
@@ -203,6 +211,7 @@ static int read_full(iw_conn *c, void *buf, size_t len)
 
 static int read_uvarint_ex(iw_conn *c, uint64_t *out, size_t *used)
 {
+    /* Faithful encoding/binary.Uvarint: 10th byte must be <= 1. */
     uint64_t x = 0;
     unsigned s = 0;
     size_t n = 0;
@@ -210,8 +219,10 @@ static int read_uvarint_ex(iw_conn *c, uint64_t *out, size_t *used)
         uint8_t b;
         if (c->ops->read(c, &b, 1) != 1)
             return -1;
-        n++;
+        if (n == 9 && b > 1)
+            return -1; /* overflow */
         x |= (uint64_t)(b & 0x7f) << s;
+        n++;
         if (!(b & 0x80)) {
             *out = x;
             if (used)
@@ -219,8 +230,6 @@ static int read_uvarint_ex(iw_conn *c, uint64_t *out, size_t *used)
             return 0;
         }
         s += 7;
-        if (s > 63)
-            return -1;
     }
 }
 
@@ -256,7 +265,7 @@ static int np_handle_packet(iw_net_peer *np, const uint8_t *bs, size_t len)
     }
     case IW_WT_SIG_RES: {
         iw_sig_res m;
-        uint64_t now, rtt_ns;
+        uint64_t rtt_ns;
         memset(&m, 0, sizeof m);
         if (iw_sig_res_decode(&m, body, blen)) {
             err = IW_ERR_DECODE;
@@ -266,8 +275,11 @@ static int np_handle_packet(iw_net_peer *np, const uint8_t *bs, size_t len)
             err = IW_ERR_BAD_MESSAGE;
             break;
         }
-        now = iw_now_ms();
-        rtt_ns = (now > np->srst_ms ? now - np->srst_ms : 0) * UINT64_C(1000000);
+        {
+            uint64_t now_ns = iw_now_ns();
+            rtt_ns = np->srst_ns != 0 && now_ns > np->srst_ns
+                         ? now_ns - np->srst_ns : 0;
+        }
         iw_router_handle_response(c->router, &np->base, &m, rtt_ns);
         break;
     }
@@ -372,8 +384,10 @@ int iw_net_peer_run(iw_net_peer *np)
         size_t prefix = 0;
         uint8_t *bs;
 
-        if (read_uvarint_ex(np->conn, &sz, &prefix))
-            break; /* EOF / timeout / reset: normal teardown */
+        if (read_uvarint_ex(np->conn, &sz, &prefix)) {
+            err = IW_ERR_UNDEFINED; /* Go: handler returns read error */
+            break;
+        }
         if (sz > c->config.peer_max_message_size) {
             err = IW_ERR_OVERSIZED_MESSAGE;
             break;
@@ -389,6 +403,7 @@ int iw_net_peer_run(iw_net_peer *np)
         }
         if (read_full(np->conn, bs, (size_t)sz)) {
             free(bs);
+            err = IW_ERR_UNDEFINED; /* Go: handler returns read error */
             break;
         }
         np->rx_bytes += prefix + sz;
@@ -462,9 +477,13 @@ static uint64_t port_alloc(iw_peers *ps)
 iw_net_peer *iw_peers_add(iw_peers *ps, const iw_pubkey *key,
                           iw_conn *conn, uint8_t prio)
 {
-    iw_net_peer *np = (iw_net_peer *)calloc(1, sizeof *np);
+    iw_net_peer *np;
     iw_net_peer *head;
 
+    /* Go addPeer: invalid key -> ErrBadKey before anything (IW2-01). */
+    if (!iw_pubkey_valid(key->b))
+        return NULL;
+    np = (iw_net_peer *)calloc(1, sizeof *np);
     if (!np)
         return NULL;
     np->ps = ps;
@@ -486,6 +505,7 @@ iw_net_peer *iw_peers_add(iw_peers *ps, const iw_pubkey *key,
         free(np);
         return NULL;
     }
+    np->base.port = np->port; /* single allocator (peers layer) */
     np->outq = iw_pq_create();
     np->lock = iw_mutex_create();
     np->mailbox = iw_queue_create();
@@ -501,17 +521,19 @@ iw_net_peer *iw_peers_add(iw_peers *ps, const iw_pubkey *key,
     np->next_all = ps->all;
     ps->all = np;
     np->last_write_ms = iw_now_ms();
-    np->srst_ms = np->last_write_ms;
+    np->srst_ns = iw_now_ns();
     np->writer = iw_thread_create(np_writer, np);
     return np;
 }
 
-void iw_peers_remove(iw_peers *ps, iw_net_peer *np)
+int iw_peers_remove(iw_peers *ps, iw_net_peer *np)
 {
     iw_net_peer *head = (iw_net_peer *)iw_pkey_map_get(ps->by_key, &np->key);
+    int found = 0;
 
-    /* Per-key list (Go: delete from set; free the port with the last). */
+    /* Per-key list (Go: ErrPeerNotFound if absent). */
     if (head == np) {
+        found = 1;
         if (np->next_key) {
             iw_pkey_map_set(ps->by_key, &np->key, np->next_key);
         } else {
@@ -524,6 +546,7 @@ void iw_peers_remove(iw_peers *ps, iw_net_peer *np)
         for (it = head; it; it = it->next_key) {
             if (it->next_key == np) {
                 it->next_key = np->next_key;
+                found = 1;
                 break;
             }
         }
@@ -538,6 +561,7 @@ void iw_peers_remove(iw_peers *ps, iw_net_peer *np)
             }
         }
     }
+    return found ? 0 : IW_ERR_PEER_NOT_FOUND;
 }
 
 void iw_peers_close_all(iw_peers *ps)

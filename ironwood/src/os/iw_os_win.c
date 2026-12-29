@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <stdlib.h>
+#include <time.h>
 
 /* ---- mutex ---- */
 
@@ -284,10 +285,40 @@ void iw_queue_destroy(iw_queue *q)
 
 /* ---- time ---- */
 
+/* GetTickCount() wraps every 49.7 days; accumulate a 64-bit tick so
+ * uint64 deltas stay sane across the wrap (XP-safe: GetTickCount64
+ * needs Vista+). IW2-06. */
+static volatile LONG iw_tick_last = 0;
+static volatile LONG64 iw_tick_epoch = 0;
+
 uint64_t iw_now_ms(void)
 {
-    return (uint64_t)GetTickCount();   /* XP-safe; deltas stay wrap-safe
-                                          when computed in uint32/uint64 */
+    uint32_t now = GetTickCount();
+    for (;;) {
+        LONG prev = iw_tick_last;
+        if ((uint32_t)prev == now)
+            break;
+        if (InterlockedCompareExchange(&iw_tick_last, (LONG)now, prev) == prev) {
+            if (now < (uint32_t)prev)
+                InterlockedIncrement64(&iw_tick_epoch);
+            break;
+        }
+    }
+    return (uint64_t)InterlockedCompareExchange64(
+               &iw_tick_epoch, iw_tick_epoch, iw_tick_epoch) *
+           UINT64_C(4294967296) + (uint64_t)now;
+}
+
+static uint64_t (*iw_unix_fn)(void) = NULL;
+
+void iw_platform_set_unix_seconds_fn(uint64_t (*fn)(void))
+{
+    iw_unix_fn = fn;
+}
+
+uint64_t iw_unix_seconds(void)
+{
+    return iw_unix_fn != NULL ? iw_unix_fn() : (uint64_t)time(NULL);
 }
 
 uint64_t iw_now_ns(void)

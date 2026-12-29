@@ -35,23 +35,24 @@ void iw_debug_enum_peers(iw_core *c, iw_debug_peer_fn fn, void *ctx)
         ent.key = np->key;
         ent.port = np->port;
         ent.prio = np->prio;
-        /* Go: costs[p] only for peers with a lag entry; fresh peers report
-         * cost 1 (0-length lag). Unknown lag maps to 1 the same way. */
+        /* Go GetPeers: the costs map holds only peers with a lag
+         * entry; for any other peer the lookup yields the map zero
+         * value, cost 0. With an entry, _getCost is ms, minimum 1. */
         if (np->base.lag_ns == IW_ROUTER_UNKNOWN_LAG)
-            ent.cost = 1;
+            ent.cost = 0;
         else {
             uint64_t ms = np->base.lag_ns / 1000000u;
             ent.cost = ms == 0 ? 1 : ms;
         }
-        /* Go: Latency = srrt - srst (> 0), rounded to 0.1 ms. */
+        /* Go: Latency = (srrt - srst).Round(0.1ms), kept only if > 0; a
+         * sub-half-step RTT rounds to 0 and stays unset. */
         if (np->base.last_rtt_ns > 0) {
             uint64_t rtt = np->base.last_rtt_ns;
             ent.latency_ns = (rtt + 50000u) / 100000u * 100000u;
-            if (ent.latency_ns == 0)
-                ent.latency_ns = 100000u;
         }
-        ent.rx_bytes = np->rx_bytes;
-        ent.tx_bytes = np->tx_bytes;
+        /* Go GetPeers never populates RX/TX (zero values). */
+        ent.rx_bytes = 0;
+        ent.tx_bytes = 0;
         /* Lazy 1s rate window (Go link conn rxrate/txrate analogue). */
         {
             uint64_t now = iw_now_ms();

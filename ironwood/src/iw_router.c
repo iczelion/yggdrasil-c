@@ -744,7 +744,7 @@ static void send_announces(iw_router *r)
 
     while ((n = (iw_rnode *)iw_pkey_map_next(r->nodes, &it, &peer_key)) != NULL) {
         size_t i;
-        iw_announce anns[64];
+        iw_announce *anns = NULL;
         size_t nanns = 0;
         tosend.len = 0;
         iw_router_ancestry(r, &peer_key, &peer_anc);
@@ -761,18 +761,21 @@ static void send_announces(iw_router *r)
                 iw_pkey_map_set(n->sent, &peer_anc.k[i], (void *)1);
             }
         }
-        for (i = 0; i < tosend.len && nanns < 64; i++) {
+        if (tosend.len != 0)
+            anns = (iw_announce *)malloc(tosend.len * sizeof *anns);
+        for (i = 0; i < tosend.len; i++) {
             iw_router_info *info = info_get(r, &tosend.k[i]);
-            if (info)
+            if (info && anns)
                 get_announce(info, &tosend.k[i], &anns[nanns++]);
         }
-        {
+        if (anns) {
             size_t c;
             for (c = 0; c < n->len; c++) {
                 size_t a;
                 for (a = 0; a < nanns; a++)
                     n->peers[c]->ops->announce(n->peers[c], &anns[a]);
             }
+            free(anns);
         }
     }
     iw_keylist_free(&self_anc);
@@ -855,24 +858,8 @@ void iw_router_add_peer(iw_router *r, iw_peer *p)
 {
     iw_rnode *n = node_get(r, &p->key);
     if (!n) {
-        /* first connection for this key: lowest free port (skip0) */
-        uint64_t port = 1;
-        for (;;) {
-            size_t it = 0;
-            iw_pubkey k;
-            iw_rnode *o;
-            int taken = 0;
-            while ((o = (iw_rnode *)iw_pkey_map_next(r->nodes, &it, &k)) != NULL) {
-                if (o->len > 0 && o->peers[0]->port == port) {
-                    taken = 1;
-                    port++;
-                    break;
-                }
-            }
-            if (!taken)
-                break;
-        }
-        p->port = port;
+        /* Port already assigned by the peers layer: Go has a single
+         * allocator in peers.addPeer; router.ports just mirrors it. */
         n = (iw_rnode *)calloc(1, sizeof *n);
         if (!n)
             return;
@@ -966,7 +953,12 @@ int iw_router_remove_peer(iw_router *r, iw_peer *p)
         free(n);
         return 0;
     }
-    iw_blm_send(r, n->peers[0]);
+    /* Go: resend the current send-bloom to every remaining conn. */
+    {
+        size_t j;
+        for (j = 0; j < n->len; j++)
+            iw_blm_send(r, n->peers[j]);
+    }
     return 0;
 }
 
@@ -1014,6 +1006,18 @@ void iw_router_handle_response(iw_router *r, iw_peer *p, const iw_sig_res *res,
     }
 }
 
+/* Go: info != oldInfo is a field-wise struct comparison. */
+static int router_info_equal(const iw_router_info *a,
+                             const iw_router_info *b)
+{
+    return iw_pubkey_equal(&a->parent, &b->parent) &&
+           a->res.req.seq == b->res.req.seq &&
+           a->res.req.nonce == b->res.req.nonce &&
+           a->res.port == b->res.port &&
+           memcmp(a->res.psig, b->res.psig, IW_SIG_SIZE) == 0 &&
+           memcmp(a->sig, b->sig, IW_SIG_SIZE) == 0;
+}
+
 void iw_router_handle_announce(iw_router *r, iw_peer *p, const iw_announce *ann)
 {
     iw_pubkey pkey = p->key;
@@ -1035,7 +1039,7 @@ void iw_router_handle_announce(iw_router *r, iw_peer *p, const iw_announce *ann)
             incoming.parent = *(const iw_pubkey *)ann->parent;
             incoming.res = ann->res;
             memcpy(incoming.sig, ann->sig, 64);
-            if (memcmp(&incoming, info, sizeof incoming) != 0) {
+            if (!router_info_equal(&incoming, info)) {
                 /* they sent something worse: tell them what we know */
                 iw_announce back;
                 get_announce(info, &akey, &back);
@@ -1140,8 +1144,9 @@ void iw_router_handle_traffic(iw_router *r, iw_peer *p, iw_traffic *tr)
 void iw_router_tick(iw_router *r, uint64_t now_ms)
 {
     r->now_ms = now_ms;
-    if (!r->running)
-        return;
+    /* Go _shutdown stops only the maintenance timer; refresh/
+     * timeout/path/rumor timers keep firing. IW_RT_MAINT below
+     * re-checks r->running, and do_maintenance() guards on it. */
     for (;;) {
         size_t i, best = (size_t)-1;
         iw_rtimer t;

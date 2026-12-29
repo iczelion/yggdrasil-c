@@ -20,6 +20,8 @@
 #define SESSION_INIT_CIPHERTEXT_SIZE (SESSION_INIT_PLAINTEXT_SIZE + IW_BOX_OVERHEAD)
 #define SESSION_INIT_PACKET_SIZE (1u + SESSION_BOX_KEY_SIZE + SESSION_INIT_CIPHERTEXT_SIZE)
 #define SESSION_TRAFFIC_FIXED_OVERHEAD 79u
+/* Go sessionTrafficOverheadMin = 1 + 1 + 1 + 1 + boxOverhead + boxPubSize */
+#define SESSION_TRAFFIC_MIN (4u + IW_BOX_OVERHEAD + SESSION_BOX_KEY_SIZE)
 #define SESSION_TIMEOUT_MS UINT64_C(60000)
 #define SESSION_RECV_QUEUE_LIMIT (128u * 1024u)
 #define SESSION_RAW_BUFFER_SIZE (128u * 1024u)
@@ -180,15 +182,17 @@ static uint64_t session_unix_seconds(void)
 static int session_fix_shared(session_info *info, uint64_t recv_nonce,
                               uint64_t send_nonce)
 {
-    if (iw_box_precompute(info->recv_shared, info->current,
-                          info->recv.private_key) != 0 ||
-        iw_box_precompute(info->send_shared, info->current,
-                          info->send.private_key) != 0 ||
-        iw_box_precompute(info->next_send_shared, info->next,
-                          info->send.private_key) != 0 ||
-        iw_box_precompute(info->next_recv_shared, info->next,
-                          info->recv.private_key) != 0)
-        return 0;
+    /* Go _fixShared/getShared ignore Precompute results: a low-order
+     * remote key yields a zero shared secret and the session still
+     * proceeds (decryption just fails until valid keys arrive). */
+    (void)iw_box_precompute(info->recv_shared, info->current,
+                            info->recv.private_key);
+    (void)iw_box_precompute(info->send_shared, info->current,
+                            info->send.private_key);
+    (void)iw_box_precompute(info->next_send_shared, info->next,
+                            info->send.private_key);
+    (void)iw_box_precompute(info->next_recv_shared, info->next,
+                            info->recv.private_key);
     info->next_send_nonce = 0;
     info->next_recv_nonce = 0;
     info->recv_nonce = recv_nonce;
@@ -670,27 +674,13 @@ static void session_handle_traffic(iw_sessionconn *sessions,
     int mode;
     uint8_t nonce[IW_BOX_NONCE_SIZE];
     uint8_t *plain = NULL;
+    uint8_t *payload_copy = NULL;
+    size_t payload_len = 0;
 
-    if (data_len < 4 || data[0] != SESSION_TYPE_TRAFFIC)
-        return;
-    n = iw_uvarint_decode(&remote_key_seq, data + offset, data_len - offset);
-    if (n <= 0)
-        return;
-    offset += (size_t)n;
-    if (offset >= data_len)
-        return;
-    n = iw_uvarint_decode(&local_key_seq, data + offset, data_len - offset);
-    if (n <= 0)
-        return;
-    offset += (size_t)n;
-    if (offset >= data_len)
-        return;
-    n = iw_uvarint_decode(&nonce_value, data + offset, data_len - offset);
-    if (n <= 0)
-        return;
-    offset += (size_t)n;
-    cipher_len = data_len - offset;
-    if (cipher_len < IW_BOX_OVERHEAD + SESSION_BOX_KEY_SIZE)
+    /* Go handleData already dispatched on the type byte; doRecv
+     * re-checks it. The untracked init for unknown senders goes
+     * out before any header parsing (_handleTraffic). */
+    if (data_len < 1 || data[0] != SESSION_TYPE_TRAFFIC)
         return;
 
     iw_mutex_lock(sessions->state_lock);
@@ -698,6 +688,44 @@ static void session_handle_traffic(iw_sessionconn *sessions,
     if (info == NULL) {
         iw_mutex_unlock(sessions->state_lock);
         session_send_untracked_init(sessions, from);
+        return;
+    }
+
+    if (data_len < SESSION_TRAFFIC_MIN) {
+        iw_mutex_unlock(sessions->state_lock);
+        return;
+    }
+    n = iw_uvarint_decode(&remote_key_seq, data + offset, data_len - offset);
+    if (n <= 0) {
+        iw_mutex_unlock(sessions->state_lock);
+        return;
+    }
+    offset += (size_t)n;
+    if (offset >= data_len) {
+        iw_mutex_unlock(sessions->state_lock);
+        return;
+    }
+    n = iw_uvarint_decode(&local_key_seq, data + offset, data_len - offset);
+    if (n <= 0) {
+        iw_mutex_unlock(sessions->state_lock);
+        return;
+    }
+    offset += (size_t)n;
+    if (offset >= data_len) {
+        iw_mutex_unlock(sessions->state_lock);
+        return;
+    }
+    n = iw_uvarint_decode(&nonce_value, data + offset, data_len - offset);
+    if (n <= 0) {
+        iw_mutex_unlock(sessions->state_lock);
+        return;
+    }
+    offset += (size_t)n;
+    cipher_len = data_len - offset;
+    if (cipher_len < IW_BOX_OVERHEAD + SESSION_BOX_KEY_SIZE) {
+        /* Go: boxOpen fails on the short ciphertext -> _sendInit. */
+        (void)session_send_init_from_info(sessions, info, SESSION_TYPE_INIT);
+        iw_mutex_unlock(sessions->state_lock);
         return;
     }
 
@@ -748,13 +776,15 @@ static void session_handle_traffic(iw_sessionconn *sessions,
         return;
     }
 
-    /* Go's Core.ReadFrom discards zero-length frames. Do likewise here so
-     * empty packets cannot bypass the bounded receive-queue byte accounting. */
-    if (plain_len > SESSION_BOX_KEY_SIZE) {
-        info->rx_bytes += plain_len - SESSION_BOX_KEY_SIZE;
-        (void)session_enqueue_rx(sessions, from, plain + SESSION_BOX_KEY_SIZE,
-                                 plain_len - SESSION_BOX_KEY_SIZE);
+    /* Go delivers every decrypted payload, including empty ones
+     * (network.recv has no length check; ReadFrom returns n=0). */
+    payload_len = plain_len - SESSION_BOX_KEY_SIZE;
+    if (payload_len != 0) {
+        payload_copy = (uint8_t *)malloc(payload_len);
+        if (payload_copy != NULL)
+            memcpy(payload_copy, plain + SESSION_BOX_KEY_SIZE, payload_len);
     }
+    info->rx_bytes += payload_len;
     if (mode == 1) {
         info->recv_nonce = nonce_value;
     } else if (mode == 2) {
@@ -777,6 +807,13 @@ static void session_handle_traffic(iw_sessionconn *sessions,
     free(plain);
     secure_zero(nonce, sizeof nonce);
     iw_mutex_unlock(sessions->state_lock);
+
+    /* Deliver outside state_lock: the backpressure wait in
+     * session_enqueue_rx stalls only this reader thread (Go blocks
+     * its reader actor likewise), never session state. */
+    if (payload_len == 0 || payload_copy != NULL)
+        (void)session_enqueue_rx(sessions, from, payload_copy, payload_len);
+    free(payload_copy);
 }
 
 static void session_handle_packet(iw_sessionconn *sessions,
@@ -864,15 +901,16 @@ static void *session_reader(void *arg)
             iw_sessionconn_close(sessions);
             break;
         } else if (n != -IW_ERR_TIMEOUT) {
-            /* IW-05: Go stops its read loop on any underlying error
-             * and delivers that error to the consumer (netManager.read).
-             * Record the first one and stop instead of swallowing it
-             * into a silent retry loop. */
+            /* Go stops its loop, delivers the error to the next
+             * ReadFrom, and restarts on the following ReadFrom
+             * (netManager.read). Mirror that: leave a one-shot error
+             * for the consumer and keep looping, so expiry keeps
+             * running and a recovered link resumes delivery. */
             iw_mutex_lock(sessions->rx_lock);
             if (sessions->read_error == 0)
                 sessions->read_error = n;
             iw_mutex_unlock(sessions->rx_lock);
-            break;
+            iw_sleep_ms(10u); /* avoid a busy spin on a dead link */
         }
         if (now - last_expire >= 1000u) {
             session_expire(sessions, now);
@@ -1022,6 +1060,8 @@ int iw_sessionconn_read_from_ex(iw_sessionconn *sessions, uint8_t *buf,
         }
         closed = sessions->closed;
         read_error = sessions->read_error;
+        if (read_error != 0 && message == NULL)
+            sessions->read_error = 0; /* one-shot (Go readCh delivery) */
         deadline = sessions->read_deadline_ms;
         iw_mutex_unlock(sessions->rx_lock);
         if (message != NULL) {
@@ -1097,23 +1137,25 @@ int iw_sessionconn_write_to(iw_sessionconn *sessions, const uint8_t *buf,
     iw_mutex_lock(sessions->state_lock);
     info = session_find(sessions, dest);
     if (info != NULL) {
-        int sent = session_send_traffic_locked(sessions, info, buf, len);
+        /* Go WriteTo is fire-and-forget: a failed send drops the
+         * packet silently and the caller still sees n == len(p). */
+        (void)session_send_traffic_locked(sessions, info, buf, len);
         iw_mutex_unlock(sessions->state_lock);
-        return sent ? (int)len : IW_ERR_UNDEFINED;
+        return (int)len;
     }
     buffer = session_buffer_find(sessions, dest, &buffer_link);
     if (buffer == NULL) {
         buffer = session_buffer_new(dest, buf, len);
         if (buffer == NULL) {
             iw_mutex_unlock(sessions->state_lock);
-            return IW_ERR_UNDEFINED;
+            return (int)len; /* Go: _bufferAndInit cannot fail visibly */
         }
         buffer->next_buffer = sessions->buffers;
         sessions->buffers = buffer;
     } else {
         if (!session_buffer_replace_data(buffer, buf, len)) {
             iw_mutex_unlock(sessions->state_lock);
-            return IW_ERR_UNDEFINED;
+            return (int)len;
         }
     }
     buffer->expires_ms = iw_now_ms() + SESSION_TIMEOUT_MS;
@@ -1129,8 +1171,7 @@ uint64_t iw_sessionconn_mtu(const iw_sessionconn *sessions)
     if (sessions == NULL || sessions->network == NULL)
         return 0;
     mtu = iw_packetconn_mtu(sessions->network);
-    return mtu > SESSION_TRAFFIC_FIXED_OVERHEAD ?
-           mtu - SESSION_TRAFFIC_FIXED_OVERHEAD : 0;
+    return mtu - SESSION_TRAFFIC_FIXED_OVERHEAD; /* Go: plain uint64 sub */
 }
 
 const iw_pubkey *iw_sessionconn_local_addr(const iw_sessionconn *sessions)

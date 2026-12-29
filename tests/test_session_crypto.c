@@ -97,8 +97,6 @@ static void test_ed_box(void)
     CHECK("A-side precompute",iw_box_precompute(sa,b_pub,a_priv)==0);
     CHECK("B-side precompute",iw_box_precompute(sb,a_pub,b_priv)==0);
     CHECK("precomputed keys agree",memcmp(sa,sb,32)==0);
-    CHECK("all-zero Curve25519 key rejected",
-          iw_box_precompute(sa,low,a_priv)!=0);
     memcpy(plain,"session box test",16);
     CHECK("box seal",iw_box_seal_after(cipher,sizeof cipher,&cipher_len,
           plain,16,nonce,sa)==0&&cipher_len==32);
@@ -112,6 +110,10 @@ static void test_ed_box(void)
     cipher[0]^=1;
     CHECK("tampered box rejected",iw_box_open_after(opened,sizeof opened,
           &opened_len,cipher,cipher_len,nonce,sb)!=0);
+    /* Go box.Precompute never rejects: low-order remote keys yield a
+     * zeroed ScalarMult result fed through HSalsa20 (IW2-09). */
+    CHECK("all-zero Curve25519 key precomputes (Go box.Precompute)",
+          iw_box_precompute(sa,low,a_priv)==0);
 }
 
 typedef struct handle_context {
@@ -202,10 +204,13 @@ static int send_until_received(iw_sessionconn *sender,iw_sessionconn *receiver,
     return 0;
 }
 
-static int empty_session_payload_is_dropped(iw_sessionconn *sender,
-                                            iw_sessionconn *receiver,
-                                            const iw_pubkey *destination,
-                                            const iw_pubkey *expected_source)
+/* Go encrypted ReadFrom delivers zero-length payloads (n=0 with the
+ * sender address); only the write side could drop them, and it
+ * doesn't (IW2-11). */
+static int empty_session_payload_is_delivered(iw_sessionconn *sender,
+                                              iw_sessionconn *receiver,
+                                              const iw_pubkey *destination,
+                                              const iw_pubkey *expected_source)
 {
     uint8_t got[128];
     iw_pubkey from;
@@ -215,11 +220,11 @@ static int empty_session_payload_is_dropped(iw_sessionconn *sender,
     start=iw_now_ms();
     while(iw_now_ms()-start<1000u){
         int n=iw_sessionconn_read_from_ex(receiver,got,sizeof got,&from,100u);
-        if(n==-IW_ERR_TIMEOUT)return 1;
+        if(n==-IW_ERR_TIMEOUT)return 0;
         if(n<0)return 0;
-        if(n==0&&iw_pubkey_equal(&from,expected_source))return 0;
+        if(n==0&&iw_pubkey_equal(&from,expected_source))return 1;
     }
-    return 1;
+    return 0;
 }
 
 static int run_session_pair(const char *password_a,const char *password_b,
@@ -285,8 +290,8 @@ static int run_session_pair(const char *password_a,const char *password_b,
         (void)send_until_received(sess_a,sess_b,&addr_b,&addr_a,
                                   packet_b,sizeof packet_b,
                                   "subsequent session packet delivered");
-        CHECK("zero-length encrypted session payload is ignored",
-              empty_session_payload_is_dropped(sess_a,sess_b,&addr_b,&addr_a));
+        CHECK("zero-length encrypted session payload is delivered",
+              empty_session_payload_is_delivered(sess_a,sess_b,&addr_b,&addr_a));
     }else{
         int written=iw_sessionconn_write_to(sess_a,packet_a,sizeof packet_a,&addr_b);
         int received=iw_sessionconn_read_from_ex(sess_b,recv_buf,sizeof recv_buf,

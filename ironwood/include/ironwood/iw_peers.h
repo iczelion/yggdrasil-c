@@ -29,7 +29,7 @@ struct iw_net_peer {
     uint64_t last_write_ms;    /* writer: last successful conn write */
     uint64_t resp_deadline_ms; /* monitor: response deadline (0 = off) */
     uint64_t keepalive_due_ms; /* monitor: delayed keepalive (0 = none) */
-    uint64_t srst_ms;          /* sigReq send time (for RTT) */
+    uint64_t srst_ns;          /* sigReq send time in ns (for RTT) */
     uint64_t rx_bytes;         /* wire bytes read (link-level counters) */
     uint64_t tx_bytes;         /* wire bytes written */
     /* lazy 1s rate window for debug snapshots */
@@ -48,7 +48,7 @@ iw_net_peer *iw_peers_add(iw_peers *ps, const iw_pubkey *key,
                           iw_conn *conn, uint8_t prio);
 /* Unlinks from maps/lists; caller frees the net_peer after joining its
  * writer. Caller holds the core lock. */
-void iw_peers_remove(iw_peers *ps, iw_net_peer *np);
+int iw_peers_remove(iw_peers *ps, iw_net_peer *np); /* 0 ok, IW_ERR_PEER_NOT_FOUND */
 /* Close every conn (PacketConn.Close); caller holds the core lock. */
 void iw_peers_close_all(iw_peers *ps);
 /* Peer monitor tick (Go peerMonitor, network/peers.go): send delayed

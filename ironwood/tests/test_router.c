@@ -3,12 +3,19 @@
  * trip through pathfinder lookups/notifies). Runs the scenario with many
  * random keypairs to shake out key-ordering dependent bugs. */
 #include "ironwood/iw_router.h"
+#include "ironwood/iw_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static int g_checks = 0, g_fails = 0;
+
+/* Notify seqs come from the wall clock (Go time.Now().Unix()); the
+ * scenario advances a fake monotonic clock, so drive the wall
+ * clock seam in lockstep to get deterministic seq increases. */
+static uint64_t g_fake_unix;
+static uint64_t fake_unix_seconds(void) { return g_fake_unix; }
 
 #define CHECK(cond) do { \
     g_checks++; \
@@ -301,6 +308,7 @@ static int run_once(int verbose)
 
         /* Advance both clocks so the next lookup response carries a higher
          * seq (Go: notify seq is derived from the wall clock seconds). */
+        g_fake_unix += 2; /* wall-clock notify seq must advance too */
         t += 2000;
         iw_router_tick(rA, t);
         iw_router_tick(rB, t);
@@ -388,6 +396,9 @@ int main(void)
 {
     int attempt, failed_runs = 0;
     const int runs = 40;
+
+    g_fake_unix = iw_unix_seconds();
+    iw_platform_set_unix_seconds_fn(fake_unix_seconds);
 
     for (attempt = 0; attempt < runs; attempt++)
         if (run_once(1) != 0)

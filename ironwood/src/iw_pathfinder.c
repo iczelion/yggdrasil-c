@@ -1,5 +1,6 @@
 /* ironwood-c: pathfinder (network/pathfinder.go). Runs in router context. */
 #include "ironwood/iw_router.h"
+#include "ironwood/iw_platform.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -224,7 +225,7 @@ void iw_pf_handle_lookup(iw_router *r, const iw_pubkey *from,
             nt.watermark = UINT64_MAX;
             memcpy(nt.source, selfk.b, 32);
             memcpy(nt.dest, lk->source, 32);
-            nt.info.seq = r->now_ms / 1000;
+            nt.info.seq = iw_unix_seconds(); /* Go: uint64(time.Now().Unix()) */
             iw_path_init(&own);
             iw_router_root_path(r, &selfk, &root, &own);
             path_assign(&nt.info.path, &own);

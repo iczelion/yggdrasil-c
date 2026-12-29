@@ -131,9 +131,9 @@ int iw_crypto_verify(const iw_pubkey *key,
 int iw_ed25519_public_to_curve25519(const iw_pubkey *ed_public,
                                     uint8_t curve_public[IW_CURVE25519_KEY_SIZE])
 {
-    if (ed_public == NULL || curve_public == NULL ||
-        !iw_pubkey_valid(ed_public->b))
+    if (ed_public == NULL || curve_public == NULL)
         return -1;
+    /* Go e2c conversion never validates the key (IW2-21). */
     return iw_tn_ed25519_public_to_curve25519(curve_public, ed_public->b);
 }
 

@@ -71,7 +71,7 @@ int iw_signed_packetconn_write_to(iw_signed_packetconn *spc,
     uint8_t *wire;
     iw_signature sig;
     int n;
-    if (spc == NULL || dest == NULL)
+    if (spc == NULL || dest == NULL || (len != 0 && buf == NULL))
         return IW_ERR_BAD_ADDRESS; /* Go: types.ErrBadAddress */
     wire = (uint8_t *)malloc((size_t)IW_SIG_SIZE + IW_PUBKEY_SIZE + len);
     if (wire == NULL)
@@ -117,11 +117,14 @@ static int signed_read(iw_signed_packetconn *spc, uint8_t *buf, size_t len,
         }
         size_t msg_len, need;
         iw_signature sig;
-        uint64_t budget_ms = timeout_ms;
+        uint64_t budget_ms = 0; /* 0 = block indefinitely */
         int n;
         /* IW-11: timeout_ms is the total budget across bad-packet
          * retries, not per-attempt (Go: the underlying conn deadline
-         * governs the whole ReadFrom). */
+         * governs the whole ReadFrom). The signed read deadline is
+         * propagated into the underlying timed read as well (IW2-13):
+         * checking it only between attempts would let a blocking
+         * read sail straight past the deadline. */
         if (use_timeout && timeout_ms != 0) {
             uint64_t elapsed = iw_now_ms() - start_ms;
             if (elapsed >= timeout_ms) {
@@ -130,11 +133,20 @@ static int signed_read(iw_signed_packetconn *spc, uint8_t *buf, size_t len,
             }
             budget_ms = timeout_ms - elapsed;
         }
-        n = use_timeout ? iw_packetconn_read_from_ex(spc->pc, scratch,
-                                                     len, &from,
-                                                     budget_ms)
-                        : iw_packetconn_read_from(spc->pc, scratch,
-                                                  len, &from);
+        if (spc->read_deadline_ms != 0) {
+            uint64_t now = iw_now_ms();
+            if (now >= spc->read_deadline_ms) {
+                result = -IW_ERR_TIMEOUT;
+                break;
+            }
+            if (budget_ms == 0 || spc->read_deadline_ms - now < budget_ms)
+                budget_ms = spc->read_deadline_ms - now;
+        }
+        n = budget_ms != 0 ? iw_packetconn_read_from_ex(spc->pc, scratch,
+                                                       len, &from,
+                                                       budget_ms)
+                           : iw_packetconn_read_from(spc->pc, scratch,
+                                                     len, &from);
         if (n < 0) {
             result = n; /* Go: propagate the underlying error */
             break;
@@ -230,7 +242,7 @@ uint64_t iw_signed_packetconn_mtu(iw_signed_packetconn *spc)
     if (spc == NULL)
         return 0;
     mtu = iw_packetconn_mtu(spc->pc);
-    return mtu >= IW_SIG_SIZE ? mtu - IW_SIG_SIZE : 0;
+    return mtu - IW_SIG_SIZE; /* Go: plain uint64 sub */
 }
 
 iw_packetconn *iw_signed_packetconn_underlying(iw_signed_packetconn *spc)
