@@ -2,6 +2,7 @@
  * by one event-loop timer (10 ms); Yggdrasil datagrams enter through
  * ygg_udp_forward_input() from the gateway receive path. */
 #include "yggstack/udp_forward.h"
+#include "ironwood/iw_crypto.h"
 #include "ironwood/iw_platform.h"
 #include "yggdrasil/addr.h"
 
@@ -28,7 +29,7 @@ typedef int fwd_socket;
 
 #define UDPFWD_POLL_INTERVAL_MS 2u /* was 10ms (T13) */
 #define UDPFWD_SEGMENT_CAPACITY 65535u
-#define UDPFWD_FLOW_PORT_BASE 41000u
+#define UDPFWD_FLOW_PORT_BASE 16000u /* gVisor ports.firstEphemeral */
 
 typedef struct udpfwd_entry {
     ygg_udp_forward_spec spec;
@@ -369,6 +370,15 @@ static udpfwd_flow *flow_alloc(ygg_udp_forward_mgr *mgr, int remote,
     size_t i;
     uint16_t port = UDPFWD_FLOW_PORT_BASE;
     udpfwd_flow *flow;
+    {
+        /* Random starting point like gVisor PickEphemeralPort; the
+         * taken-check below then probes upward for a free port. */
+        uint8_t random_start[2];
+        iw_random_bytes(random_start, sizeof random_start);
+        port = (uint16_t)(UDPFWD_FLOW_PORT_BASE +
+                          (((unsigned)random_start[0] << 8) | random_start[1]) %
+                              (65535u - UDPFWD_FLOW_PORT_BASE + 1u));
+    }
     for (i = 0; i < YGG_UDP_FORWARD_MAX_FLOWS; i++) {
         if (!mgr->flows[i].used) {
             flow = &mgr->flows[i];

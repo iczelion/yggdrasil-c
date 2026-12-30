@@ -34,8 +34,11 @@ size_t ygg_dns_build_aaaa_query(uint8_t *out, size_t capacity, uint16_t txid,
 int ygg_dns_parse_aaaa_response(const uint8_t *message, size_t length,
                                 uint16_t expected_txid, uint8_t address_out[16]);
 
-/* Async AAAA resolver over the project UDP stack: one query in flight,
- * retransmitted every second for five seconds, with a tiny result cache. */
+/* Async resolver mirroring Go's pure-Go net.Resolver (YS-18/19):
+ * /etc/hosts first, then /etc/resolv.conf candidates with Go attempt
+ * and timeout semantics; no result cache (concurrent identical names
+ * share one in-flight lookup). Error kinds below render into Go
+ * DNSError text ("lookup <name> on <server>: <text>"). */
 typedef struct ygg_dns_resolver ygg_dns_resolver;
 
 typedef int (*ygg_dns_send_fn)(void *context, uint16_t source_port,
@@ -48,10 +51,40 @@ void ygg_dns_resolver_destroy(ygg_dns_resolver *resolver);
 
 #define YGG_DNS_RESOLVER_BUSY (-2)
 
-/* Start resolving `hostname` at server:port. Returns 1 when accepted
- * (poll for the result; a query for the same name joins the one already
- * in flight), YGG_DNS_RESOLVER_BUSY only when DNS_MAX_PENDING queries are
- * already running, 0 on argument errors. Cache hits complete immediately. */
+/* Optional TCP transport for the DNS-over-TCP retry after a truncated
+ * (TC) UDP response on the -nameserver path (Go's exchange() retries
+ * over TCP with the same ID and a fresh timeout). connect() hands back
+ * an opaque connection that state()/write()/read() drive without
+ * blocking; close() takes ownership of it (the transport finishes and
+ * releases it asynchronously). Callbacks receive the context passed to
+ * ygg_dns_resolver_create. */
+#define YGG_DNS_TCP_OK 0
+#define YGG_DNS_TCP_WOULD_BLOCK 1
+#define YGG_DNS_TCP_EOF 2
+#define YGG_DNS_TCP_ERR_REFUSED (-1)
+#define YGG_DNS_TCP_ERR_TIMEOUT (-2)
+#define YGG_DNS_TCP_ERR_RESET (-3)
+#define YGG_DNS_TCP_ERR_OTHER (-4)
+#define YGG_DNS_TCP_STATE_CONNECTING 0
+#define YGG_DNS_TCP_STATE_ESTABLISHED 1
+#define YGG_DNS_TCP_STATE_FAILED 2
+#define YGG_DNS_TCP_STATE_CLOSED 3
+
+typedef struct ygg_dns_tcp_ops {
+    int (*connect)(void *context, const uint8_t destination[16],
+                   uint16_t port, uint64_t now_ms, void **connection_out);
+    int (*state)(void *context, void *connection, int *error_out);
+    int (*write)(void *context, void *connection, const uint8_t *data,
+                 size_t length, uint64_t now_ms, size_t *accepted_out);
+    int (*read)(void *context, void *connection, uint8_t *buffer,
+                size_t capacity, uint64_t now_ms, size_t *received_out);
+    uint16_t (*local_port)(void *context, void *connection);
+    void (*close)(void *context, void *connection, uint64_t now_ms);
+} ygg_dns_tcp_ops;
+
+/* Start resolving `hostname` via server:port over the ygg UDP stack.
+ * Returns 1 when accepted (poll for the result; a query for the same
+ * name joins the one already in flight), 0 on argument errors. */
 int ygg_dns_resolver_start(ygg_dns_resolver *resolver, const char *hostname,
                            const uint8_t server[16], uint16_t server_port);
 
@@ -59,17 +92,46 @@ int ygg_dns_resolver_start(ygg_dns_resolver *resolver, const char *hostname,
 #define YGG_DNS_RESOLVER_DONE 1
 #define YGG_DNS_RESOLVER_FAILED (-1)
 
-/* Start a host-system resolution of `hostname` on a worker thread (the
- * -nameserver-unset fallback) and cache the result. Returns 1 when the
- * result is cached, running, or newly started; 0 on argument errors or
- * when every worker slot is busy. */
+typedef enum ygg_dns_lookup_error {
+    YGG_DNS_LOOKUP_OK = 0,
+    YGG_DNS_LOOKUP_NO_SUCH_HOST = 1, /* errNoSuchHost */
+    YGG_DNS_LOOKUP_NO_SUITABLE = 2,  /* AddrError: no suitable address */
+    YGG_DNS_LOOKUP_TIMEOUT = 3,      /* "i/o timeout" */
+    YGG_DNS_LOOKUP_MISBEHAVING = 4,  /* SERVFAIL / other RCODE */
+    YGG_DNS_LOOKUP_LAME = 5,         /* "lame referral" */
+    YGG_DNS_LOOKUP_TRANSPORT = 6     /* socket-level error, text follows */
+} ygg_dns_lookup_error;
+
+/* Start a host resolution of `hostname` (the -nameserver-unset path:
+ * Go-model exchanges against /etc/resolv.conf servers on a worker
+ * thread). Returns 1 when running or newly started; 0 on argument
+ * errors. */
 int ygg_dns_resolver_start_host(ygg_dns_resolver *resolver,
                                 const char *hostname);
 
-/* Poll the query for `hostname`; drives retransmission/timeout. Reports
+/* Tell the resolver the local node address (only used to render Go's
+ * gonet-style read-timeout text on the nameserver path). */
+void ygg_dns_resolver_set_local_addr(ygg_dns_resolver *resolver,
+                                     const uint8_t address[16]);
+
+/* Install the TCP transport used for TC retries on the nameserver
+ * path. Without one, a TC response counts as a temporary error. */
+void ygg_dns_resolver_set_tcp_transport(ygg_dns_resolver *resolver,
+                                        const ygg_dns_tcp_ops *ops);
+
+/* Poll the query for `hostname`; drives exchanges/timeouts. Reports
  * DONE/FAILED for that name only, PENDING while in flight (or unknown). */
 int ygg_dns_resolver_poll(ygg_dns_resolver *resolver, uint64_t now_ms,
                           const char *hostname, uint8_t address_out[16]);
+
+/* Poll variant that also reports the Go DNSError components on failure:
+ * error kind, the resolv.conf server string it was attributed to
+ * (possibly empty), and the trailing error text. */
+int ygg_dns_resolver_poll_ex(ygg_dns_resolver *resolver, uint64_t now_ms,
+                             const char *hostname, uint8_t address_out[16],
+                             int *error_kind_out, char *server_out,
+                             size_t server_capacity, char *error_text_out,
+                             size_t error_text_capacity);
 
 /* Feed one received UDP payload. Returns 1 when it completed the query. */
 int ygg_dns_resolver_input(ygg_dns_resolver *resolver,

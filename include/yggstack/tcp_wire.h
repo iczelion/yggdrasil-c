@@ -49,6 +49,8 @@ typedef struct ygg_tcp_options {
     int has_timestamp;
     uint32_t timestamp_value;
     uint32_t timestamp_echo;
+    int sack_block_count; /* first <=4 blocks are stored */
+    uint32_t sack_blocks[4][2]; /* [start, end) sequence ranges */
 } ygg_tcp_options;
 
 /* Parse and validate the TCP checksum against the IPv6 pseudo-header. */

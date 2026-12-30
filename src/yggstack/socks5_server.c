@@ -108,6 +108,12 @@ typedef struct socks5_client {
     int close_after_flush;
 } socks5_client;
 
+typedef struct dns_tcp_pending dns_tcp_pending;
+struct dns_tcp_pending {
+    ygg_tcp_conn *connection;
+    dns_tcp_pending *next;
+};
+
 struct ygg_socks5_server {
     ygg_event_loop *loop;
     ygg_tcp_stack *stack;
@@ -123,6 +129,7 @@ struct ygg_socks5_server {
     uint8_t nameserver_addr[16];
     uint16_t nameserver_port;
     ygg_dns_resolver *resolver;
+    dns_tcp_pending *dns_tcp_pending_conns;
     ygg_socks5_log_fn log_fn;
     void *log_ctx;
     socks_socket listener;
@@ -349,32 +356,80 @@ static void resolv_conf_server(char *output, size_t capacity)
 #endif
 }
 
+/* Last resolver failure (Go DNSError components), stashed by the
+ * resolve call sites for log_resolve_failure. The SOCKS server is
+ * cooperative/single-threaded, so file-scope state is safe here. */
+static int resolve_last_kind;
+static char resolve_last_server[64];
+static char resolve_last_text[128];
+
+static void resolve_last_clear(void)
+{
+    resolve_last_kind = 0;
+    resolve_last_server[0] = '\0';
+    resolve_last_text[0] = '\0';
+}
+
+static void resolve_last_store(int kind, const char *server,
+                               const char *text)
+{
+    resolve_last_kind = kind;
+    (void)snprintf(resolve_last_server, sizeof resolve_last_server, "%s",
+                   server != NULL ? server : "");
+    (void)snprintf(resolve_last_text, sizeof resolve_last_text, "%s",
+                   text != NULL ? text : "");
+}
+
 /* The inner error of things-go's "failed to resolve destination":
  * exact for .pk.ygg hex errors; for ordinary names the Go resolver's
- * no-such-host form (timeout spellings remain environment-specific
- * and are accepted as divergent, TODO T21). */
+ * DNSError text for the failure that just happened (YS-18/19). */
 static void log_resolve_failure(ygg_socks5_server *server,
                                 const char *domain)
 {
     char inner[160];
-    char quoted[512];
+    char quoted[1200];
     char dns_server[96];
-    char message[768];
+    char dns_error[800];
+    char message[2200];
     if (format_pkygg_hex_error(domain, inner, sizeof inner)) {
         (void)snprintf(message, sizeof message, "%s", inner);
     } else {
         go_quote_name(domain, quoted, sizeof quoted);
-        resolv_conf_server(dns_server, sizeof dns_server);
-        (void)snprintf(message, sizeof message,
-                       "failed to lookup %s: lookup %s on %s: no such host",
-                       quoted, domain, dns_server);
-        /* types.NameResolver also prints the failure to stdout
-         * unconditionally (fmt.Println, any loglevel; TODO T20).
-         * The timeout spelling remains environment-specific. */
-        (void)printf("failed to lookup %s due to error: lookup %s on %s: "
-                     "no such host\n",
-                     domain, domain, dns_server);
-        (void)fflush(stdout);
+        if (resolve_last_kind == YGG_DNS_LOOKUP_NO_SUITABLE) {
+            /* AddrError text (filterAddrList): "address <host>: ..." */
+            (void)snprintf(message, sizeof message,
+                           "address %s: no suitable address found", domain);
+            /* types.NameResolver prints failures to stdout too. */
+            (void)printf("failed to lookup %s due to error: address %s: "
+                         "no suitable address found\n",
+                         domain, domain);
+            (void)fflush(stdout);
+        } else if (resolve_last_kind != 0) {
+            if (resolve_last_server[0] != '\0')
+                (void)snprintf(dns_error, sizeof dns_error,
+                               "lookup %s on %s: %s", domain,
+                               resolve_last_server, resolve_last_text);
+            else
+                (void)snprintf(dns_error, sizeof dns_error, "lookup %s: %s",
+                               domain, resolve_last_text);
+            (void)snprintf(message, sizeof message,
+                           "failed to lookup %s: %s", quoted, dns_error);
+            /* types.NameResolver also prints the failure to stdout
+             * unconditionally (fmt.Println, any loglevel). */
+            (void)printf("failed to lookup %s due to error: %s\n", domain,
+                         dns_error);
+            (void)fflush(stdout);
+        } else {
+            resolv_conf_server(dns_server, sizeof dns_server);
+            (void)snprintf(message, sizeof message,
+                           "failed to lookup %s: lookup %s on %s: "
+                           "no such host",
+                           quoted, domain, dns_server);
+            (void)printf("failed to lookup %s due to error: lookup %s on "
+                         "%s: no such host\n",
+                         domain, domain, dns_server);
+            (void)fflush(stdout);
+        }
     }
     socks_logf(server, "server: failed to resolve destination[%s], %s",
                domain, message);
@@ -890,7 +945,7 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
             int pending = 0;
             if (!resolve_target(client->server, hostname, destination,
                                 &pending))
-                return 0; /* dropped; the query warms the resolver cache */
+                return 0; /* dropped; the lookup continues (singleflight) */
         }
         destination_port = read_u16be(data + 5 + domain_length);
         header_length = domain_length + 7;
@@ -1410,6 +1465,170 @@ static void client_fail_connect(socks5_client *client,
     client_close_after_flush(client);
 }
 
+
+/* ---- DNS TCP transport (TC retry on the -nameserver path) ---- */
+
+static int server_dns_tcp_map(ygg_tcp_stack_result result)
+{
+    switch (result) {
+    case YGG_TCP_STACK_OK:
+        return YGG_DNS_TCP_OK;
+    case YGG_TCP_STACK_WOULD_BLOCK:
+        return YGG_DNS_TCP_WOULD_BLOCK;
+    case YGG_TCP_STACK_EOF:
+        return YGG_DNS_TCP_EOF;
+    case YGG_TCP_STACK_ERR_RESET:
+    case YGG_TCP_STACK_ERR_ARGUMENT:
+        return YGG_DNS_TCP_ERR_REFUSED;
+    case YGG_TCP_STACK_ERR_TIMEOUT:
+        return YGG_DNS_TCP_ERR_TIMEOUT;
+    default:
+        return YGG_DNS_TCP_ERR_OTHER;
+    }
+}
+
+static int server_dns_tcp_connect(void *context,
+                                  const uint8_t destination[16],
+                                  uint16_t port, uint64_t now_ms,
+                                  void **connection_out)
+{
+    ygg_socks5_server *server = (ygg_socks5_server *)context;
+    ygg_tcp_conn *connection = NULL;
+    ygg_tcp_stack_result result;
+    *connection_out = NULL;
+    result = ygg_tcp_connect(server->stack, destination, port, 0, now_ms,
+                             &connection);
+    if (result != YGG_TCP_STACK_OK) {
+        if (connection != NULL) {
+            (void)ygg_tcp_close(connection, now_ms);
+            if (ygg_tcp_conn_get_state(connection) ==
+                    YGG_TCP_STATE_CLOSED ||
+                ygg_tcp_conn_get_state(connection) ==
+                    YGG_TCP_STATE_FAILED)
+                (void)ygg_tcp_conn_release(connection);
+        }
+        return server_dns_tcp_map(result);
+    }
+    *connection_out = connection;
+    return YGG_DNS_TCP_OK;
+}
+
+static int server_dns_tcp_state(void *context, void *connection_opaque,
+                                int *error_out)
+{
+    ygg_tcp_conn *connection = (ygg_tcp_conn *)connection_opaque;
+    (void)context;
+    if (error_out != NULL)
+        *error_out = YGG_DNS_TCP_ERR_OTHER;
+    switch (ygg_tcp_conn_get_state(connection)) {
+    case YGG_TCP_STATE_SYN_SENT:
+    case YGG_TCP_STATE_SYN_RECEIVED:
+        return YGG_DNS_TCP_STATE_CONNECTING;
+    case YGG_TCP_STATE_FAILED:
+    case YGG_TCP_STATE_CLOSED:
+        if (error_out != NULL)
+            *error_out = server_dns_tcp_map(
+                ygg_tcp_conn_get_error(connection));
+        return ygg_tcp_conn_get_state(connection) == YGG_TCP_STATE_FAILED
+                   ? YGG_DNS_TCP_STATE_FAILED
+                   : YGG_DNS_TCP_STATE_CLOSED;
+    default:
+        return YGG_DNS_TCP_STATE_ESTABLISHED;
+    }
+}
+
+static int server_dns_tcp_write(void *context, void *connection_opaque,
+                                const uint8_t *data, size_t length,
+                                uint64_t now_ms, size_t *accepted_out)
+{
+    ygg_tcp_conn *connection = (ygg_tcp_conn *)connection_opaque;
+    size_t accepted = 0;
+    (void)context;
+    if (accepted_out != NULL)
+        *accepted_out = 0;
+    ygg_tcp_stack_result result =
+        ygg_tcp_write(connection, data, length, &accepted, now_ms);
+    if (accepted_out != NULL)
+        *accepted_out = accepted;
+    return server_dns_tcp_map(result);
+}
+
+static int server_dns_tcp_read(void *context, void *connection_opaque,
+                               uint8_t *buffer, size_t capacity,
+                               uint64_t now_ms, size_t *received_out)
+{
+    ygg_tcp_conn *connection = (ygg_tcp_conn *)connection_opaque;
+    size_t received = 0;
+    (void)context;
+    if (received_out != NULL)
+        *received_out = 0;
+    ygg_tcp_stack_result result =
+        ygg_tcp_read(connection, buffer, capacity, &received, now_ms);
+    if (received_out != NULL)
+        *received_out = received;
+    return server_dns_tcp_map(result);
+}
+
+static uint16_t server_dns_tcp_local_port(void *context,
+                                          void *connection_opaque)
+{
+    (void)context;
+    return ygg_tcp_conn_local_port((ygg_tcp_conn *)connection_opaque);
+}
+
+/* Ownership transfers here: initiate the close and either release at
+ * once (terminal state) or park the connection on the pending list,
+ * where the server timer releases it once the stack settles. */
+static void server_dns_tcp_close(void *context, void *connection_opaque,
+                                 uint64_t now_ms)
+{
+    ygg_socks5_server *server = (ygg_socks5_server *)context;
+    ygg_tcp_conn *connection = (ygg_tcp_conn *)connection_opaque;
+    ygg_tcp_conn_state state;
+    dns_tcp_pending *pending;
+    if (server == NULL || connection == NULL)
+        return;
+    state = ygg_tcp_conn_get_state(connection);
+    if (state == YGG_TCP_STATE_ESTABLISHED ||
+        state == YGG_TCP_STATE_CLOSE_WAIT ||
+        state == YGG_TCP_STATE_SYN_SENT ||
+        state == YGG_TCP_STATE_SYN_RECEIVED)
+        (void)ygg_tcp_close(connection, now_ms);
+    state = ygg_tcp_conn_get_state(connection);
+    if (state == YGG_TCP_STATE_CLOSED || state == YGG_TCP_STATE_FAILED) {
+        (void)ygg_tcp_conn_release(connection);
+        return;
+    }
+    pending = (dns_tcp_pending *)malloc(sizeof *pending);
+    if (pending == NULL)
+        return; /* the supplied stack reclaims it when destroyed */
+    pending->connection = connection;
+    pending->next = server->dns_tcp_pending_conns;
+    server->dns_tcp_pending_conns = pending;
+}
+
+static const ygg_dns_tcp_ops server_dns_tcp_ops = {
+    server_dns_tcp_connect, server_dns_tcp_state, server_dns_tcp_write,
+    server_dns_tcp_read, server_dns_tcp_local_port, server_dns_tcp_close};
+
+static void server_reap_dns_tcp_pending(ygg_socks5_server *server)
+{
+    dns_tcp_pending **link = &server->dns_tcp_pending_conns;
+    while (*link != NULL) {
+        dns_tcp_pending *pending = *link;
+        ygg_tcp_conn_state state =
+            ygg_tcp_conn_get_state(pending->connection);
+        if (state == YGG_TCP_STATE_CLOSED ||
+            state == YGG_TCP_STATE_FAILED) {
+            *link = pending->next;
+            (void)ygg_tcp_conn_release(pending->connection);
+            free(pending);
+        } else {
+            link = &pending->next;
+        }
+    }
+}
+
 static int server_dns_send(void *context, uint16_t source_port,
                            const uint8_t destination[16],
                            uint16_t destination_port,
@@ -1446,7 +1665,13 @@ static int resolve_target(ygg_socks5_server *server, const char *hostname,
     int start;
     int status;
     uint8_t result[16];
+    int error_kind = 0;
+    char error_server[64];
+    char error_text[128];
     *pending_out = 0;
+    resolve_last_clear();
+    error_server[0] = '\0';
+    error_text[0] = '\0';
     if (ygg_dns_parse_pkygg(hostname, destination))
         return 1;
     {
@@ -1483,15 +1708,20 @@ static int resolve_target(ygg_socks5_server *server, const char *hostname,
         if (ygg_dns_resolver_start_host(server->resolver, hostname) == 0)
             return 0;
         *pending_out = 1;
-        status = ygg_dns_resolver_poll(server->resolver, iw_now_ms(),
-                                       hostname, result);
+        status = ygg_dns_resolver_poll_ex(server->resolver, iw_now_ms(),
+                                          hostname, result, &error_kind,
+                                          error_server,
+                                          sizeof error_server, error_text,
+                                          sizeof error_text);
         if (status == YGG_DNS_RESOLVER_DONE) {
             *pending_out = 0;
             memcpy(destination, result, 16);
             return 1;
         }
-        if (status == YGG_DNS_RESOLVER_FAILED)
+        if (status == YGG_DNS_RESOLVER_FAILED) {
             *pending_out = 0;
+            resolve_last_store(error_kind, error_server, error_text);
+        }
         return 0;
     }
     start = ygg_dns_resolver_start(server->resolver, hostname,
@@ -1499,14 +1729,18 @@ static int resolve_target(ygg_socks5_server *server, const char *hostname,
                                    server->nameserver_port);
     if (start == 0)
         return 0;
-    status = ygg_dns_resolver_poll(server->resolver, iw_now_ms(), hostname,
-                                   result);
+    status = ygg_dns_resolver_poll_ex(server->resolver, iw_now_ms(), hostname,
+                                      result, &error_kind, error_server,
+                                      sizeof error_server, error_text,
+                                      sizeof error_text);
     if (status == YGG_DNS_RESOLVER_DONE) {
         memcpy(destination, result, 16);
         return 1;
     }
-    if (status == YGG_DNS_RESOLVER_FAILED)
+    if (status == YGG_DNS_RESOLVER_FAILED) {
+        resolve_last_store(error_kind, error_server, error_text);
         return 0;
+    }
     *pending_out = 1;
     return 0;
 }
@@ -1874,23 +2108,33 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
     if (client->phase == CLIENT_RESOLVING) {
         uint8_t destination[16];
         int status;
-        if (now_ms - client->resolve_started_ms >= 15000u)
-            status = YGG_DNS_RESOLVER_FAILED;
-        else if (client->server->nameserver_set) {
+        int error_kind = 0;
+        char error_server[64];
+        char error_text[128];
+        /* No artificial deadline: Go waits for its resolver (context
+         * cancellation only when the SOCKS connection itself dies). */
+        resolve_last_clear();
+        error_server[0] = '\0';
+        error_text[0] = '\0';
+        if (client->server->nameserver_set) {
             (void)ygg_dns_resolver_start(client->server->resolver,
                                          client->resolve_domain,
                                          client->server->nameserver_addr,
                                          client->server->nameserver_port);
-            status = ygg_dns_resolver_poll(client->server->resolver, now_ms,
-                                           client->resolve_domain,
-                                           destination);
+            status = ygg_dns_resolver_poll_ex(
+                client->server->resolver, now_ms, client->resolve_domain,
+                destination, &error_kind, error_server,
+                sizeof error_server, error_text, sizeof error_text);
         } else {
             (void)ygg_dns_resolver_start_host(client->server->resolver,
                                               client->resolve_domain);
-            status = ygg_dns_resolver_poll(client->server->resolver, now_ms,
-                                           client->resolve_domain,
-                                           destination);
+            status = ygg_dns_resolver_poll_ex(
+                client->server->resolver, now_ms, client->resolve_domain,
+                destination, &error_kind, error_server,
+                sizeof error_server, error_text, sizeof error_text);
         }
+        if (status == YGG_DNS_RESOLVER_FAILED)
+            resolve_last_store(error_kind, error_server, error_text);
         if (status == YGG_DNS_RESOLVER_DONE) {
             if (client->resolve_for_associate) {
                 ygg_socks5_request assoc_request;
@@ -2054,6 +2298,7 @@ static void server_poll_timer(ygg_event_loop *loop, ygg_event_id timer_id,
     if (server->closed)
         return;
     (void)ygg_tcp_stack_tick(server->stack, now_ms);
+    server_reap_dns_tcp_pending(server);
     for (i = 0; i < YGG_SOCKS5_SERVER_MAX_SESSIONS; i++) {
         socks5_client *client = server->sessions[i];
         if (client == NULL)
@@ -2422,6 +2667,12 @@ static ygg_socks5_server *server_allocate(ygg_event_loop *loop,
         return NULL;
     }
     server->resolver = ygg_dns_resolver_create(server_dns_send, server);
+    if (server->resolver != NULL)
+        ygg_dns_resolver_set_local_addr(
+            server->resolver, ygg_netif_address(server->netif));
+    if (server->resolver != NULL)
+        ygg_dns_resolver_set_tcp_transport(server->resolver,
+                                           &server_dns_tcp_ops);
     if (server->resolver == NULL) {
         free(server->udp_host_buffer);
         free(server->udp_segment_buffer);
@@ -2438,6 +2689,11 @@ static void server_free_unstarted(ygg_socks5_server *server)
     free(server->udp_segment_buffer);
     free(server->udp_packet_buffer);
     ygg_dns_resolver_destroy(server->resolver);
+    while (server->dns_tcp_pending_conns != NULL) {
+        dns_tcp_pending *pending = server->dns_tcp_pending_conns;
+        server->dns_tcp_pending_conns = pending->next;
+        free(pending); /* the connection stays with the TCP stack */
+    }
     free(server);
 }
 
@@ -2569,6 +2825,11 @@ void ygg_socks5_server_destroy(ygg_socks5_server *server)
     free(server->udp_packet_buffer);
     ygg_dns_resolver_destroy(server->resolver);
     server->resolver = NULL;
+    while (server->dns_tcp_pending_conns != NULL) {
+        dns_tcp_pending *pending = server->dns_tcp_pending_conns;
+        server->dns_tcp_pending_conns = pending->next;
+        free(pending); /* the connection stays with the TCP stack */
+    }
     free(server);
 }
 

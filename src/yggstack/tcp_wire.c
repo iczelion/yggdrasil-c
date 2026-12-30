@@ -159,6 +159,17 @@ ygg_tcp_result ygg_tcp_options_parse(const uint8_t *options,
         case 5: /* SACK blocks: 2 bytes plus one or more 8-byte blocks */
             if (length < 10 || ((length - 2u) & 7u) != 0)
                 return YGG_TCP_ERR_OPTIONS;
+            {
+                size_t nb = ((size_t)length - 2u) / 8u;
+                size_t b;
+                for (b = 0; b < nb && out->sack_block_count < 4; b++) {
+                    out->sack_blocks[out->sack_block_count][0] =
+                        get_u32be(options + i + 2u + b * 8u);
+                    out->sack_blocks[out->sack_block_count][1] =
+                        get_u32be(options + i + 6u + b * 8u);
+                    out->sack_block_count++;
+                }
+            }
             break;
         case 8: /* Timestamps */
             if (length != 10 || out->has_timestamp)
