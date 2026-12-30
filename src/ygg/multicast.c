@@ -524,8 +524,14 @@ static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
                     probe->addrs[probe->addr_count].is_v6 = 1;
                     memcpy(probe->addrs[probe->addr_count].addr,
                            &sa6->sin6_addr, 16);
+#if _WIN32_WINNT >= 0x0600
                     probe->addrs[probe->addr_count].prefix =
                         (uint8_t)uni->OnLinkPrefixLength;
+#else
+                    /* XP unicast struct has no OnLinkPrefixLength;
+                     * prefix is only used for the debug log line. */
+                    probe->addrs[probe->addr_count].prefix = 64;
+#endif
                     probe->addr_count++;
                     if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr) && !found) {
                         memcpy(probe->link_local, &sa6->sin6_addr, 16);
@@ -537,8 +543,12 @@ static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
                     probe->addrs[probe->addr_count].is_v6 = 0;
                     memcpy(probe->addrs[probe->addr_count].addr, &sa4->sin_addr,
                            4);
+#if _WIN32_WINNT >= 0x0600
                     probe->addrs[probe->addr_count].prefix =
                         (uint8_t)uni->OnLinkPrefixLength;
+#else
+                    probe->addrs[probe->addr_count].prefix = 32;
+#endif
                     probe->addr_count++;
                 }
             }

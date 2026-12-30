@@ -1,6 +1,7 @@
 /* yggdrasil-c: PPROFLISTEN debug HTTP server. See pprof.h. */
 #include "yggdrasil/pprof.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,60 @@ typedef int pfd_t;
 #define PINVALID (-1)
 #define P_CLOSESOCK(s) close(s)
 #endif
+/* XP (0x0501) ws2_32 has no inet_pton/inet_ntop (Vista+); map them
+ * to the WSAStringToAddressA/WSAAddressToStringA forms. */
+#if defined(_WIN32) && defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
+static int pprof_inet_pton(int af, const char *src, void *dst)
+{
+    union {
+        struct sockaddr sa;
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } u;
+    int len = (int)sizeof u;
+    if (WSAStringToAddressA((LPSTR)src, af, NULL, &u.sa, &len) != 0)
+        return 0;
+    if (af == AF_INET) {
+        memcpy(dst, &u.v4.sin_addr, sizeof u.v4.sin_addr);
+        return 1;
+    }
+    if (af == AF_INET6) {
+        memcpy(dst, &u.v6.sin6_addr, sizeof u.v6.sin6_addr);
+        return 1;
+    }
+    return 0;
+}
+
+static const char *pprof_inet_ntop(int af, const void *src, char *dst,
+                                      size_t size)
+{
+    union {
+        struct sockaddr sa;
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } u;
+    DWORD len = (DWORD)size;
+    memset(&u, 0, sizeof u);
+    if (af == AF_INET) {
+        u.v4.sin_family = AF_INET;
+        memcpy(&u.v4.sin_addr, src, sizeof u.v4.sin_addr);
+    } else if (af == AF_INET6) {
+        u.v6.sin6_family = AF_INET6;
+        memcpy(&u.v6.sin6_addr, src, sizeof u.v6.sin6_addr);
+    } else {
+        return NULL;
+    }
+    if (WSAAddressToStringA(&u.sa,
+                            af == AF_INET ? (int)sizeof u.v4
+                                          : (int)sizeof u.v6,
+                            NULL, dst, &len) != 0)
+        return NULL;
+    return dst;
+}
+#define inet_pton pprof_inet_pton
+#define inet_ntop pprof_inet_ntop
+#endif
+
 
 static int g_argc;
 static char **g_argv;
