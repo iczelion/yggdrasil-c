@@ -17,11 +17,35 @@ typedef struct ygg_pending_buffer {
     uint64_t queued_at_ms;
 } ygg_pending_buffer;
 
+#define YGG_NETIF_FRAG_MAX 8
+#define YGG_NETIF_FRAG_TIMEOUT_MS 60000u
+#define YGG_NETIF_FRAG_CHUNK 65480u /* (65535-40-8) aligned down to 8 */
+
+typedef struct ygg_frag_entry {
+    int used;
+    uint8_t source[16];
+    uint8_t destination[16];
+    uint32_t identification;
+    uint64_t created_ms;
+    uint8_t header[YGG_IP6_HEADER_SIZE];
+    uint8_t frag_next_header;
+    int have_first;
+    int have_last;
+    size_t total_len;
+    uint8_t *data; /* 65535-byte payload assembly buffer */
+    uint8_t *cover; /* 65535 coverage bits */
+} ygg_frag_entry;
+
 struct ygg_netif {
     uint8_t local_key[32];
     uint8_t address[YGG_ADDR_SIZE];
     uint8_t subnet[YGG_SUBNET_SIZE];
     uint32_t mtu;
+    uint32_t packet_cap;
+    int reassemble;
+    uint32_t frag_id;
+    uint8_t *frag_scratch; /* 65575 bytes: fragment build / assembly */
+    ygg_frag_entry frags[YGG_NETIF_FRAG_MAX];
     ygg_netif_route_fn route;
     ygg_netif_transmit_fn transmit;
     ygg_netif_receive_fn receive;
@@ -159,6 +183,7 @@ ygg_netif *ygg_netif_create(const uint8_t local_key[32], uint32_t mtu,
     ygg_addr_for_key(local_key, netif->address);
     ygg_subnet_for_key(local_key, netif->subnet);
     netif->mtu = mtu;
+    netif->packet_cap = mtu;
     netif->route = route;
     netif->transmit = transmit;
     netif->receive = receive;
@@ -172,7 +197,179 @@ void ygg_netif_destroy(ygg_netif *netif)
         return;
     pending_buffers_free(netif->pending_addr_head);
     pending_buffers_free(netif->pending_subnet_head);
+    {
+        size_t i;
+        for (i = 0; i < YGG_NETIF_FRAG_MAX; i++) {
+            free(netif->frags[i].data);
+            free(netif->frags[i].cover);
+        }
+    }
+    free(netif->frag_scratch);
     free(netif);
+}
+
+/* gVisor fragments outbound packets larger than the NIC MTU
+ * (65535 in yggstack) into 65480-byte chunks with incrementing
+ * identifications; smaller packets (and all TUN-mode traffic)
+ * pass through untouched. */
+static int transmit_maybe_frag(ygg_netif *netif, const uint8_t peer_key[32],
+                               const uint8_t *packet, size_t length)
+{
+    const uint8_t *payload;
+    size_t plen;
+    size_t offset = 0;
+    uint32_t id;
+    if (!netif->reassemble || length <= 65535u ||
+        length < YGG_IP6_HEADER_SIZE)
+        return netif->transmit(netif->context, peer_key, packet,
+                               length) == 0
+                   ? 0
+                   : -1;
+    payload = packet + YGG_IP6_HEADER_SIZE;
+    plen = length - YGG_IP6_HEADER_SIZE;
+    id = ++netif->frag_id;
+    while (offset < plen) {
+        size_t chunk = plen - offset;
+        size_t frag_len;
+        uint16_t off_field;
+        uint8_t *out = netif->frag_scratch;
+        int more;
+        if (chunk > YGG_NETIF_FRAG_CHUNK)
+            chunk = YGG_NETIF_FRAG_CHUNK;
+        more = offset + chunk < plen;
+        frag_len = YGG_IP6_HEADER_SIZE + 8u + chunk;
+        memcpy(out, packet, YGG_IP6_HEADER_SIZE);
+        out[4] = (uint8_t)((8u + chunk) >> 8);
+        out[5] = (uint8_t)(8u + chunk);
+        out[6] = YGG_IP6_NH_FRAGMENT;
+        out[YGG_IP6_HEADER_SIZE + 0u] = packet[6];
+        out[YGG_IP6_HEADER_SIZE + 1u] = 0;
+        off_field = (uint16_t)(((unsigned)(offset / 8u) << 3) |
+                               (more ? 1u : 0u));
+        out[YGG_IP6_HEADER_SIZE + 2u] = (uint8_t)(off_field >> 8);
+        out[YGG_IP6_HEADER_SIZE + 3u] = (uint8_t)off_field;
+        out[YGG_IP6_HEADER_SIZE + 4u] = (uint8_t)(id >> 24);
+        out[YGG_IP6_HEADER_SIZE + 5u] = (uint8_t)(id >> 16);
+        out[YGG_IP6_HEADER_SIZE + 6u] = (uint8_t)(id >> 8);
+        out[YGG_IP6_HEADER_SIZE + 7u] = (uint8_t)id;
+        memcpy(out + YGG_IP6_HEADER_SIZE + 8u, payload + offset, chunk);
+        if (netif->transmit(netif->context, peer_key, out, frag_len) != 0)
+            return -1;
+        offset += chunk;
+    }
+    return 0;
+}
+
+/* Feed one fragment packet. Returns 1 when a datagram completed
+ * (assembled packet in frag_scratch, *len_out set), 0 when the
+ * fragment was buffered or silently dropped (no slot, expired,
+ * malformed), -1 on allocation failure. */
+static int frag_feed(ygg_netif *netif, const uint8_t *packet, size_t length,
+                     uint64_t now_ms, size_t *len_out)
+{
+    const uint8_t *fh;
+    const uint8_t *data;
+    size_t data_len;
+    size_t byte_off;
+    uint32_t id;
+    int more;
+    ygg_frag_entry *entry = NULL;
+    size_t i;
+    if (length < YGG_IP6_HEADER_SIZE + 8u)
+        return 0;
+    fh = packet + YGG_IP6_HEADER_SIZE;
+    byte_off = (size_t)((fh[2] << 8) | fh[3]) >> 3 << 3;
+    more = (fh[3] & 1u) != 0;
+    id = ((uint32_t)fh[4] << 24) | ((uint32_t)fh[5] << 16) |
+         ((uint32_t)fh[6] << 8) | fh[7];
+    data = fh + 8;
+    data_len = length - YGG_IP6_HEADER_SIZE - 8u;
+    if (byte_off + data_len > 65535u)
+        return 0;
+    for (i = 0; i < YGG_NETIF_FRAG_MAX; i++) {
+        ygg_frag_entry *e = &netif->frags[i];
+        if (e->used &&
+            now_ms - e->created_ms >= YGG_NETIF_FRAG_TIMEOUT_MS) {
+            e->used = 0;
+            e->have_first = 0;
+            e->have_last = 0;
+        }
+        if (e->used && e->identification == id &&
+            memcmp(e->source, packet + 8, 16) == 0 &&
+            memcmp(e->destination, packet + 24, 16) == 0)
+            entry = e;
+    }
+    if (entry == NULL) {
+        for (i = 0; i < YGG_NETIF_FRAG_MAX; i++) {
+            if (!netif->frags[i].used) {
+                entry = &netif->frags[i];
+                break;
+            }
+        }
+        if (entry == NULL)
+            return 0; /* table full: silent drop like gVisor */
+        if (entry->data == NULL) {
+            entry->data = (uint8_t *)malloc(65535u);
+            entry->cover = (uint8_t *)calloc(1, 8192u);
+            if (entry->data == NULL || entry->cover == NULL)
+                return -1;
+        }
+        {
+            uint8_t *data_buf = entry->data;
+            uint8_t *cover_buf = entry->cover;
+            memset(entry, 0, sizeof *entry);
+            entry->data = data_buf;
+            entry->cover = cover_buf;
+        }
+        entry->used = 1;
+        entry->identification = id;
+        memcpy(entry->source, packet + 8, 16);
+        memcpy(entry->destination, packet + 24, 16);
+        entry->created_ms = now_ms;
+        memset(entry->cover, 0, 8192u);
+    }
+    if (byte_off == 0) {
+        memcpy(entry->header, packet, YGG_IP6_HEADER_SIZE);
+        entry->frag_next_header = fh[0];
+        entry->have_first = 1;
+    }
+    memcpy(entry->data + byte_off, data, data_len);
+    {
+        size_t b;
+        for (b = 0; b < data_len; b++) {
+            size_t pos = byte_off + b;
+            entry->cover[pos >> 3] |= (uint8_t)(1u << (pos & 7u));
+        }
+    }
+    if (!more) {
+        entry->total_len = byte_off + data_len;
+        entry->have_last = 1;
+    }
+    if (entry->have_first && entry->have_last) {
+        size_t pos;
+        int complete = 1;
+        for (pos = 0; pos < entry->total_len; pos++) {
+            if ((entry->cover[pos >> 3] & (1u << (pos & 7u))) == 0) {
+                complete = 0;
+                break;
+            }
+        }
+        if (complete) {
+            uint8_t *out = netif->frag_scratch;
+            memcpy(out, entry->header, YGG_IP6_HEADER_SIZE);
+            out[4] = (uint8_t)(entry->total_len >> 8);
+            out[5] = (uint8_t)entry->total_len;
+            out[6] = entry->frag_next_header;
+            memcpy(out + YGG_IP6_HEADER_SIZE, entry->data,
+                   entry->total_len);
+            *len_out = YGG_IP6_HEADER_SIZE + entry->total_len;
+            entry->used = 0;
+            entry->have_first = 0;
+            entry->have_last = 0;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 ygg_netif_result ygg_netif_send(ygg_netif *netif,
@@ -185,7 +382,7 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
 
     if (netif == NULL || packet == NULL)
         return YGG_NETIF_ERR_ARGUMENT;
-    if (length > netif->mtu)
+    if (length > netif->packet_cap)
         return YGG_NETIF_ERR_MTU;
     parsed = ygg_ip6_parse(packet, length, &view);
     if (parsed != YGG_IP6_OK)
@@ -220,7 +417,7 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
         return YGG_NETIF_ERR_ROUTE;
     if (memcmp(peer_key, netif->local_key, 32) == 0)
         return deliver(netif, &view, netif->local_key);
-    if (netif->transmit(netif->context, peer_key, packet, length) != 0)
+    if (transmit_maybe_frag(netif, peer_key, packet, length) != 0)
         return YGG_NETIF_ERR_TRANSPORT;
     return YGG_NETIF_OK;
 }
@@ -274,8 +471,8 @@ static size_t pending_flush_list(ygg_netif *netif,
         if (memcmp(peer_key, netif->local_key, 32) == 0)
             result = deliver(netif, &view, netif->local_key);
         else
-            result = netif->transmit(netif->context, peer_key,
-                                     buffer->data, buffer->length) == 0 ?
+            result = transmit_maybe_frag(netif, peer_key,
+                                         buffer->data, buffer->length) == 0 ?
                      YGG_NETIF_OK : YGG_NETIF_ERR_TRANSPORT;
         if (result == YGG_NETIF_OK) {
             *link = buffer->next;
@@ -308,7 +505,7 @@ ygg_netif_result ygg_netif_input(ygg_netif *netif,
 
     if (netif == NULL || from_key == NULL || packet == NULL)
         return YGG_NETIF_ERR_ARGUMENT;
-    if (length > netif->mtu) {
+    if (length > netif->packet_cap) {
         /* Go readPC: answer oversize packets with an ICMPv6 Packet
          * Too Big (MTU + first 512 bytes of the offending packet),
          * sent back via writePC. The PTB's source is the offending
@@ -349,7 +546,19 @@ ygg_netif_result ygg_netif_input(ygg_netif *netif,
         return YGG_NETIF_ERR_MTU;
     }
     parsed = ygg_ip6_parse(packet, length, &view);
-    if (parsed == YGG_IP6_ERR_FRAGMENT) {
+    if (parsed == YGG_IP6_ERR_FRAGMENT && netif->reassemble) {
+        /* gVisor reassembles fragments before endpoint delivery. */
+        size_t assembled_len = 0;
+        int fr = frag_feed(netif, packet, length, iw_now_ms(),
+                           &assembled_len);
+        if (fr < 0)
+            return YGG_NETIF_ERR_PACKET;
+        if (fr == 0)
+            return YGG_NETIF_OK; /* buffered or dropped silently */
+        parsed = ygg_ip6_parse(netif->frag_scratch, assembled_len, &view);
+        if (parsed != YGG_IP6_OK)
+            return YGG_NETIF_ERR_PACKET;
+    } else if (parsed == YGG_IP6_ERR_FRAGMENT) {
         /* Base-header fields are populated; deliver the raw packet
          * to the TUN untouched (Go readPC parity — the OS stack
          * reassembles). payload carries no upper-layer meaning. */
@@ -358,6 +567,10 @@ ygg_netif_result ygg_netif_input(ygg_netif *netif,
         view.next_header = YGG_IP6_NH_FRAGMENT;
     } else if (parsed != YGG_IP6_OK)
         return YGG_NETIF_ERR_PACKET;
+    /* gVisor's NIC (MTU 65535) drops unfragmented oversize packets
+     * instead of delivering them to endpoints (YS-09). */
+    if (netif->reassemble && parsed == YGG_IP6_OK && length > 65535u)
+        return YGG_NETIF_ERR_MTU;
     if (!ygg_addr_equal(view.destination, netif->address) &&
         !is_own_subnet(view.destination, netif->address) &&
         !address_in_subnet(view.destination, netif->subnet))
@@ -393,4 +606,19 @@ const uint8_t *ygg_netif_local_key(const ygg_netif *netif)
 uint32_t ygg_netif_mtu(const ygg_netif *netif)
 {
     return netif == NULL ? 0 : netif->mtu;
+}
+
+void ygg_netif_set_packet_cap(ygg_netif *netif, uint32_t packet_cap)
+{
+    if (netif != NULL && packet_cap > netif->mtu)
+        netif->packet_cap = packet_cap;
+}
+
+void ygg_netif_set_reassemble(ygg_netif *netif, int enabled)
+{
+    if (netif == NULL || !enabled)
+        return;
+    if (netif->frag_scratch == NULL)
+        netif->frag_scratch = (uint8_t *)malloc(65575u);
+    netif->reassemble = netif->frag_scratch != NULL;
 }

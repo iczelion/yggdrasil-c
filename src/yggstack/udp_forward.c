@@ -46,10 +46,9 @@ typedef struct udpfwd_flow {
     uint16_t client_port;
     fwd_socket host;          /* remote: socket connected to target */
     int read_poisoned;        /* remote: host recv died (Go's reverse
-                                 goroutine exited); the session is
-                                 deleted by the next failed write */
-    int read_error;
-    uint64_t last_used_ms;
+                                 goroutine exited, so replies stop);
+                                 the session lives until a write
+                                 fails (YS-12) */
 } udpfwd_flow;
 
 struct ygg_udp_forward_mgr {
@@ -311,33 +310,61 @@ static fwd_socket udp_socket_connect(const ygg_udp_forward_spec *spec,
 /* Scratch layout: [recv][segment][packet]; the payload handed to send_ygg
  * may live in the recv region, so the segment and packet regions are kept
  * strictly separate from it. */
-static int send_ygg(ygg_udp_forward_mgr *mgr, uint16_t source_port,
-                    const uint8_t destination[16], uint16_t destination_port,
-                    const void *payload, size_t payload_length)
+static int send_ygg_ex(ygg_udp_forward_mgr *mgr, uint16_t source_port,
+                       const uint8_t destination[16], uint16_t destination_port,
+                       const void *payload, size_t payload_length,
+                       const char **error_text_out)
 {
     size_t segment_length = 0, packet_length = 0;
     uint8_t *segment = mgr->packet_buffer + UDPFWD_SEGMENT_CAPACITY;
     uint8_t *packet = mgr->packet_buffer + 2u * UDPFWD_SEGMENT_CAPACITY + 16u;
     ygg_ip6_result result;
-    if (payload_length > 65507u)
+    if (payload_length > 65507u) {
+        if (error_text_out != NULL)
+            *error_text_out = "message too long";
         return 0;
+    }
     result = ygg_udp_build(segment, UDPFWD_SEGMENT_CAPACITY, &segment_length,
                            ygg_netif_address(mgr->netif), destination,
                            source_port, destination_port, payload,
                            payload_length);
-    if (result != YGG_IP6_OK)
+    if (result != YGG_IP6_OK) {
+        if (error_text_out != NULL)
+            *error_text_out = "message too long";
         return 0;
+    }
     result = ygg_ip6_build(packet, UDPFWD_SEGMENT_CAPACITY + 40u,
                            &packet_length, ygg_netif_address(mgr->netif),
                            destination, 0, 0, YGG_IP6_NH_UDP,
                            YGG_IP6_DEFAULT_HOP_LIMIT, segment, segment_length);
-    if (result != YGG_IP6_OK)
+    if (result != YGG_IP6_OK) {
+        if (error_text_out != NULL)
+            *error_text_out = "message too long";
         return 0;
-    return ygg_netif_send(mgr->netif, packet, packet_length) >= 0;
+    }
+    {
+        ygg_netif_result send_result =
+            ygg_netif_send(mgr->netif, packet, packet_length);
+        if (send_result >= 0)
+            return 1;
+        if (error_text_out != NULL)
+            *error_text_out = send_result == YGG_NETIF_ERR_MTU
+                                  ? "message too long"
+                                  : "no route to host";
+        return 0;
+    }
+}
+
+static int send_ygg(ygg_udp_forward_mgr *mgr, uint16_t source_port,
+                    const uint8_t destination[16], uint16_t destination_port,
+                    const void *payload, size_t payload_length)
+{
+    return send_ygg_ex(mgr, source_port, destination, destination_port,
+                       payload, payload_length, NULL);
 }
 
 static udpfwd_flow *flow_alloc(ygg_udp_forward_mgr *mgr, int remote,
-                               size_t entry_index, uint64_t now_ms)
+                               size_t entry_index)
 {
     size_t i;
     uint16_t port = UDPFWD_FLOW_PORT_BASE;
@@ -350,7 +377,6 @@ static udpfwd_flow *flow_alloc(ygg_udp_forward_mgr *mgr, int remote,
             flow->remote = remote;
             flow->entry_index = entry_index;
             flow->host = FWD_INVALID_SOCKET;
-            flow->last_used_ms = now_ms;
             if (!remote) {
                 /* unique ygg source port, avoiding entries and live flows */
                 size_t j;
@@ -375,25 +401,9 @@ static udpfwd_flow *flow_alloc(ygg_udp_forward_mgr *mgr, int remote,
     return NULL;
 }
 
-static void flow_gc(ygg_udp_forward_mgr *mgr, uint64_t now_ms)
-{
-    size_t i;
-    for (i = 0; i < YGG_UDP_FORWARD_MAX_FLOWS; i++) {
-        udpfwd_flow *flow = &mgr->flows[i];
-        if (flow->used &&
-            now_ms - flow->last_used_ms >= YGG_UDP_FORWARD_FLOW_IDLE_MS) {
-            if (flow->host != FWD_INVALID_SOCKET)
-                socket_close(flow->host);
-            memset(flow, 0, sizeof *flow);
-            flow->host = FWD_INVALID_SOCKET;
-        }
-    }
-}
-
 static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
 {
     ygg_udp_forward_mgr *mgr = (ygg_udp_forward_mgr *)context;
-    uint64_t now_ms = iw_now_ms();
     uint8_t *scratch = mgr->packet_buffer;
     size_t i;
     (void)loop;
@@ -428,7 +438,7 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
                 }
                 if (flow == NULL) {
                     char dotted[16];
-                    flow = flow_alloc(mgr, 0, i, now_ms);
+                    flow = flow_alloc(mgr, 0, i);
                     if (flow == NULL)
                         break;
                     flow->client_ipv4 = ntohl(client.sin_addr.s_addr);
@@ -439,15 +449,28 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
                                 "Creating new session for %s:%u", dotted,
                                 (unsigned)flow->client_port);
                 }
-                flow->last_used_ms = now_ms;
-                if (!send_ygg(mgr, flow->ygg_port, flow->ygg_addr,
-                              (uint16_t)entry->spec.ygg_port, scratch,
-                              (size_t)received)) {
-                    /* Go deletes the session when its gonet write fails
-                     * (that write effectively never fails there, so its
-                     * Debugf line is unreachable; mirror the delete). */
-                    memset(flow, 0, sizeof *flow);
-                    flow->host = FWD_INVALID_SOCKET;
+                {
+                    const char *write_error = "network is unreachable";
+                    if (!send_ygg_ex(mgr, flow->ygg_port, flow->ygg_addr,
+                                     (uint16_t)entry->spec.ygg_port, scratch,
+                                     (size_t)received, &write_error)) {
+                        /* Go: Debugf + close + delete on gonet write
+                         * failure (YS-13; effectively unreachable). */
+                        char local_text[64];
+                        char remote_text[64];
+                        format_ygg_hostport(ygg_netif_address(mgr->netif),
+                                            flow->ygg_port, local_text,
+                                            sizeof local_text);
+                        format_ygg_hostport(flow->ygg_addr,
+                                            (long long)(uint16_t)entry->spec.ygg_port,
+                                            remote_text, sizeof remote_text);
+                        udpfwd_logf(mgr, YGG_UDP_FORWARD_LOG_DEBUG,
+                                    "Cannot write from yggdrasil to udp "
+                                    "listener: \"write udp %s->%s: %s\"",
+                                    local_text, remote_text, write_error);
+                        memset(flow, 0, sizeof *flow);
+                        flow->host = FWD_INVALID_SOCKET;
+                    }
                 }
             }
         }
@@ -455,13 +478,13 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
 
     for (i = 0; i < YGG_UDP_FORWARD_MAX_FLOWS; i++) {
         udpfwd_flow *flow = &mgr->flows[i];
-        if (flow->used && flow->remote && flow->host != FWD_INVALID_SOCKET) {
+        if (flow->used && flow->remote && !flow->read_poisoned &&
+            flow->host != FWD_INVALID_SOCKET) {
             /* remote-udp: drain replies from the host target */
             int received = recv(flow->host, (char *)scratch,
                                 (int)UDPFWD_SEGMENT_CAPACITY, 0);
             if (received >= 0) {
                 udpfwd_entry *entry = &mgr->entries[flow->entry_index];
-                flow->last_used_ms = now_ms;
                 /* Go's ReverseProxyUDP drops zero-length reads (n > 0
                  * gate) on this host-to-ygg return path; mirror it. */
                 if (received > 0)
@@ -473,12 +496,10 @@ static void tick(ygg_event_loop *loop, ygg_event_id timer_id, void *context)
                  * stays until the driver write fails; mark poisoned and
                  * let the write path log + delete (cycle 10). */
                 flow->read_poisoned = 1;
-                flow->read_error = socket_last_error();
             }
         }
     }
 
-    flow_gc(mgr, now_ms);
     if (mgr->started)
         (void)ygg_event_loop_add_timer(mgr->loop, UDPFWD_POLL_INTERVAL_MS,
                                        tick, mgr, &mgr->timer_id);
@@ -584,8 +605,12 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
                           const ygg_udp_view *udp)
 {
     size_t i;
-    uint64_t now_ms = iw_now_ms();
     if (mgr == NULL || packet == NULL || udp == NULL)
+        return 0;
+
+    /* gVisor's NIC registers only the node address; datagrams to the
+     * node's subnet (or anywhere else) never reach a forward (YS-27). */
+    if (memcmp(packet->destination, ygg_netif_address(mgr->netif), 16) != 0)
         return 0;
 
     /* remote-udp listen ports */
@@ -596,6 +621,10 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
         if (!entry->spec.remote ||
             (uint16_t)entry->spec.ygg_port != udp->destination_port)
             continue;
+        /* Go remote-udp: zero-length datagrams are skipped before
+         * any session lookup/creation (YS-10). */
+        if (udp->payload_length == 0)
+            return 1;
         for (f = 0; f < YGG_UDP_FORWARD_MAX_FLOWS; f++) {
             udpfwd_flow *candidate = &mgr->flows[f];
             if (candidate->used && candidate->remote &&
@@ -609,7 +638,7 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
         if (flow == NULL) {
             char peer_text[64];
             int connect_error = 0;
-            flow = flow_alloc(mgr, 1, i, now_ms);
+            flow = flow_alloc(mgr, 1, i);
             if (flow == NULL)
                 return 1; /* consumed but dropped: table full */
             memcpy(flow->ygg_addr, packet->source, 16);
@@ -625,7 +654,6 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
                 return 1;
             }
         }
-        flow->last_used_ms = now_ms;
         if (flow->host == FWD_INVALID_SOCKET) {
             int connect_error = 0;
             flow->host = udp_socket_connect(&entry->spec, &connect_error);
@@ -637,13 +665,12 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
             }
         }
         int send_error = 0;
-        if (udp->payload_length > 0) {
-            if (flow->read_poisoned)
-                send_error = flow->read_error;
-            else if (send(flow->host, (const char *)udp->payload,
-                          (int)udp->payload_length, 0) < 0)
-                send_error = socket_last_error();
-        }
+        /* Go's driver writes regardless of the dead reverse goroutine;
+         * only an actual write failure deletes the session (YS-12). */
+        if (udp->payload_length > 0 &&
+            send(flow->host, (const char *)udp->payload,
+                 (int)udp->payload_length, 0) < 0)
+            send_error = socket_last_error();
         if (send_error != 0) {
             /* Mirror the Go driver: debug-log, close the session, drop
              * the datagram (the next one creates a fresh session). */
@@ -694,14 +721,15 @@ int ygg_udp_forward_input(ygg_udp_forward_mgr *mgr,
         entry = &mgr->entries[flow->entry_index];
         if (entry->spec.remote || entry->host == FWD_INVALID_SOCKET)
             continue;
-        /* accept replies from the target address */
-        if (memcmp(flow->ygg_addr, packet->source, 16) != 0)
+        /* accept replies from the target address:port only; Go's
+         * gonet conn is connected to the exact mapped target (YS-11) */
+        if (memcmp(flow->ygg_addr, packet->source, 16) != 0 ||
+            udp->source_port != (uint16_t)entry->spec.ygg_port)
             continue;
         memset(&client, 0, sizeof client);
         client.sin_family = AF_INET;
         client.sin_port = htons(flow->client_port);
         client.sin_addr.s_addr = htonl(flow->client_ipv4);
-        flow->last_used_ms = now_ms;
         /* Go's ReverseProxyUDP drops zero-length reads (n > 0 gate) on
          * this ygg-to-host return path; mirror it. */
         if (udp->payload_length > 0)
@@ -761,6 +789,17 @@ void ygg_udp_forward_destroy(ygg_udp_forward_mgr *mgr)
     mgr->started = 0;
     if (mgr->timer_id != 0)
         (void)ygg_event_loop_cancel_timer(mgr->loop, mgr->timer_id);
+    /* Go's remote-udp driver logs "udp readFrom error: EOF" (debug)
+     * per ReadFrom failure; the closed listener at shutdown makes it
+     * spin. Mirror the first occurrence per remote entry (YS-13). */
+    if (mgr->started) {
+        size_t i;
+        for (i = 0; i < mgr->entry_count; i++) {
+            if (mgr->entries[i].spec.remote)
+                udpfwd_logf(mgr, YGG_UDP_FORWARD_LOG_DEBUG,
+                            "udp readFrom error: EOF");
+        }
+    }
     for (i = 0; i < YGG_UDP_FORWARD_MAX_FLOWS; i++)
         if (mgr->flows[i].host != FWD_INVALID_SOCKET)
             socket_close(mgr->flows[i].host);

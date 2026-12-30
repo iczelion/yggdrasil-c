@@ -1,7 +1,8 @@
 /* yggstack-c: YggStack-style UDP port forwards over the project IPv6/UDP
  * stack. remote-udp exposes a Yggdrasil UDP port that relays to a host UDP
  * target; local-udp listens on a host UDP port and relays to a Yggdrasil
- * UDP target. Per-client flows are mapped with idle expiry. */
+ * target. Per-client flows live until a write failure deletes them
+ * (Go sync.Map sessions have no idle expiry, YS-05). */
 #ifndef YGGSTACK_UDP_FORWARD_H
 #define YGGSTACK_UDP_FORWARD_H
 
@@ -38,7 +39,6 @@ typedef struct ygg_udp_forward_spec {
 
 #define YGG_UDP_FORWARD_MAX 64u
 #define YGG_UDP_FORWARD_MAX_FLOWS 256u
-#define YGG_UDP_FORWARD_FLOW_IDLE_MS 60000u
 
 ygg_udp_forward_mgr *ygg_udp_forward_create(ygg_event_loop *loop,
                                             ygg_netif *netif);

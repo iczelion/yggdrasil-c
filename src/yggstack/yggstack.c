@@ -169,6 +169,11 @@ yggstack_result yggstack_create(const ygg_config *config, yggstack **out,
                                     ygg_node_core_mtu(stack->node),
                                     route_adapter, transmit_adapter,
                                     receive_adapter, stack);
+    /* Go's yggstack NIC runs at MaxMTU and passes full-size packets
+     * (a 65507-byte UDP payload is a 65555-byte IPv6 packet); raise
+     * only the validation cap, the PTB MTU stays core_mtu (YS-09). */
+    ygg_netif_set_packet_cap(stack->netif, 65575u);
+    ygg_netif_set_reassemble(stack->netif, 1);
     if (stack->netif == NULL) {
         set_error(error, "netif", "could not create IPv6 netif");
         yggstack_destroy(stack);
@@ -564,7 +569,7 @@ yggstack_result yggstack_run_once(yggstack *stack, uint32_t max_wait_ms)
     if (loop_result < 0)
         return YGGSTACK_ERR_RUNTIME;
     while (received_count++ < 64u && !ygg_node_stopping(stack->node)) {
-        uint8_t packet[65536];
+        uint8_t packet[65535u + 40u]; /* max IPv6 packet (YS-09) */
         uint8_t from_key[32];
         int length = ygg_node_read_packet(stack->node, packet, sizeof packet,
                                           from_key, 1u);

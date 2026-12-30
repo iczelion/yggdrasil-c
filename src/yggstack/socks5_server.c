@@ -39,8 +39,8 @@ typedef int socks_socket;
 #define SOCKS_ACCEPTS_PER_TURN 8u
 #define SOCKS_UDP_DATAGRAMS_PER_TURN 8u
 #define SOCKS_UDP_MAX_FLOWS 64u
-#define SOCKS_UDP_FLOW_TTL_MS 60000u
 #define SOCKS_UDP_HOST_CAPACITY 65507u
+#define SOCKS_UDP_WIRE_CAPACITY 32768u /* things-go bufferpool.NewPool(32 * 1024) */
 #define SOCKS_UDP_PACKET_CAPACITY (YGG_IP6_HEADER_SIZE + YGG_IP6_MAX_PAYLOAD)
 
 #define SOCKS_IO_WOULD_BLOCK (-2)
@@ -58,10 +58,13 @@ typedef enum client_phase {
 
 typedef struct socks5_udp_flow {
     int active;
-    uint32_t last_used_ms;
     uint8_t address[16];
     uint16_t port;
     uint8_t frag;
+    /* Reply-header template from the creating datagram (YS-23). */
+    uint8_t reply_atyp;
+    uint8_t reply_domain_len;
+    uint8_t reply_domain[255];
 } socks5_udp_flow;
 
 typedef struct socks5_client {
@@ -719,8 +722,10 @@ static uint16_t allocate_udp_stack_port(ygg_socks5_server *server)
 
 static socks5_udp_flow *client_touch_udp_flow(socks5_client *client,
                                                const uint8_t address[16],
-                                               uint16_t port, uint32_t now_ms,
-                                               uint8_t frag)
+                                               uint16_t port, uint8_t frag,
+                                               uint8_t address_type,
+                                               const uint8_t *domain,
+                                               uint8_t domain_length)
 {
     socks5_udp_flow *selected = NULL;
     int existed = 0;
@@ -732,8 +737,7 @@ static socks5_udp_flow *client_touch_udp_flow(socks5_client *client,
             existed = 1;
             break;
         }
-        if (!flow->active ||
-            (uint32_t)(now_ms - flow->last_used_ms) >= SOCKS_UDP_FLOW_TTL_MS) {
+        if (!flow->active) {
             if (selected == NULL)
                 selected = flow;
         }
@@ -744,13 +748,18 @@ static socks5_udp_flow *client_touch_udp_flow(socks5_client *client,
                                 SOCKS_UDP_MAX_FLOWS;
     }
     selected->active = 1;
-    selected->last_used_ms = now_ms;
     selected->port = port;
     memcpy(selected->address, address, 16);
     /* things-go builds reply headers from the creating datagram
-     * (pk.Header()); only a fresh flow adopts the new FRAG byte. */
-    if (!existed)
+     * (pk.Header(): FRAG + ATYP form preserved); only a fresh flow
+     * adopts the header template (YS-23). */
+    if (!existed) {
         selected->frag = frag;
+        selected->reply_atyp = address_type;
+        selected->reply_domain_len = domain_length;
+        if (domain_length != 0)
+            memcpy(selected->reply_domain, domain, domain_length);
+    }
     return selected;
 }
 
@@ -850,8 +859,9 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
     uint16_t source_port;
     size_t segment_length = 0;
     size_t packet_length = 0;
-    uint64_t now_ms = iw_now_ms();
     uint8_t address_type;
+    size_t domain_length = 0;
+    char hostname[256];
     ygg_ip6_result result;
     ygg_netif_result send_result;
 
@@ -869,8 +879,6 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
         destination_port = read_u16be(data + 20);
         header_length = 22;
     } else if (address_type == YGG_SOCKS5_ATYP_DOMAIN) {
-        size_t domain_length;
-        char hostname[256];
         if (length < 5)
             return 0;
         domain_length = data[4];
@@ -926,7 +934,13 @@ static int client_parse_udp_associate_datagram(socks5_client *client,
     if (send_result != YGG_NETIF_OK && send_result != YGG_NETIF_QUEUED)
         return 0;
     (void)client_touch_udp_flow(client, destination, destination_port,
-                                (uint32_t)now_ms, data[2]);
+                                data[2], address_type,
+                                address_type == YGG_SOCKS5_ATYP_DOMAIN
+                                    ? (const uint8_t *)hostname
+                                    : NULL,
+                                address_type == YGG_SOCKS5_ATYP_DOMAIN
+                                    ? (uint8_t)domain_length
+                                    : 0);
     return 1;
 }
 
@@ -955,7 +969,7 @@ static void client_udp_event(ygg_event_loop *loop, ygg_event_id watch_id,
             struct sockaddr_in6 source6;
             received = socket_recvfrom6(client->udp_socket,
                                         client->server->udp_host_buffer,
-                                        SOCKS_UDP_HOST_CAPACITY, &source6);
+                                        SOCKS_UDP_WIRE_CAPACITY, &source6);
             if (received == SOCKS_IO_WOULD_BLOCK)
                 return;
             if (received == SOCKS_IO_FAILED) {
@@ -968,7 +982,7 @@ static void client_udp_event(ygg_event_loop *loop, ygg_event_id watch_id,
             struct sockaddr_in source;
             received = socket_recvfrom(client->udp_socket,
                                        client->server->udp_host_buffer,
-                                       SOCKS_UDP_HOST_CAPACITY, &source);
+                                       SOCKS_UDP_WIRE_CAPACITY, &source);
             if (received == SOCKS_IO_WOULD_BLOCK)
                 return;
             if (received == SOCKS_IO_FAILED) {
@@ -1933,12 +1947,9 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
 
     state = ygg_tcp_conn_get_state(client->tcp);
     if (state == YGG_TCP_STATE_FAILED || state == YGG_TCP_STATE_CLOSED) {
-        client->close_after_flush = 1;
-        client->phase = CLIENT_CLOSING;
-        if (client->stack_to_client_length == 0)
-            client_begin_drain(client, now_ms);
-        else
-            server_update_client_watch(client);
+        /* things-go handleConnect: the first proxy error closes both
+         * connections at once; pending data is dropped (YS-22). */
+        client_begin_drain(client, now_ms);
         return;
     }
 
@@ -1954,9 +1965,8 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
                           &client->client_to_stack_length, accepted);
         if (result != YGG_TCP_STACK_OK &&
             result != YGG_TCP_STACK_WOULD_BLOCK) {
-            client->close_after_flush = 1;
-            client->phase = CLIENT_CLOSING;
-            break;
+            client_begin_drain(client, now_ms);
+            return;
         }
         if (accepted == 0)
             break;
@@ -1972,8 +1982,8 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
         if (result == YGG_TCP_STACK_OK)
             client->tcp_close_requested = 1;
         else if (result != YGG_TCP_STACK_WOULD_BLOCK) {
-            client->close_after_flush = 1;
-            client->phase = CLIENT_CLOSING;
+            client_begin_drain(client, now_ms);
+            return;
         }
     }
 
@@ -1998,9 +2008,8 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
             }
             if (result == YGG_TCP_STACK_WOULD_BLOCK)
                 break;
-            client->close_after_flush = 1;
-            client->phase = CLIENT_CLOSING;
-            break;
+            client_begin_drain(client, now_ms);
+            return;
         }
     }
 
@@ -2027,12 +2036,7 @@ static void server_poll_client(socks5_client *client, uint64_t now_ms)
     }
     state = ygg_tcp_conn_get_state(client->tcp);
     if (state == YGG_TCP_STATE_FAILED || state == YGG_TCP_STATE_CLOSED) {
-        client->close_after_flush = 1;
-        client->phase = CLIENT_CLOSING;
-        if (client->stack_to_client_length == 0)
-            client_begin_drain(client, now_ms);
-        else
-            server_update_client_watch(client);
+        client_begin_drain(client, now_ms);
         return;
     }
     server_update_client_watch(client);
@@ -2272,41 +2276,55 @@ void ygg_socks5_server_udp_input(ygg_socks5_server *server,
             flow = &client->udp_flows[j];
             if (!same_udp_endpoint(flow, packet->source, udp.source_port))
                 continue;
-            if ((uint32_t)(now_ms - flow->last_used_ms) >=
-                SOCKS_UDP_FLOW_TTL_MS) {
-                flow->active = 0;
-                break;
-            }
-            flow->last_used_ms = (uint32_t)now_ms;
             authorized = 1;
             break;
         }
         if (!authorized)
             continue;
-        if (udp.payload_length > SOCKS_UDP_HOST_CAPACITY - 22u)
-            return;
-        memset(server->udp_host_buffer, 0, 3);
-        server->udp_host_buffer[2] = flow->frag;
-        server->udp_host_buffer[3] = YGG_SOCKS5_ATYP_IPV6;
-        memcpy(server->udp_host_buffer + 4, packet->source, 16);
-        write_u16be(server->udp_host_buffer + 20, udp.source_port);
-        if (udp.payload_length != 0)
-            memcpy(server->udp_host_buffer + 22, udp.payload,
-                   udp.payload_length);
         {
-            int sent;
-            if (client->peer_is_v6)
-                sent = socket_sendto6(client->udp_socket,
-                                      server->udp_host_buffer,
-                                      udp.payload_length + 22u,
-                                      &client->udp_client6);
-            else
-                sent = socket_sendto(client->udp_socket,
-                                     server->udp_host_buffer,
-                                     udp.payload_length + 22u,
-                                     &client->udp_client);
-            if (sent != (int)(udp.payload_length + 22u))
-                server->last_os_error = socket_last_error();
+            /* Reply headers are rebuilt from the creating datagram
+             * (things-go pk.Header(), YS-23); payloads truncate at
+             * things-go's 32 KiB pool buffer instead of dropping
+             * (YS-09). */
+            size_t header_length;
+            size_t copy_length = udp.payload_length;
+            size_t max_payload;
+            memset(server->udp_host_buffer, 0, 3);
+            server->udp_host_buffer[2] = flow->frag;
+            if (flow->reply_atyp == YGG_SOCKS5_ATYP_DOMAIN) {
+                header_length = 7u + flow->reply_domain_len;
+                server->udp_host_buffer[3] = YGG_SOCKS5_ATYP_DOMAIN;
+                server->udp_host_buffer[4] = flow->reply_domain_len;
+                memcpy(server->udp_host_buffer + 5, flow->reply_domain,
+                       flow->reply_domain_len);
+                write_u16be(server->udp_host_buffer + 5 +
+                            flow->reply_domain_len, udp.source_port);
+            } else {
+                header_length = 22;
+                server->udp_host_buffer[3] = YGG_SOCKS5_ATYP_IPV6;
+                memcpy(server->udp_host_buffer + 4, packet->source, 16);
+                write_u16be(server->udp_host_buffer + 20, udp.source_port);
+            }
+            max_payload = SOCKS_UDP_WIRE_CAPACITY - header_length;
+            if (copy_length > max_payload)
+                copy_length = max_payload;
+            if (copy_length != 0)
+                memcpy(server->udp_host_buffer + header_length, udp.payload,
+                       copy_length);
+            {
+                int sent;
+                size_t total = header_length + copy_length;
+                if (client->peer_is_v6)
+                    sent = socket_sendto6(client->udp_socket,
+                                          server->udp_host_buffer,
+                                          total, &client->udp_client6);
+                else
+                    sent = socket_sendto(client->udp_socket,
+                                         server->udp_host_buffer,
+                                         total, &client->udp_client);
+                if (sent != (int)total)
+                    server->last_os_error = socket_last_error();
+            }
         }
         return;
     }

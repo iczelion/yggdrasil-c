@@ -55,7 +55,10 @@
 #define NODE_MAX_PEER_PINS 64u
 #define NODE_DEFAULT_MAX_BACKOFF_MS 4096000u
 #define NODE_MIN_MAX_BACKOFF_MS 5000u
-#define NODE_PACKET_CAPACITY (65535u + 1u)
+/* 65535 max IPv6 payload + 40 header + 1 session type byte:
+ * Go's tunnel buffers are peerMaxMessageSize (131070) and carry
+ * full-size 65555-byte packets (YS-09) */
+#define NODE_PACKET_CAPACITY (65535u + 40u + 1u)
 
 typedef struct peer_endpoint {
     ygg_link_scheme scheme;

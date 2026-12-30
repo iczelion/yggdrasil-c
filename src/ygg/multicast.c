@@ -453,6 +453,13 @@ typedef struct mc_iface_probe {
     int up;
     int multicast;
     int point_to_point;
+    /* Full address list for Go's "Discovered addresses" debug line. */
+    struct {
+        uint8_t is_v6;
+        uint8_t addr[16];
+        uint8_t prefix;
+    } addrs[16];
+    size_t addr_count;
 } mc_iface_probe;
 
 #ifdef _WIN32
@@ -508,15 +515,32 @@ static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
             (void)snprintf(probe->alt_name, sizeof probe->alt_name, "%s",
                            (const char *)cur->AdapterName);
         for (uni = cur->FirstUnicastAddress; uni != NULL; uni = uni->Next) {
-            const struct sockaddr_in6 *sa;
-            if (uni->Address.lpSockaddr == NULL ||
-                uni->Address.lpSockaddr->sa_family != AF_INET6)
+            if (uni->Address.lpSockaddr == NULL)
                 continue;
-            sa = (const struct sockaddr_in6 *)uni->Address.lpSockaddr;
-            if (IN6_IS_ADDR_LINKLOCAL(&sa->sin6_addr)) {
-                memcpy(probe->link_local, &sa->sin6_addr, 16);
-                found = 1;
-                break;
+            if (probe->addr_count < 16) {
+                if (uni->Address.lpSockaddr->sa_family == AF_INET6) {
+                    const struct sockaddr_in6 *sa6 =
+                        (const struct sockaddr_in6 *)uni->Address.lpSockaddr;
+                    probe->addrs[probe->addr_count].is_v6 = 1;
+                    memcpy(probe->addrs[probe->addr_count].addr,
+                           &sa6->sin6_addr, 16);
+                    probe->addrs[probe->addr_count].prefix =
+                        (uint8_t)uni->OnLinkPrefixLength;
+                    probe->addr_count++;
+                    if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr) && !found) {
+                        memcpy(probe->link_local, &sa6->sin6_addr, 16);
+                        found = 1;
+                    }
+                } else if (uni->Address.lpSockaddr->sa_family == AF_INET) {
+                    const struct sockaddr_in *sa4 =
+                        (const struct sockaddr_in *)uni->Address.lpSockaddr;
+                    probe->addrs[probe->addr_count].is_v6 = 0;
+                    memcpy(probe->addrs[probe->addr_count].addr, &sa4->sin_addr,
+                           4);
+                    probe->addrs[probe->addr_count].prefix =
+                        (uint8_t)uni->OnLinkPrefixLength;
+                    probe->addr_count++;
+                }
             }
         }
         if (found)
@@ -529,26 +553,42 @@ static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
 
 #else /* POSIX */
 
+static unsigned mc_prefix_bits(const uint8_t *mask, size_t bytes)
+{
+    unsigned bits = 0;
+    size_t i;
+    for (i = 0; i < bytes; i++) {
+        uint8_t b = mask[i];
+        while (b != 0) {
+            bits += (unsigned)(b & 1u);
+            b = (uint8_t)(b >> 1);
+        }
+    }
+    return bits;
+}
+
 static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
 {
     struct ifaddrs *list = NULL, *cur;
     size_t count = 0;
     if (getifaddrs(&list) != 0)
         return -1;
-    for (cur = list; cur != NULL && count < cap; cur = cur->ifa_next) {
-        const struct sockaddr_in6 *sa;
+    for (cur = list; cur != NULL; cur = cur->ifa_next) {
         mc_iface_probe *probe = NULL;
         size_t i;
-        if (cur->ifa_addr == NULL ||
-            cur->ifa_addr->sa_family != AF_INET6)
-            continue;
-        sa = (const struct sockaddr_in6 *)cur->ifa_addr;
-        if (!IN6_IS_ADDR_LINKLOCAL(&sa->sin6_addr))
+        int is_v6;
+        if (cur->ifa_name == NULL || cur->ifa_addr == NULL)
             continue;
         if ((cur->ifa_flags & IFF_UP) == 0 ||
             (cur->ifa_flags & IFF_MULTICAST) == 0 ||
             (cur->ifa_flags & IFF_LOOPBACK) != 0 ||
             (cur->ifa_flags & IFF_POINTOPOINT) != 0)
+            continue;
+        if (cur->ifa_addr->sa_family == AF_INET)
+            is_v6 = 0;
+        else if (cur->ifa_addr->sa_family == AF_INET6)
+            is_v6 = 1;
+        else
             continue;
         for (i = 0; i < count; i++) {
             if (strcmp(out[i].name, cur->ifa_name) == 0) {
@@ -557,6 +597,8 @@ static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
             }
         }
         if (probe == NULL) {
+            if (count >= cap)
+                continue;
             probe = &out[count];
             memset(probe, 0, sizeof *probe);
             probe->ifindex = (uint32_t)if_nametoindex(cur->ifa_name);
@@ -568,9 +610,66 @@ static int mc_enum_ifaces(mc_iface_probe *out, size_t cap, size_t *count_out)
             probe->multicast = 1;
             count++;
         }
-        memcpy(probe->link_local, &sa->sin6_addr, 16);
+        if (probe->addr_count < 16) {
+            if (is_v6) {
+                const struct sockaddr_in6 *sa =
+                    (const struct sockaddr_in6 *)cur->ifa_addr;
+                probe->addrs[probe->addr_count].is_v6 = 1;
+                memcpy(probe->addrs[probe->addr_count].addr,
+                       &sa->sin6_addr, 16);
+                probe->addrs[probe->addr_count].prefix =
+                    cur->ifa_netmask != NULL
+                        ? (uint8_t)mc_prefix_bits(
+                              (const uint8_t *)&((const struct sockaddr_in6 *)
+                                                     cur->ifa_netmask)
+                                  ->sin6_addr,
+                              16)
+                        : 128;
+                probe->addr_count++;
+                if (IN6_IS_ADDR_LINKLOCAL(&sa->sin6_addr))
+                    memcpy(probe->link_local, &sa->sin6_addr, 16);
+            } else {
+                const struct sockaddr_in *sa =
+                    (const struct sockaddr_in *)cur->ifa_addr;
+                probe->addrs[probe->addr_count].is_v6 = 0;
+                memcpy(probe->addrs[probe->addr_count].addr, &sa->sin_addr,
+                       4);
+                probe->addrs[probe->addr_count].prefix =
+                    cur->ifa_netmask != NULL
+                        ? (uint8_t)mc_prefix_bits(
+                              (const uint8_t *)&((const struct sockaddr_in *)
+                                                     cur->ifa_netmask)
+                                  ->sin_addr,
+                              4)
+                        : 32;
+                probe->addr_count++;
+            }
+        }
     }
     freeifaddrs(list);
+    /* Drop interfaces without a link-local IPv6 (previous rule). */
+    {
+        size_t kept = 0;
+        size_t i;
+        for (i = 0; i < count; i++) {
+            size_t a;
+            int has_ll = 0;
+            for (a = 0; a < out[i].addr_count; a++) {
+                if (out[i].addrs[a].is_v6 &&
+                    IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)
+                                              out[i].addrs[a].addr)) {
+                    has_ll = 1;
+                    break;
+                }
+            }
+            if (has_ll) {
+                if (kept != i)
+                    out[kept] = out[i];
+                kept++;
+            }
+        }
+        count = kept;
+    }
     *count_out = count;
     return 0;
 }
@@ -716,6 +815,44 @@ static void mc_ensure_listener(ygg_multicast *m, mc_iface_state *state)
 }
 
 /* Rebuild the active interface set (Go _updateInterfaces). */
+/* Go _updateInterfaces: "Discovered addresses for interface %s: %s"
+ * with the interface's full address list ([ip/prefix ...]). */
+static void mc_log_discovered(ygg_multicast *m, const mc_iface_probe *probe)
+{
+    char joined[1200];
+    size_t used = 0;
+    size_t i;
+    joined[0] = '\0';
+    for (i = 0; i < probe->addr_count; i++) {
+        char entry[80];
+        int written;
+        if (probe->addrs[i].is_v6) {
+            char ip[46];
+            ygg_addr_format(probe->addrs[i].addr, ip);
+            written = snprintf(entry, sizeof entry, "%s%s/%u",
+                               i != 0 ? " " : "", ip,
+                               (unsigned)probe->addrs[i].prefix);
+        } else {
+            written = snprintf(entry, sizeof entry, "%s%u.%u.%u.%u/%u",
+                               i != 0 ? " " : "",
+                               probe->addrs[i].addr[0],
+                               probe->addrs[i].addr[1],
+                               probe->addrs[i].addr[2],
+                               probe->addrs[i].addr[3],
+                               (unsigned)probe->addrs[i].prefix);
+        }
+        if (written < 0 || (size_t)written >= sizeof entry)
+            break;
+        if (used + (size_t)written >= sizeof joined)
+            break;
+        memcpy(joined + used, entry, (size_t)written + 1u);
+        used += (size_t)written;
+    }
+    ygg_node_logf(m->node, YGG_NODE_LOG_DEBUG,
+                  "Discovered addresses for interface %s: [%s]",
+                  probe->name, joined);
+}
+
 static void mc_rescan(ygg_multicast *m)
 {
     mc_iface_probe probes[MC_MAX_IFACES];
@@ -758,6 +895,7 @@ static void mc_rescan(ygg_multicast *m)
             match = &m->configs[sel];
         if (match == NULL)
             continue;
+        mc_log_discovered(m, &probes[i]);
         for (j = 0; j < m->iface_count; j++) {
             if (m->ifaces[j].active && m->ifaces[j].ifindex == probes[i].ifindex) {
                 state = &m->ifaces[j];

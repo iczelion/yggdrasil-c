@@ -77,5 +77,15 @@ const uint8_t *ygg_netif_address(const ygg_netif *netif);
 const uint8_t *ygg_netif_subnet(const ygg_netif *netif);
 const uint8_t *ygg_netif_local_key(const ygg_netif *netif);
 uint32_t ygg_netif_mtu(const ygg_netif *netif);
+/* Raises the hard packet-length validation cap above mtu (used by
+ * yggstack, whose Go NIC runs at MaxMTU and passes full-size packets:
+ * a 65507-byte UDP payload is a 65555-byte IPv6 packet). The mtu
+ * itself (PTB quoting, TUN semantics) is unchanged. */
+void ygg_netif_set_packet_cap(ygg_netif *netif, uint32_t packet_cap);
+/* Enables gVisor-style IPv6 fragmentation/reassembly at 65535 (the
+ * yggstack NIC MTU): oversize outbound packets are fragmented,
+ * inbound fragments reassembled, unfragmented oversize dropped.
+ * TUN netifs leave this off and deliver fragments verbatim. */
+void ygg_netif_set_reassemble(ygg_netif *netif, int enabled);
 
 #endif /* YGGDRASIL_NETIF_H */
