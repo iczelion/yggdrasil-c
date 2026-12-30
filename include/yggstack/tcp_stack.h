@@ -42,10 +42,12 @@ typedef enum ygg_tcp_stack_result {
     YGG_TCP_STACK_ERR_NO_PORT = -9
 } ygg_tcp_stack_result;
 
-/* Per-connection ring size (each direction). 64 KiB: with a peer using
- * delayed ACKs (gVisor: 40 ms) a 16 KiB window caps a stream at
- * ~250 KiB/s; 64 KiB raises that to ~1.6 MiB/s (T13). Allocated per
- * connection, so cost scales with live connections only. */
+/* Per-connection ring size (each direction). 64 KiB so the receive
+ * window does not cap stream throughput at window/RTT (T13);
+ * allocated per connection, so cost scales with live connections
+ * only. Pure ACKs are batched (one per tick flush, as gVisor sends
+ * one ACK per segment-processing wake); FIN, out-of-order and
+ * window-reopen still ACK immediately. */
 #define YGG_TCP_STACK_BUFFER_CAPACITY 65536U
 #define YGG_TCP_STACK_DEFAULT_RTO_MS 1000U
 #define YGG_TCP_STACK_SYN_MAX_RETRIES 6U

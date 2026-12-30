@@ -974,6 +974,81 @@ static void test_rst_validation_and_challenge(void)
     pair_teardown(&sim, &a, &b);
 }
 
+
+/* Batched ACKs: in-order data and read window growth do not emit an
+ * ACK per segment/call; one ACK goes out at the next tick. A FIN is
+ * still ACKed immediately (nothing left pending afterwards). */
+static void test_batched_ack(void)
+{
+    simulator sim;
+    endpoint a, b;
+    uint8_t key_a[32], key_b[32], addr_b[16];
+    ygg_tcp_listener *listener;
+    ygg_tcp_conn *client = NULL, *server = NULL;
+    uint8_t payload[8192];
+    uint8_t received_buf[8192];
+    size_t accepted = 0, got = 0;
+    uint64_t now = 100;
+    memset(&sim, 0, sizeof sim);
+    make_key(key_a, 0x54);
+    make_key(key_b, 0x71);
+    ygg_addr_for_key(key_b, addr_b);
+    CHECK(endpoints_pair(&a, &b, &sim, key_a, key_b), "batched endpoints init");
+    if (a.stack == NULL || b.stack == NULL) return;
+    listener = ygg_tcp_listen(b.stack, 8080, 4);
+    CHECK(listener != NULL, "batched listener");
+    if (listener == NULL) return;
+    for (size_t i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 17u + 3u);
+
+    CHECK(ygg_tcp_connect(a.stack, addr_b, 8080, 0, now, &client)
+          == YGG_TCP_STACK_OK, "batched connect starts");
+    sim_pump(&sim, now);
+    CHECK(ygg_tcp_accept(listener, &server) == YGG_TCP_STACK_OK,
+          "batched accept");
+    CHECK(ygg_tcp_write(client, payload, sizeof payload, &accepted, now)
+          == YGG_TCP_STACK_OK && accepted == sizeof payload,
+          "batched write accepted");
+    CHECK(sim.queued >= 3, "multiple data segments in flight");
+    sim_pump(&sim, now);
+    CHECK(sim.queued == 0,
+          "in-order data does not ACK per segment");
+    (void)ygg_tcp_stack_tick(b.stack, now + 2);
+    CHECK(sim.queued == 1, "one batched ACK at tick");
+    sim_pump(&sim, now + 2);
+    CHECK(sim.queued == 0, "batched ACK drained cleanly");
+
+    CHECK(ygg_tcp_read(server, received_buf, sizeof received_buf, &got,
+                       now + 2) == YGG_TCP_STACK_OK &&
+              got == sizeof payload &&
+              memcmp(received_buf, payload, sizeof payload) == 0,
+          "server reads the batched data");
+    CHECK(sim.queued == 0, "read does not ACK per call");
+    (void)ygg_tcp_stack_tick(b.stack, now + 4);
+    CHECK(sim.queued == 1, "window update rides the batched ACK");
+    sim_pump(&sim, now + 4);
+
+    CHECK(ygg_tcp_close(client, now + 4) == YGG_TCP_STACK_OK,
+          "batched client close");
+    sim_pump(&sim, now + 4);
+    CHECK(ygg_tcp_conn_get_state(server) == YGG_TCP_STATE_CLOSE_WAIT,
+          "FIN consumed by server");
+    (void)ygg_tcp_stack_tick(b.stack, now + 6);
+    CHECK(sim.queued == 0,
+          "FIN was ACKed immediately, nothing left for the tick");
+    CHECK(ygg_tcp_read(server, received_buf, sizeof received_buf, &got,
+                       now + 6) == YGG_TCP_STACK_EOF,
+          "server reads EOF after FIN");
+
+    ygg_tcp_listener_close(listener);
+    ygg_tcp_stack_destroy(a.stack);
+    ygg_tcp_stack_destroy(b.stack);
+    ygg_netif_destroy(a.netif);
+    ygg_netif_destroy(b.netif);
+    ygg_keystore_destroy(a.store);
+    ygg_keystore_destroy(b.store);
+}
+
 static void test_scaled_window_stream(void)
 {
     simulator sim;
@@ -1040,6 +1115,7 @@ int main(void)
     test_syn_options_and_scale_stream();
     test_ooo_sack_repair();
     test_rst_validation_and_challenge();
+    test_batched_ack();
     test_scaled_window_stream();
     printf("tcp_stack_checks=%d tcp_stack_fails=%d\n", checks, fails);
     return fails != 0;

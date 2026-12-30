@@ -125,6 +125,7 @@ struct ygg_tcp_conn {
     int close_requested;
     int local_fin_acked;
     int remote_fin;
+    int ack_pending; /* in-order data consumed or window grew: ACK at tick */
 };
 
 struct ygg_tcp_stack {
@@ -601,6 +602,7 @@ static ygg_tcp_stack_result send_ack(ygg_tcp_conn *connection)
 {
     uint8_t options[40];
     size_t options_length = build_seg_options(connection, options);
+    connection->ack_pending = 0;
     return emit_segment(connection->stack, connection->stack->local_address,
                         connection->remote_address, connection->local_port,
                         connection->remote_port, connection->snd_nxt,
@@ -710,6 +712,11 @@ static ygg_tcp_stack_result transmit_segment(ygg_tcp_conn *connection,
         window = advertised_window(connection);
         break;
     }
+    /* The ACK number rides along on this segment: any batched ACK is
+     * covered. Cleared before emit so reentrant input during loopback
+     * delivery can re-arm it for newer data. */
+    if ((flags & YGG_TCP_FLAG_ACK) != 0)
+        connection->ack_pending = 0;
     return emit_segment(connection->stack, connection->stack->local_address,
                         connection->remote_address, connection->local_port,
                         connection->remote_port, segment->seq, acknowledgment,
@@ -1213,6 +1220,7 @@ static ygg_tcp_stack_result process_payload_fin(ygg_tcp_conn *connection,
     }
 
     if (seq == connection->rcv_nxt) {
+        int fin_before = connection->remote_fin;
         available = YGG_TCP_STACK_BUFFER_CAPACITY - connection->rx_length;
         accepted = plen < available ? plen : available;
         if (accepted != 0) {
@@ -1228,7 +1236,17 @@ static ygg_tcp_stack_result process_payload_fin(ygg_tcp_conn *connection,
         }
         if (accepted == plen)
             ooo_drain(connection, now_ms);
-        return send_ack(connection);
+        /* Batched ACK: gVisor sends one ACK per segment-processing
+         * wake batch, not per segment (no delayed-ACK timer). Defer
+         * to the next tick (2 ms gateway cadence); ACK at once when
+         * a FIN was consumed (theirs or drained) or the receive
+         * buffer slammed shut (window must be re-advertised now). */
+        if (accepted < plen ||
+            (has_fin && accepted == plen) ||
+            (!fin_before && connection->remote_fin))
+            return send_ack(connection);
+        connection->ack_pending = 1;
+        return YGG_TCP_STACK_OK;
     }
 
     /* Out of order: buffer if it fits inside the advertised window. */
@@ -1722,6 +1740,14 @@ ygg_tcp_stack_result ygg_tcp_stack_tick(ygg_tcp_stack *stack,
     for (connection = stack->connections; connection != NULL; ) {
         ygg_tcp_conn *next = connection->next;
         connection->now_ms = now_ms;
+        if (connection->ack_pending &&
+            connection->state != YGG_TCP_STATE_FAILED &&
+            connection->state != YGG_TCP_STATE_CLOSED &&
+            connection->state != YGG_TCP_STATE_SYN_SENT &&
+            connection->state != YGG_TCP_STATE_SYN_RECEIVED) {
+            connection->ack_pending = 0;
+            (void)send_ack(connection);
+        }
         if (connection->state == YGG_TCP_STATE_TIME_WAIT &&
             connection->segments == NULL &&
             now_ms >= connection->time_wait_until) {
@@ -1808,16 +1834,26 @@ ygg_tcp_stack_result ygg_tcp_read(ygg_tcp_conn *connection,
     if (capacity == 0)
         return YGG_TCP_STACK_WOULD_BLOCK;
     length = capacity < connection->rx_length ? capacity : connection->rx_length;
-    ring_read(connection->rx_buffer, YGG_TCP_STACK_BUFFER_CAPACITY,
-              connection->rx_head, (uint8_t *)buffer, length);
-    connection->rx_head = (connection->rx_head + length) %
-                          YGG_TCP_STACK_BUFFER_CAPACITY;
-    connection->rx_length -= length;
-    *received = length;
-    result = send_ack(connection); /* window update */
-    if (result != YGG_TCP_STACK_OK) {
-        connection_fail(connection, result);
-        return result;
+    {
+        uint16_t window_before = advertised_window(connection);
+        ring_read(connection->rx_buffer, YGG_TCP_STACK_BUFFER_CAPACITY,
+                  connection->rx_head, (uint8_t *)buffer, length);
+        connection->rx_head = (connection->rx_head + length) %
+                              YGG_TCP_STACK_BUFFER_CAPACITY;
+        connection->rx_length -= length;
+        *received = length;
+        if (window_before == 0 &&
+            advertised_window(connection) != 0) {
+            /* Window reopened from zero: gVisor ACKs at once. Other
+             * growth rides the batched ACK flushed at the next tick. */
+            result = send_ack(connection);
+            if (result != YGG_TCP_STACK_OK) {
+                connection_fail(connection, result);
+                return result;
+            }
+        } else {
+            connection->ack_pending = 1;
+        }
     }
     return YGG_TCP_STACK_OK;
 }
