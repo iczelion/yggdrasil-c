@@ -612,14 +612,19 @@ static ygg_tcp_stack_result send_ack(ygg_tcp_conn *connection)
                         NULL, 0);
 }
 
-/* RFC 5961 challenge ACK, rate-limited to one per 100 ms (YS-16). */
-static void maybe_challenge(ygg_tcp_conn *connection)
+/* RFC 5961 challenge ACK (YS-15/16), rate-limited like gVisor's
+ * allowOutOfWindowAck: at most one per defaultTCPInvalidRateLimit
+ * (500 ms) per endpoint; segments carrying payload always get their
+ * ACK and do not touch the limiter timestamp. */
+static void maybe_challenge(ygg_tcp_conn *connection, int has_payload)
 {
-    if (connection->last_challenge_ms == 0 ||
-        connection->now_ms - connection->last_challenge_ms >= 100u) {
+    if (!has_payload) {
+        if (connection->last_challenge_ms != 0 &&
+            connection->now_ms - connection->last_challenge_ms < 500u)
+            return;
         connection->last_challenge_ms = connection->now_ms;
-        (void)send_ack(connection);
     }
+    (void)send_ack(connection);
 }
 
 static int segment_is_linked(const ygg_tcp_conn *connection,
@@ -1473,12 +1478,12 @@ static ygg_tcp_stack_result handle_established(ygg_tcp_conn *connection,
             return YGG_TCP_STACK_OK;
         }
         if (rel > 0 && (uint32_t)rel < rcv_space(connection))
-            maybe_challenge(connection);
+            maybe_challenge(connection, tcp->payload_length != 0);
         return YGG_TCP_STACK_OK;
     }
     if ((tcp->flags & YGG_TCP_FLAG_SYN) != 0) {
         /* RFC 5961 §4.1: challenge ACK and drop (YS-16). */
-        maybe_challenge(connection);
+        maybe_challenge(connection, tcp->payload_length != 0);
         return YGG_TCP_STACK_OK;
     }
     /* PAWS (RFC 7323 §5): drop segments older than the newest TSval. */
@@ -1489,7 +1494,7 @@ static ygg_tcp_stack_result handle_established(ygg_tcp_conn *connection,
     if ((tcp->flags & YGG_TCP_FLAG_ACK) != 0 &&
         seq_after(tcp->acknowledgment, connection->snd_nxt)) {
         /* ACK of data never sent: challenge ACK, drop segment (YS-16). */
-        maybe_challenge(connection);
+        maybe_challenge(connection, tcp->payload_length != 0);
         return YGG_TCP_STACK_OK;
     }
     if ((tcp->flags & YGG_TCP_FLAG_ACK) != 0) {

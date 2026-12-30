@@ -944,6 +944,19 @@ static void test_rst_validation_and_challenge(void)
     CHECK(queue_has_from(&sim, &a), "challenge ACK emitted for inexact RST");
     sim_pump(&sim, now);
 
+    /* Rate limit 500 ms (gVisor defaultTCPInvalidRateLimit). */
+    inject_segment(&a, &b, addr_b, addr_a, dport, sport, peer_seq + 1 + 5000,
+                   peer_seq + 1, YGG_TCP_FLAG_RST | YGG_TCP_FLAG_ACK, 8192,
+                   now + 100);
+    CHECK(!queue_has_from(&sim, &a),
+          "challenge ACK rate-limited within 500 ms");
+    inject_segment(&a, &b, addr_b, addr_a, dport, sport, peer_seq + 1 + 5000,
+                   peer_seq + 1, YGG_TCP_FLAG_RST | YGG_TCP_FLAG_ACK, 8192,
+                   now + 500);
+    CHECK(queue_has_from(&sim, &a),
+          "challenge ACK allowed again at 500 ms");
+    sim_pump(&sim, now + 500);
+
     /* Exact RCV.NXT RST: connection resets. */
     inject_segment(&a, &b, addr_b, addr_a, dport, sport, peer_seq + 1,
                    peer_seq + 1, YGG_TCP_FLAG_RST | YGG_TCP_FLAG_ACK, 8192,
