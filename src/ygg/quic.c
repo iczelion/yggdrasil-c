@@ -2203,14 +2203,14 @@ static size_t quic_parse_packet(ygg_quic_conn *c, const uint8_t *data,
         {
             unsigned type = (data[0] >> 4) & 0x03u;
             size_t pn_off;
-            uint64_t len_field;
+            uint64_t len_field = 0;
             size_t n;
             int level;
             QD("parse long: type=%u off=%u", type, (unsigned)off);
             if (type == 0x03u)
                 return dlen; /* Retry — not used */
             if (type == 0x00u) {
-                uint64_t tlen;
+                uint64_t tlen = 0;
                 n = quic_varint_decode(data + off, dlen - off, &tlen);
                 QD("initial token: n=%u tlen=%llu off=%u", (unsigned)n,
                    (unsigned long long)tlen, (unsigned)off);

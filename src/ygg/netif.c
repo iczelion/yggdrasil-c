@@ -60,15 +60,17 @@ static int address_in_subnet(const uint8_t address[16], const uint8_t subnet[8])
            memcmp(address + 1, subnet + 1, 7) == 0;
 }
 
-/* Go compares full 16-byte subnet values (SubnetForKey); the netif
- * only stores the 8-byte prefix, so derive the full form from the
- * 16-byte local address (subnet = address with the marker bit set). */
+/* Go compares Subnet values, which are [8]byte prefixes
+ * (SubnetForKey truncated to 64 bits): derive the prefix from the
+ * 16-byte local address (subnet = address with the marker bit set)
+ * and compare only those 8 bytes; the host half is not part of a
+ * subnet-form address. */
 static int is_own_subnet(const uint8_t value[16], const uint8_t address[16])
 {
     uint8_t s[YGG_ADDR_SIZE];
     memcpy(s, address, sizeof s);
     s[0] |= 0x01u;
-    return memcmp(value, s, sizeof s) == 0;
+    return memcmp(value, s, YGG_SUBNET_SIZE) == 0;
 }
 
 static ygg_netif_result deliver(ygg_netif *netif, const ygg_ip6_view *view,
@@ -399,8 +401,11 @@ ygg_netif_result ygg_netif_send(ygg_netif *netif,
         return YGG_NETIF_OK;
     }
 
-    if (ygg_addr_equal(view.destination, netif->address) ||
-        is_own_subnet(view.destination, netif->address))
+    /* Go writePC has no own-subnet shortcut: subnet-form
+     * destinations go through the routing table (sendToSubnet),
+     * which may resolve to a peer sharing our /64. A subnet that
+     * resolves to our own key still self-delivers below. */
+    if (ygg_addr_equal(view.destination, netif->address))
         return deliver(netif, &view, netif->local_key);
 
     route_result = netif->route(netif->context, view.destination, peer_key);
@@ -449,8 +454,7 @@ static size_t pending_flush_list(ygg_netif *netif,
             removed++;
             continue;
         }
-        if (ygg_addr_equal(view.destination, netif->address) ||
-            is_own_subnet(view.destination, netif->address)) {
+        if (ygg_addr_equal(view.destination, netif->address)) {
             result = deliver(netif, &view, netif->local_key);
             if (result == YGG_NETIF_OK) {
                 *link = buffer->next;

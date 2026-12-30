@@ -875,6 +875,13 @@ static void dns_parse_resolv_conf(dns_query *query)
 
 /* ---- /etc/hosts static lookup (Go lookupStaticHost) ---- */
 
+/* Darwin struct stat calls the mtime-with-nsec member st_mtimespec. */
+#if defined(__APPLE__)
+#define DNS_STAT_MTIM_NSEC(st) ((st).st_mtimespec.tv_nsec)
+#else
+#define DNS_STAT_MTIM_NSEC(st) ((st).st_mtim.tv_nsec)
+#endif
+
 #ifndef _WIN32
 static void dns_hosts_reload(ygg_dns_resolver *resolver)
 {
@@ -885,14 +892,14 @@ static void dns_hosts_reload(ygg_dns_resolver *resolver)
         return;
     if (resolver->hosts_loaded &&
         (int64_t)st.st_mtime == resolver->hosts_mtime_sec &&
-        (int64_t)st.st_mtim.tv_nsec == resolver->hosts_mtime_nsec &&
+        DNS_STAT_MTIM_NSEC(st) == resolver->hosts_mtime_nsec &&
         (int64_t)st.st_size == resolver->hosts_size)
         return;
     file = fopen("/etc/hosts", "r");
     resolver->hosts_count = 0;
     resolver->hosts_loaded = 1;
     resolver->hosts_mtime_sec = (int64_t)st.st_mtime;
-    resolver->hosts_mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+    resolver->hosts_mtime_nsec = (int64_t)DNS_STAT_MTIM_NSEC(st);
     resolver->hosts_size = (int64_t)st.st_size;
     if (file == NULL)
         return;

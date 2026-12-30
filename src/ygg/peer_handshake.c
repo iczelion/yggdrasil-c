@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <netdb.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #endif
 #define HDR 6u
 #define SIG_SIZE IW_SIG_SIZE

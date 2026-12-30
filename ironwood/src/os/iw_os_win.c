@@ -323,7 +323,9 @@ uint64_t iw_unix_seconds(void)
 
 uint64_t iw_now_ns(void)
 {
-    return (uint64_t)GetTickCount64() * 1000000ull;
+    /* GetTickCount64 is Vista+; iw_now_ms() is the XP-safe
+     * wrap-accumulated tick at the same millisecond resolution. */
+    return iw_now_ms() * UINT64_C(1000000);
 }
 
 #endif /* _WIN32 */

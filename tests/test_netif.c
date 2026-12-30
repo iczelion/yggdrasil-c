@@ -149,6 +149,10 @@ static void test_keystore(void)
             node_context peer_node;
             ygg_netif *peer_if;
             uint8_t subnet_b_full[16], subnet_a_full[16];
+            /* ygg_subnet_for_key writes only the 8-byte prefix; the
+             * host half of subnet form is zero. */
+            memset(subnet_b_full, 0, sizeof subnet_b_full);
+            memset(subnet_a_full, 0, sizeof subnet_a_full);
             memset(&peer_node, 0, sizeof peer_node);
             memcpy(peer_node.local_key, key_b, 32);
             peer_node.store = store;

@@ -1533,6 +1533,44 @@ static int ygg_tls_bn_to_be(uint8_t *out, size_t outlen, const ygg_tls_bn *a)
     return 0;
 }
 
+/* Portable 64-bit carry arithmetic. __uint128_t is unavailable on
+ * clang 32-bit targets (arm/i386 musl) and on some GCC ports
+ * (mips32 Bootlin), which broke those CI builds, so add/sub/mul
+ * are spelled out with 32-bit limbs instead. */
+static uint64_t bn_add64(uint64_t a, uint64_t b, uint64_t carry_in,
+                         uint64_t *out)
+{
+    uint64_t s = a + carry_in;
+    uint64_t c1 = (uint64_t)(s < a);
+    uint64_t r = s + b;
+    *out = r;
+    return (uint64_t)(r < s) | c1;
+}
+
+static uint64_t bn_sub64(uint64_t a, uint64_t b, uint64_t borrow_in,
+                         uint64_t *out)
+{
+    uint64_t d = a - borrow_in;
+    uint64_t b1 = (uint64_t)(d > a);
+    uint64_t r = d - b;
+    *out = r;
+    return (uint64_t)(r > d) | b1;
+}
+
+/* Full 64x64 -> 128 product via 32-bit partial products. */
+static void bn_mul64(uint64_t x, uint64_t y, uint64_t *lo, uint64_t *hi)
+{
+    uint64_t x0 = (uint32_t)x, x1 = x >> 32;
+    uint64_t y0 = (uint32_t)y, y1 = y >> 32;
+    uint64_t p00 = x0 * y0, p01 = x0 * y1, p10 = x1 * y0, p11 = x1 * y1;
+    uint64_t l0 = (uint32_t)p00;
+    uint64_t l1 = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    uint64_t l2 = (p01 >> 32) + (p10 >> 32) + (uint32_t)p11 + (l1 >> 32);
+    uint64_t l3 = (p11 >> 32) + (l2 >> 32);
+    *lo = l0 | ((l1 & UINT64_C(0xffffffff)) << 32);
+    *hi = (l2 & UINT64_C(0xffffffff)) | (l3 << 32);
+}
+
 static void ygg_tls_bn_add(ygg_tls_bn *r, const ygg_tls_bn *a,
                            const ygg_tls_bn *b)
 {
@@ -1542,9 +1580,7 @@ static void ygg_tls_bn_add(ygg_tls_bn *r, const ygg_tls_bn *a,
     for (i = 0; i < maxn; i++) {
         uint64_t av = i < a->n ? a->w[i] : 0u;
         uint64_t bv = i < b->n ? b->w[i] : 0u;
-        __uint128_t s = (__uint128_t)av + bv + carry;
-        r->w[i] = (uint64_t)s;
-        carry = (uint64_t)(s >> 64);
+        carry = bn_add64(av, bv, carry, &r->w[i]);
     }
     r->n = maxn;
     if (carry != 0u && r->n < YGG_TLS_BN_LIMBS)
@@ -1559,9 +1595,7 @@ static void ygg_tls_bn_sub(ygg_tls_bn *r, const ygg_tls_bn *a,
     int i;
     for (i = 0; i < a->n; i++) {
         uint64_t bv = i < b->n ? b->w[i] : 0u;
-        __uint128_t cur = (__uint128_t)a->w[i] - bv - borrow;
-        r->w[i] = (uint64_t)cur;
-        borrow = (cur >> 64) != 0u ? 1u : 0u;
+        borrow = bn_sub64(a->w[i], bv, borrow, &r->w[i]);
     }
     r->n = a->n;
     ygg_tls_bn_norm(r);
@@ -1587,20 +1621,23 @@ static void ygg_tls_bn_mul_full(uint64_t *out, const ygg_tls_bn *a,
     int i, j;
     memset(out, 0, sizeof(uint64_t) * 2u * (size_t)YGG_TLS_BN_LIMBS);
     for (i = 0; i < a->n; i++) {
-        __uint128_t carry = 0;
+        uint64_t carry = 0;
         for (j = 0; j < b->n; j++) {
-            __uint128_t cur = (__uint128_t)out[i + j] +
-                              (__uint128_t)a->w[i] * b->w[j] + carry;
-            out[i + j] = (uint64_t)cur;
-            carry = cur >> 64;
+            uint64_t lo, hi, t, s;
+            bn_mul64(a->w[i], b->w[j], &lo, &hi);
+            /* out += lo + carry: the carry out of this addition
+             * can be 2, so add in two steps (bn_add64's 0/1
+             * carry-out would be wrong here). */
+            t = lo + out[i + j];
+            s = t + carry;
+            out[i + j] = s;
+            carry = hi + (uint64_t)(t < lo) + (uint64_t)(s < t);
         }
         {
             size_t k = (size_t)(i + b->n);
-            uint64_t c = (uint64_t)carry;
+            uint64_t c = carry;
             while (c != 0u) {
-                __uint128_t cur = (__uint128_t)out[k] + c;
-                out[k] = (uint64_t)cur;
-                c = (uint64_t)(cur >> 64);
+                c = bn_add64(out[k], 0u, c, &out[k]);
                 k++;
             }
         }

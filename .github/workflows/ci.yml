@@ -68,8 +68,21 @@ jobs:
 
       - name: Build and test
         run: |
-          make CC=gcc-14 test
-          make CC=gcc-14 all
+          set +e
+          make CC=gcc-14 test 2>&1 | tee ci-build.log
+          rc=${PIPESTATUS[0]}
+          if [ $rc -eq 0 ]; then
+            make CC=gcc-14 all 2>&1 | tee -a ci-build.log
+            rc=${PIPESTATUS[0]}
+          fi
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "Build/test failed with exit code $rc; last log lines:"
+            tail -15 ci-build.log | sed 's/^/::error::log: /' || true
+            echo "--- key error lines:"
+            grep -nE "FAIL|error:|Error [0-9]|undefined reference|collect2:" ci-build.log | tail -30 | sed 's/^/::error::/' || true
+            exit $rc
+          fi
 
       - name: Upload glibc binaries
         uses: actions/upload-artifact@v4
@@ -198,7 +211,10 @@ jobs:
             TC=$HOME/bootlin/$D/bin
             P="${{ matrix.cc }}"
             P="${P%-gcc}"
-            make release CC="$TC/${{ matrix.cc }}" AR="$TC/$P-ar" RANLIB="$TC/$P-ranlib" LDFLAGS="-static -Wl,--gc-sections -s"
+            # mips32 GCC emits __atomic_fetch_add_8 libcalls for the
+            # ironwood 64-bit counters; libatomic must follow the
+            # objects, hence LIBS (not LDFLAGS).
+            make release CC="$TC/${{ matrix.cc }}" AR="$TC/$P-ar" RANLIB="$TC/$P-ranlib" LDFLAGS="-static -Wl,--gc-sections -s" LIBS="-lpthread -latomic"
             make CC="$TC/${{ matrix.cc }}" LDFLAGS="-static -Wl,--gc-sections -s" yggdrasilctl-c
           fi
           file dist/yggdrasil-c yggdrasilctl-c
@@ -384,7 +400,18 @@ jobs:
           echo "Version: $VER"
 
       - name: Build
-        run: make yggdrasil-c yggstack-c yggdrasilctl-c
+        run: |
+          set +e
+          make yggdrasil-c yggstack-c yggdrasilctl-c 2>&1 | tee ci-build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "Build failed with exit code $rc; last log lines:"
+            tail -15 ci-build.log | sed 's/^/::error::log: /' || true
+            echo "--- key error lines:"
+            grep -nE "error:|Error [0-9]|undefined reference|collect2:" ci-build.log | tail -30 | sed 's/^/::error::/' || true
+            exit $rc
+          fi
 
       - name: Package tarball
         shell: bash
