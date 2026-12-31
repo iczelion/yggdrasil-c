@@ -18,6 +18,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <io.h>
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -306,8 +307,110 @@ static void ctl_write_cell(FILE *out, const char *text, size_t width, int center
     fputc(' ', out);
 }
 
+/* Border glyphs (Go tablewriter StyleLight set). See the codepage
+ * note on ctl_select_glyphs below. */
+typedef struct ctl_glyphs {
+    const char *tl, *tc, *tr, *ml, *mc, *mr, *bl, *bc, *br, *h, *v;
+} ctl_glyphs;
+
+static const ctl_glyphs ctl_glyphs_utf8 = {
+    "\xe2\x94\x8c", "\xe2\x94\xac", "\xe2\x94\x90",
+    "\xe2\x94\x9c", "\xe2\x94\xbc", "\xe2\x94\xa4",
+    "\xe2\x94\x94", "\xe2\x94\xb4", "\xe2\x94\x98",
+    "\xe2\x94\x80", "\xe2\x94\x82"
+};
+#ifdef _WIN32
+static const ctl_glyphs ctl_glyphs_ascii = {
+    "+", "+", "+", "+", "+", "+", "+", "+", "+", "-", "|"
+};
+
+static char ctl_glyph_oem_buf[11][4];
+static ctl_glyphs ctl_glyphs_oem;
+static int ctl_glyph_oem_ready;
+static int ctl_glyph_oem_ok;
+
+static int ctl_glyph_to_oem(const char *utf8, char *dst, size_t cap)
+{
+    const unsigned char *u = (const unsigned char *)utf8;
+    wchar_t wc;
+    int n;
+    /* All glyphs used here are U+2500..U+253C: E2 94 <0x80..0xBF>. */
+    if (u[0] != 0xe2 || u[1] != 0x94 || u[2] < 0x80 || u[2] > 0xbf ||
+        u[3] != '\0')
+        return 0;
+    wc = (wchar_t)(0x2500 + (u[2] - 0x80));
+    n = WideCharToMultiByte(CP_OEMCP, 0, &wc, 1, dst, (int)cap - 1,
+                            NULL, NULL);
+    if (n != 1 || dst[0] == '?' || dst[0] == '\0')
+        return 0;
+    dst[n] = '\0';
+    return 1;
+}
+
+static int ctl_build_oem_glyphs(void)
+{
+    const char *utf8s[11] = {ctl_glyphs_utf8.tl, ctl_glyphs_utf8.tc,
+                             ctl_glyphs_utf8.tr, ctl_glyphs_utf8.ml,
+                             ctl_glyphs_utf8.mc, ctl_glyphs_utf8.mr,
+                             ctl_glyphs_utf8.bl, ctl_glyphs_utf8.bc,
+                             ctl_glyphs_utf8.br, ctl_glyphs_utf8.h,
+                             ctl_glyphs_utf8.v};
+    int i;
+    if (ctl_glyph_oem_ready)
+        return ctl_glyph_oem_ok;
+    ctl_glyph_oem_ready = 1;
+    ctl_glyph_oem_ok = 1;
+    for (i = 0; i < 11; i++) {
+        if (!ctl_glyph_to_oem(utf8s[i], ctl_glyph_oem_buf[i],
+                              sizeof ctl_glyph_oem_buf[i])) {
+            ctl_glyph_oem_ok = 0;
+            break;
+        }
+    }
+    if (ctl_glyph_oem_ok) {
+        ctl_glyphs_oem.tl = ctl_glyph_oem_buf[0];
+        ctl_glyphs_oem.tc = ctl_glyph_oem_buf[1];
+        ctl_glyphs_oem.tr = ctl_glyph_oem_buf[2];
+        ctl_glyphs_oem.ml = ctl_glyph_oem_buf[3];
+        ctl_glyphs_oem.mc = ctl_glyph_oem_buf[4];
+        ctl_glyphs_oem.mr = ctl_glyph_oem_buf[5];
+        ctl_glyphs_oem.bl = ctl_glyph_oem_buf[6];
+        ctl_glyphs_oem.bc = ctl_glyph_oem_buf[7];
+        ctl_glyphs_oem.br = ctl_glyph_oem_buf[8];
+        ctl_glyphs_oem.h = ctl_glyph_oem_buf[9];
+        ctl_glyphs_oem.v = ctl_glyph_oem_buf[10];
+    }
+    return ctl_glyph_oem_ok;
+}
+#endif /* _WIN32 */
+
+/* Go writes UTF-8 unconditionally. On a Windows console whose
+ * output codepage is the OEM one (cmd.exe defaults: CP437/866),
+ * UTF-8 box glyphs display as garbage, so transcode them to the
+ * OEM codepage there. UTF-8 consoles (65001, e.g. Windows
+ * Terminal), redirected output and non-Windows keep UTF-8; a
+ * console switched to an ANSI codepage (no box glyphs) gets the
+ * ASCII style. Streams other than stdout always get UTF-8. */
+static const ctl_glyphs *ctl_select_glyphs(FILE *out)
+{
+#ifdef _WIN32
+    if (out == stdout && _isatty(_fileno(out))) {
+        UINT cp = GetConsoleOutputCP();
+        if (cp == 65001u)
+            return &ctl_glyphs_utf8;
+        if (cp == GetOEMCP() && ctl_build_oem_glyphs())
+            return &ctl_glyphs_oem;
+        return &ctl_glyphs_ascii;
+    }
+#else
+    (void)out;
+#endif
+    return &ctl_glyphs_utf8;
+}
+
 static void ctl_hline(FILE *out, const size_t *w, int ncols,
-                      const char *l, const char *m, const char *r)
+                      const char *l, const char *m, const char *r,
+                      const char *h)
 {
     int i, j;
     fputs(l, out);
@@ -315,7 +418,7 @@ static void ctl_hline(FILE *out, const size_t *w, int ncols,
         if (i)
             fputs(m, out);
         for (j = 0; j < (int)(w[i] + 2); j++)
-            fputs("\xe2\x94\x80", out); /* U+2500 */
+            fputs(h, out);
     }
     fputs(r, out);
     fputc('\n', out);
@@ -338,27 +441,27 @@ void ctl_table_render(const ctl_table *t, FILE *out)
         }
     }
     if (t->borders) {
-        ctl_hline(out, w, t->ncols, "\xe2\x94\x8c", "\xe2\x94\xac",
-                  "\xe2\x94\x90"); /* ┌ ┬ ┐ */
+        const ctl_glyphs *g = ctl_select_glyphs(out);
+        ctl_hline(out, w, t->ncols, g->tl, g->tc, g->tr, g->h);
         if (has_header) {
             for (i = 0; i < t->ncols; i++) {
-                fputs("\xe2\x94\x82", out); /* │ */
+                fputs(g->v, out);
                 ctl_write_cell(out, t->header[i], w[i], 1);
             }
-            fputs("\xe2\x94\x82\n", out);
+            fputs(g->v, out);
+            fputc('\n', out);
             if (t->nrows > 0)
-                ctl_hline(out, w, t->ncols, "\xe2\x94\x9c", "\xe2\x94\xbc",
-                          "\xe2\x94\xa4"); /* ├ ┼ ┤ */
+                ctl_hline(out, w, t->ncols, g->ml, g->mc, g->mr, g->h);
         }
         for (r = 0; r < t->nrows; r++) {
             for (i = 0; i < t->ncols; i++) {
-                fputs("\xe2\x94\x82", out);
+                fputs(g->v, out);
                 ctl_write_cell(out, t->cells[r * t->ncols + i], w[i], 0);
             }
-            fputs("\xe2\x94\x82\n", out);
+            fputs(g->v, out);
+            fputc('\n', out);
         }
-        ctl_hline(out, w, t->ncols, "\xe2\x94\x94", "\xe2\x94\xb4",
-                  "\xe2\x94\x98"); /* └ ┴ ┘ */
+        ctl_hline(out, w, t->ncols, g->bl, g->bc, g->br, g->h);
     } else {
         if (has_header) {
             for (i = 0; i < t->ncols; i++)
